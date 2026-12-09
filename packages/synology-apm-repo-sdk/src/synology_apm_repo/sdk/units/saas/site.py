@@ -18,12 +18,14 @@ import json
 from collections.abc import Mapping
 
 from ..._util.jsonparse import parse_json_object
+from ...asynccache import Admit
 from ...concurrency import bounded_gather
 from ...storage.table import Column, Table, as_int, as_str
 from ...units.provider_kit import mtime_from_raw, not_restorable
-from ..base import ContentSource, Node, NodeRole, UnitKind, UnitProvider
+from ..base import ContentSource, Node, NodeRole, UnitKind
 from ..content.saas_artifact import LazyArtifact
 from ..content.saas_site import build_values_json
+from ..unit_provider import UnitProvider
 from .provider import NodeExtras, SaasWorkloadConfig, SaasWorkloadProvider, make_saas_provider
 from .tree_strategy import CategorizedGroupTree, FolderPredicate, Key, NamedGroupRecursiveTree, Row
 
@@ -132,7 +134,7 @@ def _leaf_size(row: Row) -> int | None:
 
 def _item_extras(provider: _Provider, row: Row) -> NodeExtras:
     del provider
-    return NodeExtras(mtime=mtime_from_raw(row.get("mtime")))
+    return NodeExtras(mtime=mtime_from_raw(row.get("mtime")), has_content=row.get("meta_object_id") is not None)
 
 
 def _is_document_library(list_row: Row) -> bool:
@@ -205,7 +207,8 @@ async def _content(provider: _Provider, row: Row, key: Key) -> ContentSource:
         return await provider.object_view(_ITEM_TABLE, as_str(content_list[0]["object_id"]), key)
     values_bytes = build_values_json(meta.get("values") or {})
 
-    async def _values() -> bytes:
+    async def _values(admit: Admit) -> bytes:
+        del admit  # built from the META already read
         return values_bytes
 
     return LazyArtifact(_values)
@@ -257,7 +260,7 @@ async def read_site_list_items(
     Raises:
         ApmRepoError: Listing the List's items failed.
     """
-    children = await provider.children(node, offset=0, limit=item_cap)
+    children = (await provider.children(node, offset=0, limit=item_cap)).nodes
     # A plain List has no nested folders; skip any defensively.
     leaves = [child for child in children if child.is_leaf]
     rows_by_index: list[dict[str, object] | None] = [None] * len(leaves)

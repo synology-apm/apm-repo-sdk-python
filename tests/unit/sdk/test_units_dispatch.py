@@ -11,15 +11,17 @@ from synology_apm_repo.sdk.catalog.version import Version
 from synology_apm_repo.sdk.catalog.workload import DEVICE_TARGET_TYPES
 from synology_apm_repo.sdk.dedup.repository import DedupRepo
 from synology_apm_repo.sdk.errors import UnsupportedDataFormatError
-from synology_apm_repo.sdk.units.device import DeviceProvider
+from synology_apm_repo.sdk.storage.layout import RepoKind, RepoLayout
 from synology_apm_repo.sdk.units.dispatch import provider_for
 from synology_apm_repo.sdk.units.fs import FsProvider
+from synology_apm_repo.sdk.units.volumes import DiskViews
 
 
 class _FakeRepo:
-    """A placeholder repository: neither provider's construction touches it."""
+    """A placeholder repository: no provider's construction reads it."""
 
     store = object()
+    layout = RepoLayout(kind=RepoKind.VAULT, repo_root="")
 
 
 def _version(target_type: str) -> Version:
@@ -30,9 +32,9 @@ _FAKE_REPO = cast("DedupRepo", _FakeRepo())
 
 
 @pytest.mark.parametrize("target_type", ["VM", "PC", "PS"])
-async def test_device_target_types_dispatch_to_device_provider(target_type: str) -> None:
-    provider = await provider_for(_FAKE_REPO, _version(target_type))
-    assert isinstance(provider, DeviceProvider)
+async def test_a_disk_version_gets_its_disk_views(target_type: str) -> None:
+    async with await provider_for(_FAKE_REPO, _version(target_type)) as volumes:
+        assert isinstance(volumes, DiskViews)
 
 
 async def test_fs_dispatches_to_fs_provider() -> None:
@@ -56,4 +58,5 @@ def test_version_is_saas_follows_its_target_type(target_type: str, expected: boo
 async def test_device_target_types_match_what_provider_for_actually_handles() -> None:
     assert {"VM", "PC", "PS", "FS"} == DEVICE_TARGET_TYPES
     for target_type in DEVICE_TARGET_TYPES:
-        await provider_for(_FAKE_REPO, _version(target_type))  # must not raise
+        async with await provider_for(_FAKE_REPO, _version(target_type)):  # must not raise
+            pass

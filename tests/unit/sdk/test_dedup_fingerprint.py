@@ -15,6 +15,7 @@ from support.format_builders import (
 from support.repo_builders import (
     write_inf,
 )
+from synology_apm_repo.sdk import Admit
 from synology_apm_repo.sdk.cachemanager import DEFAULT_LIMITS
 from synology_apm_repo.sdk.dedup.fingerprint import (
     _FGP_RECORD_LENGTH,
@@ -144,7 +145,9 @@ class TestBatchedFingerprintReads:
         counter = [0]
         real_read = LocalFsStore.read
 
-        async def counting_read(self: LocalFsStore, path: str, offset: int = 0, length: int | None = None) -> bytes:
+        async def counting_read(
+            self: LocalFsStore, path: str, offset: int = 0, length: int | None = None, *, admit: Admit = Admit.CACHE
+        ) -> bytes:
             if ".fgp" in path:
                 counter[0] += 1
             return await real_read(self, path, offset, length)
@@ -280,7 +283,9 @@ class TestAllocationTableSharing:
         inf_reads = 0
         real_read = LocalFsStore.read
 
-        async def counting_read(self: LocalFsStore, path: str, offset: int = 0, length: int | None = None) -> bytes:
+        async def counting_read(
+            self: LocalFsStore, path: str, offset: int = 0, length: int | None = None, *, admit: Admit = Admit.CACHE
+        ) -> bytes:
             nonlocal inf_reads
             if path.endswith(".inf"):
                 inf_reads += 1

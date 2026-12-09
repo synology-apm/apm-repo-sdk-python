@@ -7,7 +7,7 @@ is sent, deflated; nothing is staged on this host.
 
 Flow:
 
-1. Resolve the ref and list its disks; detect the firmware from the first one.
+1. Resolve the ref and list its disks; read the guest OS and the firmware they boot under.
 2. Create the import spec (thin disks on ``--datastore``) and start the import on one host (``--server`` is that
    ESXi host, or a vCenter that manages it; ``--host`` picks one of several).
 3. Upload each disk into the lease's device URL while the export runs, keeping the lease alive.
@@ -61,7 +61,8 @@ from apm_restore_common import (
     wait_until,
 )
 from stream_vmdk import HttpUploadOutput, export_vmdk
-from synology_apm_repo.sdk import Session
+from synology_apm_repo.sdk import GuestOs, Session, Unused
+from synology_apm_repo.sdk.export import Holes
 
 _LEASE_TIMEOUT_SECONDS = 300.0
 _KEEPALIVE_SECONDS = 30.0
@@ -69,6 +70,16 @@ _HARDWARE_VERSION = "vmx-13"
 """ESXi 6.5 and later run it."""
 _STREAM_VMDK = "http://www.vmware.com/interfaces/specifications/vmdk.html#streamOptimized"
 _NETWORK = "net0"
+
+#: vSphere's guest OS id of each guest system; another, or one not known, is ``otherGuest64``.
+_GUEST_IDS = {GuestOs.WINDOWS: "windows9_64Guest", GuestOs.LINUX: "otherLinux64Guest"}
+
+
+def guest_id(args: argparse.Namespace, plan: RestorePlan) -> str:
+    """The new VM's guest OS id: ``--guest-id``, or with ``auto`` the one of the guest system the disks hold."""
+    if args.guest_id != "auto":
+        return str(args.guest_id)
+    return _GUEST_IDS.get(plan.os, "otherGuest64") if plan.os is not None else "otherGuest64"
 
 
 def unit_numbers(count: int, bus: str) -> list[int]:
@@ -170,7 +181,7 @@ def ovf_descriptor(args: argparse.Namespace, plan: RestorePlan) -> str:
         f"{network_section}"
         f"<VirtualSystem ovf:id={quoteattr(args.vm_name)}><Info>A virtual machine</Info>"
         f"<Name>{escape(args.vm_name)}</Name>"
-        f'<OperatingSystemSection ovf:id="0" vmw:osType={quoteattr(args.guest_id)}><Info>The guest OS</Info>'
+        f'<OperatingSystemSection ovf:id="0" vmw:osType={quoteattr(guest_id(args, plan))}><Info>The guest OS</Info>'
         "</OperatingSystemSection>"
         "<VirtualHardwareSection><Info>The virtual hardware</Info>"
         "<System><vssd:ElementName>Virtual Hardware Family</vssd:ElementName><vssd:InstanceID>0</vssd:InstanceID>"
@@ -359,7 +370,14 @@ async def restore(args: argparse.Namespace, password: str) -> None:
     ref = parse_ref(args.ref)
     async with Session() as session:
         repo = await open_repository(session, ref, profile=args.profile, key=args.key)
-        plan = await plan_restore(repo, ref, firmware=args.firmware)
+        plan = await plan_restore(
+            repo,
+            ref,
+            firmware=args.firmware,
+            holes=Holes(args.holes),
+            unused=Unused(args.unused),
+            need_os=args.guest_id == "auto",
+        )
         describe_plan(plan, requested_firmware=args.firmware)
         if args.dry_run:
             return
@@ -395,7 +413,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--host", help="under vCenter: the ESXi host to restore on, as vCenter names it")
     parser.add_argument("--datastore", help="datastore for the VM and its disks")
     parser.add_argument("--network", help="give the VM a vmxnet3 NIC on this port group")
-    parser.add_argument("--guest-id", default="otherGuest64", help="vSphere guest OS id (default: otherGuest64)")
+    parser.add_argument(
+        "--guest-id",
+        default="auto",
+        help="vSphere guest OS id; auto takes the guest system the disks hold: windows9_64Guest for Windows, "
+        "otherLinux64Guest for Linux, otherGuest64 for another or one not known (default)",
+    )
     parser.add_argument("--power-on", action="store_true", help="power the VM on once restored")
     parser.add_argument(
         "--upload",

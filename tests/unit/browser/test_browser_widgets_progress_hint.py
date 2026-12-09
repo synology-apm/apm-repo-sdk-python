@@ -14,6 +14,7 @@ from textual.containers import VerticalScroll
 from textual.widgets import DataTable, Static, Tree
 
 from support.pilot import wait_until
+from support.refs import browse_ref
 from synology_apm_repo.browser.core.unit.detail import DetailView
 from synology_apm_repo.browser.core.unit.model import DetailBody, DetailIdle, DetailLoading, DetailPreview
 from synology_apm_repo.browser.screens.detail_pane import DetailLoadingSink, DetailPane
@@ -24,12 +25,11 @@ from synology_apm_repo.browser.widgets.progress_hint import (
     TreeNodeLoadingSink,
 )
 from synology_apm_repo.sdk.units.base import Node
-from synology_apm_repo.sdk.units.node_ref import NodeRef
 from unit.browser.browse_screen_fakes import open_browse_screen
 
 
 def _node(name: str) -> Node:
-    return Node(ref=NodeRef("repo", ("root", name)), name=name, is_leaf=True)
+    return Node(ref=browse_ref("repo", "root", name), name=name, is_leaf=True)
 
 
 async def test_breadcrumb_sink_shows_and_hides_on_the_screens_breadcrumb() -> None:

@@ -7,6 +7,7 @@ from typing import cast
 import pytest
 
 from support.fakes import faithful_to
+from synology_apm_repo.sdk import Admit
 from synology_apm_repo.sdk.cachemanager import DEFAULT_LIMITS
 from synology_apm_repo.sdk.storage.base import Entry, ObjectStore
 from synology_apm_repo.sdk.storage.dircache import DirCache, split_seq_suffix
@@ -43,7 +44,7 @@ class _CountingStore:
         self._entries = {path: [Entry(name, None) for name in names] for path, names in entries.items()}
         self.listdir_calls: list[str] = []
 
-    async def read(self, path: str, offset: int = 0, length: int | None = None) -> bytes:
+    async def read(self, path: str, offset: int = 0, length: int | None = None, *, admit: Admit = Admit.CACHE) -> bytes:
         raise NotImplementedError
 
     async def size(self, path: str) -> int:

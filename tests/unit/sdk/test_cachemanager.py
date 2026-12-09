@@ -79,7 +79,7 @@ class TestKeyed:
         assert await resolving == "value-1"  # the waiter still gets its value
         assert len(cache) == 0  # but a result from before the invalidation is not kept
 
-    async def test_a_failed_fetch_in_flight_is_reported_as_an_exception_group(self) -> None:
+    async def test_a_failed_fetch_in_flight_fails_only_its_caller(self) -> None:
         gate = asyncio.Event()
 
         async def failing(key: int) -> str:
@@ -96,11 +96,8 @@ class TestKeyed:
 
         with pytest.raises(OSError, match="boom"):
             await resolving
-        with pytest.raises(
-            ExceptionGroup, match=r"CacheManager\.invalidate\(\) failed for one or more caches"
-        ) as exc_info:
-            await invalidating
-        assert isinstance(exc_info.value.exceptions[0], ExceptionGroup)
+        await invalidating
+        assert len(cache) == 0
 
     async def test_on_invalidate_replaces_the_default_hook(self) -> None:
         closed: list[str] = []
@@ -200,8 +197,8 @@ class TestInvalidateOrder:
 def test_default_limits_match_the_documented_bounds() -> None:
     assert CacheLimits() == DEFAULT_LIMITS
     assert DEFAULT_LIMITS.bucket_readers == 16
-    assert DEFAULT_LIMITS.bucket_readers_interactive == 64
+    assert DEFAULT_LIMITS.bucket_readers_interactive == 256
     assert DEFAULT_LIMITS.chunks == 4096
     assert DEFAULT_LIMITS.composition_records == 64
-    assert DEFAULT_LIMITS.composition_pages == 128
+    assert DEFAULT_LIMITS.composition_page_bytes == 32 << 20
     assert DEFAULT_LIMITS.saas_streams == 8

@@ -3,9 +3,11 @@ checked on synthetic data, then run over every committed fixture.
 
 Every ``tests/fixtures/*.json.gz`` is decoded the way the SDK decodes it (a
 whole zstd or aHlT file, every pool chunk a bucket read covers, decrypted
-under the vault keys the samples' key strings unwrap) and searched for an
-email address outside the reserved domains or a Windows domain SID other
-than the synthetic one; a chunk that does not decode fails too, since it
+under the vault keys the samples' key strings unwrap) and searched for what
+``find_identifying`` counts as identifying (an email address outside the
+reserved domains, a Windows domain SID, a private IPv4 address, an
+auto-generated computer name or a user profile name, each other than its
+synthetic form); a chunk that does not decode fails too, since it
 could not be searched. Every ``.gz`` fixture's gzip header carries no file
 name or timestamp, and every tar member is owned by root.
 """
@@ -31,6 +33,9 @@ from support.recording.fixture_privacy import (
     fixture_findings,
     gzip_findings,
     harvest_vault_keys,
+    synthetic_computer_name,
+    synthetic_ipv4,
+    synthetic_profile_name,
     tar_findings,
 )
 from support.recording.fixture_store import load_fixture_text
@@ -116,8 +121,80 @@ def test_a_domain_sid_other_than_the_synthetic_one_is_identifying() -> None:
     assert find_identifying(f"{_FOREIGN_SID}-500".encode("utf-16-le")) == {_FOREIGN_SID}
 
 
+def test_a_synthetic_sid_of_another_length_is_not_identifying() -> None:
+    assert find_identifying(b"S-1-5-21-1-22-3333-500 S-1-5-21-1-22-3334-500") == {"S-1-5-21-1-22-3334"}
+
+
 def test_well_known_sids_are_not_identifying() -> None:
     assert find_identifying(b"S-1-5-18 S-1-5-32-544 S-1-1-0") == set()
+
+
+@pytest.mark.parametrize("address", ["10.0.0.1", "172.20.1.254", "192.168.1.10"])
+def test_a_private_ipv4_address_is_identifying(address: str) -> None:
+    assert find_identifying(f"DhcpServer={address};".encode()) == {address}
+    assert find_identifying(address.encode("utf-16-le")) == {address}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "10.11.111.111",  # synthetic
+        "192.168.137.1",  # a Windows default
+        "8.8.8.8",
+        "172.32.0.1",
+        "edk2-20990101-10.3.0.1s0",
+        "version 1.10.0.0.1",
+        "10.0.19041.1",
+    ],
+)
+def test_synthetic_public_and_non_addresses_are_not_identifying(text: str) -> None:
+    assert find_identifying(text.encode()) == set()
+
+
+def test_a_synthetic_address_keeps_the_first_octet_and_each_octets_length() -> None:
+    assert synthetic_ipv4("10.20.198.7") == "10.11.111.1"
+
+
+def test_an_auto_generated_computer_name_is_identifying() -> None:
+    data = "host DESKTOP-AB12CD3, WIN-0A1B2C3D4E5".encode("utf-16-le")
+    assert find_identifying(data) == {"DESKTOP-AB12CD3", "WIN-0A1B2C3D4E5"}
+    assert synthetic_computer_name("DESKTOP-AB12CD3") == "DESKTOP-0000000"
+    assert find_identifying(b"DESKTOP-0000000 Desktop-Package DESKTOP-PROVISIONING") == set()
+
+
+@pytest.mark.parametrize(
+    ("path", "name"),
+    [
+        ("C:\\Users\\jane\\AppData", "jane"),
+        ("/home/jane.doe/.bashrc", "jane.doe"),
+        ("\\Users\\Jane Doe\\x", "Jane Doe"),
+        ("/home/張三/x", "張三"),
+        ("C:\\Users\\José\\x", "José"),
+    ],
+)
+def test_a_user_profile_in_a_path_is_identifying(path: str, name: str) -> None:
+    assert find_identifying(path.encode()) == {name}
+    assert find_identifying(path.encode("utf-16-le")) == {name}
+
+
+@pytest.mark.parametrize(
+    "path", ["C:\\Users\\Public\\Desktop", "C:\\Users\\Default User\\x", "\\Users\\All Users", "/home/jxx0/x"]
+)
+def test_built_in_and_synthetic_profiles_are_not_identifying(path: str) -> None:
+    assert find_identifying(path.encode()) == set()
+
+
+def test_a_synthetic_profile_name_keeps_its_first_character_case_and_length() -> None:
+    assert synthetic_profile_name("Jane.Doe2") == "Jxxx.Xxx0"
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-16-le"])
+@pytest.mark.parametrize("name", ["張三", "José", "Ölund"])
+def test_a_synthetic_non_ascii_profile_name_keeps_its_encoded_length_and_no_letter(name: str, encoding: str) -> None:
+    synthetic = synthetic_profile_name(name, encoding)
+    assert len(synthetic.encode(encoding)) == len(name.encode(encoding))
+    assert synthetic.isascii() and synthetic[1:] == "x" * (len(synthetic) - 1)
+    assert synthetic[0] == (name[0] if name[0].isascii() else "x")
 
 
 # --- fixture_findings -------------------------------------------------------

@@ -1,6 +1,6 @@
 """Provider dispatch. Lives in ``units``, not ``catalog``, so ``catalog`` never
 has to import ``units`` and form a cycle. ``target_type in {VM,PC,PS}`` ->
-``DeviceProvider``; ``FS`` -> ``FsProvider``; SaaS (GWS/M365) routes through
+``DiskViews``; ``FS`` -> ``FsProvider``; SaaS (GWS/M365) routes through
 ``saas_provider_for``, which picks an application-layer provider by the
 owning ``Workload``'s catalog-derived ``sub_type`` and degrades to
 ``RawObjectProvider`` on recognition failure.
@@ -16,8 +16,6 @@ from ..catalog.version import Version
 from ..catalog.workload import DEVICE_TARGET_TYPES, SaasSubType, TargetType, Workload
 from ..dedup.repository import DedupRepo
 from ..errors import UnsupportedDataFormatError
-from .base import ClosableUnitProvider
-from .device import DeviceProvider
 from .fs import FsProvider
 from .saas.calendar import open_calendar_provider
 from .saas.composite_provider import CompositeSaasProvider
@@ -31,11 +29,8 @@ from .saas.raw_object import RawObjectProvider
 from .saas.site import open_site_provider
 from .saas.stream import SaasStreamCache
 from .saas.teams_chat import TeamsChatProvider
-
-#: ``target_type`` values ``DeviceProvider`` serves; with FS, every one in
-#: ``DEVICE_TARGET_TYPES``, which ``provider_for`` alone builds a provider for.
-_DEVICE_PROVIDER_TYPES = DEVICE_TARGET_TYPES - {TargetType.FS}
-
+from .unit_provider import ClosableUnitProvider
+from .volumes import DiskViews
 
 _ProviderFactory = SaasProviderFactory[ClosableUnitProvider]
 
@@ -91,16 +86,17 @@ def is_supported(workload: Workload) -> bool:
 
 
 async def provider_for(repo: DedupRepo, version: Version) -> ClosableUnitProvider:
-    """Return the right ``ClosableUnitProvider`` for ``version``, based on
-    its ``target_type`` alone (VM/PC/PS/FS only). Does no I/O.
+    """Return the right ``ClosableUnitProvider`` for a VM/PC/PS/FS ``version``, based on
+    its ``target_type`` alone: a version of disks' ``DiskViews``, an FS version's
+    ``FsProvider``. Does no I/O.
 
     Raises:
         UnsupportedDataFormatError: ``version.target_type`` is a SaaS type
             (GWS/M365) — those need the owning ``Workload`` too (for
             ``sub_type``); call ``saas_provider_for`` instead.
     """
-    if version.target_type in _DEVICE_PROVIDER_TYPES:
-        return await DeviceProvider.create(repo, version)
+    if version.holds_disks:
+        return await DiskViews.create(repo, version)
     if version.target_type == TargetType.FS:
         return FsProvider(repo, version)
     raise UnsupportedDataFormatError(

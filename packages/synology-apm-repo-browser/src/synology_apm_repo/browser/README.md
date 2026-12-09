@@ -32,16 +32,18 @@ tree, `TYPE_CHECKING` imports included):
   whatever a screen renders that derives from the model (filtered rows, the
   breadcrumb) is a `core/*/select.py` selector, so a screen dispatches and
   renders without re-deriving either; it keeps only checks on its own
-  widgets. `core/connect/validate.py` holds plain validation functions for
-  a screen with no `Store`, and `runtime/connect.py` their I/O counterpart
-  (building the store, scanning it), so `ConnectDialog` keeps only its
-  widgets.
+  widgets. `core/connect/` holds plain functions for a screen with no
+  `Store` (`validate.py`; `local_places.py`, what the file system offers;
+  `local_picker.py`, the local folder picker's state, transitions and
+  rows), and `runtime/connect.py` their I/O counterpart (listing local
+  folders and volumes, opening and scanning the store), so `ConnectDialog`
+  and its `LocalPathPicker` keep only their widgets.
 - **`runtime/`** may import Textual. `store.py`'s `Store[Model, Msg, Cmd]`
   is the dispatch loop: drains messages through `update()`, notifies
   subscribers once per drained batch, then performs every returned `Cmd`.
   Each `Store`'s `*_effects.py` turns its `Cmd` values into workers. A
   frozen `Model` refers to a live, closable SDK object (a `Repository`, a
-  `UnitProvider`) by a `RepoHandle`/`ProviderHandle` (`core/keys.py`); the
+  version's `VersionViews`) by a `RepoHandle`/`ViewsHandle` (`core/keys.py`); the
   object itself lives in `resources.py`'s app-wide `ResourceTable` and is
   dereferenced only inside effects. Route a new `Store`-backed screen's
   closable resources through it the same way.
@@ -94,19 +96,13 @@ cursor/expansion state (already preserved by reconciliation).
   loop (`@work` or `run_worker`), never `thread=True`.** A per-dispatch
   worker is `run_worker(functools.partial(...), group=...)`: a bare lambda
   fails Textual's coroutine-function check. Host a worker on `self.app`
-  when it must outlive the screen that started it (closing a provider or
+  when it must outlive the screen that started it (closing a version's views or a
   repository, an export): a screen-hosted worker is cancelled when the
-  screen unmounts, or as soon as its removal starts for a screen mixing in
-  `ReleasesOnPrune` (below).
-- **A screen whose workers or store subscriptions write to its widgets
-  mixes in `screens/_shared/prune_release.py`'s `ReleasesOnPrune`**
-  (`NavigableScreen` already does).
-  Textual removes a popped screen's widgets before its `on_unmount`, and
-  workers and store dispatches, unlike the screen's own timers and
-  watchers, keep running in between. `ReleasesOnPrune` cancels the
-  screen's workers as removal starts, then runs `_release_on_prune`
-  (`StoreScreen` closes its store, `ExportScreen` unsubscribes from the
-  app store).
+  screen's removal starts (`BrowserScreen`, below).
+- **Every screen subclasses `screens/_shared/base.py`'s `BrowserScreen[T]`
+  (a full screen) or `BrowserModal[T]` (a dialog), and nothing else from
+  Textual**, and no mixin subclasses a Textual class (`screens/_shared/base.py`
+  says why); `test_browser_screens_shared_base.py` checks it.
 - **A `screens/*.py` worker uses `work` from `widgets/worker_progress.py`,
   and a `runtime/*_effects.py` dispatch uses `run_worker_with_progress`/
   `run_worker_no_progress`** (enforced by ruff's `TID251` ban on
@@ -140,13 +136,13 @@ cursor/expansion state (already preserved by reconciliation).
   `screens/_shared/store_screen.py` `StoreScreen` instead, which builds the
   store (`_open_store`) and owns the teardown order: close the store (when
   removal starts), then on unmount drain the screen's own workers, then
-  `_after_store_closed` (`UnitScreen` closes its provider there).
+  `_after_store_closed` (`UnitScreen` closes its version's views there).
   **Everything else (`ConnectDialog`, `KeyDialog`, `ExportScreen`,
-  `WorklistScreen`, `HelpScreen`) is a centered `ModalScreen[T]`** mixing in
-  `AppStateMixin` when it needs typed `app_state` access, whether a
-  one-shot form or a live view of ongoing state (a job's progress, the jobs
-  list). A modal's binding chain stops at itself, so a modal that keeps
-  `COMMON_BINDINGS` also mixes in `DelegatesCommonActions`.
+  `WorklistScreen`, `HelpScreen`) is a centered `BrowserModal[T]`**, whether
+  a one-shot form or a live view of ongoing state (a job's progress, the jobs
+  list). A modal's binding chain stops at itself, so `BrowserModal` hands the
+  actions of `COMMON_BINDINGS` to the App: a dialog keeps `q`/`d`/`?` by
+  binding them, nothing more.
 - **`r` refreshes by dropping the repository's caches, not by reopening it.**
   A refresh's load command (`LoadRoot`, `LoadWorkloads`, `LoadVersions`)
   carries `invalidate=True`, and its effect calls
@@ -163,15 +159,25 @@ cursor/expansion state (already preserved by reconciliation).
 - **Reconnecting (`c`, or `Esc` on the root screen) is refused while an export is
   running or queued**, because it closes every open repository, including the
   one the export reads from.
-- **A provider is released through `ResourceTable.release_provider`**, which goes
-  via `Repository.release_provider` so the repository stops tracking it.
-- **A folder export opens its own provider** (`FolderExport` carries the
-  `Repository`/`Catalog`/`Version`, not the `UnitScreen`'s provider): that screen
-  releases its provider on navigating away while an export may still be queued
-  or running. The TUI has no `--force`, so any existing destination file
-  refuses the whole export before the first write.
+- **A version's views are released through `ResourceTable.release_views`**, which
+  goes via `Repository.release` so the repository stops tracking them.
+- **An export reads through the `UnitScreen`'s own views** (`ExportTarget`
+  carries their `ViewsHandle` and the node, an item or a folder, which the export
+  opens itself through `export_item`/`run_tree_export`): starting it holds them (`HoldViews`,
+  `ResourceTable.hold_views`) until it ends or, queued, is cancelled
+  (`ReleaseViews`), so the screen releasing them on navigating away closes them only
+  once the export is done with them. The TUI has no `--force`, so any existing
+  destination file refuses the whole export before the first write.
 - **`y` copies a canonical `NodeRef`; `g` navigates to one.** A new screen
   whose nodes are worth bookmarking supports both, through `NodeRef`.
+- **A version is shown in one view at a time** (`UnitModel.view`), read through the
+  one `VersionViews` the model holds as `views` until the root reloads or the screen
+  closes; a command about a node reads it through what read it
+  (`VersionViews.provider_for`), naming no view of its own. When the views switch
+  (`VersionViews.other`, a version of disks; the model's `switchable`), `b` shows the
+  other view and lands on the selection's `ViewSwitch.counterpart`; a `g` target is
+  parsed in the view shown, and one that view lacks but `VersionViews.locate` finds
+  `Elsewhere` switches to it, lands on it and says what it is (`other_view_message`).
 
 ## Adding a New Screen
 
@@ -193,7 +199,8 @@ cursor/expansion state (already preserved by reconciliation).
    indicator belongs.
 4. Show internal identifiers only in verbose mode, escape repository-derived
    text with `sdk.presentation`'s `safe()`, and put static user-visible
-   strings in `strings.py`.
+   strings in `strings.py`. A toast is plain text (`ApmRepoBrowserApp.notify`
+   turns markup off), so a name in it goes through `visible()` instead.
 5. Put a keybinding more than one screen shares into `keymap.py` (a
    screen-local one goes in that screen's own `BINDINGS`), give every new
    action an entry in `screens/help_screen.py`'s `_ACTION_CATEGORY`, and
@@ -212,8 +219,8 @@ cursor/expansion state (already preserved by reconciliation).
 ## Package Layout
 
 One module per screen under `screens/` (with `screens/_shared/` holding
-`NavigableScreen`, `StoreScreen`, `AppStateMixin` and the helpers screens
-share), and per
+`BrowserScreen`, `BrowserModal`, `NavigableScreen`, `StoreScreen` and the
+helpers screens share), and per
 reusable widget under `widgets/`. `app.py` owns the `App` and session
 lifecycle; `keymap.py` holds the keybindings screens share; `strings.py`
 the static user-visible strings; `worker_drain.py` the bounded wait for

@@ -9,7 +9,7 @@ points directly at the file's bytes, with no application-layer wrapper.
 from __future__ import annotations
 
 from ...storage.table import Column, Table, as_int
-from ...units.provider_kit import mtime_from_raw, not_restorable
+from ...units.provider_kit import cell_detail, mtime_from_raw, not_restorable
 from ..base import ContentSource, UnitKind
 from .provider import (
     NodeExtras,
@@ -75,7 +75,8 @@ def _extras(provider: _Provider, row: Row) -> NodeExtras:
     # exposed for a caller's restore-integrity check.
     return NodeExtras(
         mtime=mtime_from_raw(row["mtime"]),
-        details={"content_object_id": row["content_object_id"], "hash": row.get("hash")},
+        details={"content_object_id": cell_detail(row["content_object_id"]), "hash": cell_detail(row.get("hash"))},
+        has_content=bool(row.get("content_object_id")),
     )
 
 

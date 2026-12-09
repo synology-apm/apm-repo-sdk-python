@@ -7,7 +7,6 @@ from types import ModuleType
 
 import pytest
 
-from support.disk_fs_sibling import no_disk_fs_sibling as no_disk_fs_sibling
 from synology_apm_repo.cli import repo_session
 from synology_apm_repo.sdk.storage.base import ObjectStore
 

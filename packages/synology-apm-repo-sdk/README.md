@@ -1,10 +1,10 @@
 # synology-apm-repo-sdk
 
 Offline, read-only Python SDK for the Synology APV/Object-Storage
-dedup backup repository on-disk format. No network access, no writes to the
-repository — it only decodes what's already on disk (local filesystem, a
-mounted S3/Azure object store, or an SMB share) into browsable catalogs,
-workloads, versions, and restorable files.
+dedup backup repository on-disk format. It never writes to the repository
+or talks to a backup server: it only decodes the repository's files (in a
+local directory, an S3 bucket or Azure container, or an SMB share) into
+browsable catalogs, workloads, versions, and restorable files.
 
 ## Install
 

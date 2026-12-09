@@ -76,7 +76,7 @@ matching `environment:` name.
 
 - `ci.yml` also runs as a reusable workflow (`workflow_call`) from `release.yml`; keep it free
   of anything that only makes sense for a push or a pull request.
-- `verified` looks for a CI run on the tagged commit, counting only `push` and `schedule` runs
+- `verified` looks for a CI run on the tagged commit, counting only `push` runs
   (a pull request's run tests a merge commit): passed skips `ci`, running is waited for,
   failed stops the release, and cancelled, absent or an API error runs `ci`, the whole of
   `ci.yml`. Any doubt runs CI; never make it skip. `advisories` runs every time, `gate`

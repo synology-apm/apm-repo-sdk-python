@@ -1,4 +1,11 @@
-"""``synology-apm-repo-cli verify <repo> [--level quick|full]`` — integrity check."""
+"""``synology-apm-repo-cli verify <repo> [--level quick|full] [--guest] [--data]`` — integrity check.
+
+Without ``--guest``/``--data`` it checks the repository's own data at ``--level``. ``--guest``
+checks the guest file systems inside the disk versions instead (``VerifyScope.GUEST``);
+``--data`` adds every guest file's content (``GUEST_DATA``) and implies ``--guest``.
+``--json`` prints ``{"level", "scope", "problem_count", "findings"}``, ``scope`` the
+checked parts' names (``["guest", "guest_data"]``).
+"""
 
 from __future__ import annotations
 
@@ -17,15 +24,17 @@ from synology_apm_repo.cli.state import CliState
 from synology_apm_repo.cli.strings import (
     VERIFY_CONCURRENT_DECODES_HELP,
     VERIFY_CONCURRENT_READS_HELP,
+    VERIFY_DATA_HELP,
+    VERIFY_GUEST_HELP,
     VERIFY_LEVEL_HELP,
 )
-from synology_apm_repo.sdk import Finding, VerifyLevel, VerifyTuning
+from synology_apm_repo.sdk import Finding, VerifyLevel, VerifyOptions, VerifyScope, VerifyTuning
 from synology_apm_repo.sdk.presentation import VerifySummary, group_count_label, safe, summarize_findings
 
 
-def _build_report(summary: VerifySummary, level: VerifyLevel, *, verbose: bool) -> dict[str, object]:
-    """``--json``'s object: the level, the unresolved-finding count exit
-    status 3 is decided by, and every finding."""
+def _build_report(summary: VerifySummary, options: VerifyOptions, *, verbose: bool) -> dict[str, object]:
+    """``--json``'s object: the level, what was checked, the unresolved-finding
+    count exit status 3 is decided by, and every finding."""
     # ref is an internal NodeRef identifier, so it is --verbose-gated.
     findings = [
         {
@@ -37,17 +46,24 @@ def _build_report(summary: VerifySummary, level: VerifyLevel, *, verbose: bool) 
         }
         for f in summary.findings
     ]
-    return {"level": level.value, "problem_count": summary.problem_count, "findings": findings}
+    return {
+        "level": options.level.value,
+        "scope": options.scope.names,
+        "problem_count": summary.problem_count,
+        "findings": findings,
+    }
 
 
 def _finding_ref_suffix(finding: Finding, *, verbose: bool) -> str:
     return f" ({safe(finding.ref)})" if verbose and finding.ref is not None else ""
 
 
-def _render_human(summary: VerifySummary, level: VerifyLevel, *, verbose: bool) -> None:
-    headline = summary.headline(level.value)
+def _render_human(summary: VerifySummary, options: VerifyOptions, *, verbose: bool) -> None:
+    # A level says how deep the repository's own data was checked: none applies without it.
+    level = options.level.value if VerifyScope.REPOSITORY in options.scope else None
+    headline = summary.headline(level)
     if headline is None:
-        console.print(f"[green]clean[/green] — no findings at level={level.value}")
+        console.print("[green]clean[/green] — no findings" + (f" at level={level}" if level is not None else ""))
         return
     console.print(headline)
     # Every group, even a single-member one, renders header plus instance lines.
@@ -64,14 +80,23 @@ def _render_human(summary: VerifySummary, level: VerifyLevel, *, verbose: bool) 
             console.print(line + _finding_ref_suffix(aug.finding, verbose=verbose))
 
 
-def _tuning(*, concurrent_reads: int | None, concurrent_decodes: int | None) -> VerifyTuning | None:
-    """The ``VerifyTuning`` the given flags ask for, the SDK's defaults for the rest; ``None`` when neither is given."""
+def _tuning(*, concurrent_reads: int | None, concurrent_decodes: int | None) -> VerifyTuning:
+    """The ``VerifyTuning`` the given flags ask for, the SDK's defaults for the rest."""
     given = {
         name: value
         for name, value in (("max_concurrent_reads", concurrent_reads), ("max_concurrent_decodes", concurrent_decodes))
         if value is not None
     }
-    return VerifyTuning(**given) if given else None
+    return VerifyTuning(**given)
+
+
+def _scope(*, guest: bool, data: bool) -> VerifyScope:
+    """What ``--guest``/``--data`` ask to check: the repository's own data without them,
+    the guest file systems instead with ``--guest``, their files' content too with
+    ``--data`` (which implies ``--guest``)."""
+    if data:
+        return VerifyScope.GUEST | VerifyScope.GUEST_DATA
+    return VerifyScope.GUEST if guest else VerifyScope.REPOSITORY
 
 
 @typer_async
@@ -86,18 +111,26 @@ async def verify(
     concurrent_decodes: Annotated[
         int | None, typer.Option("--concurrent-decodes", min=1, help=VERIFY_CONCURRENT_DECODES_HELP)
     ] = None,
+    guest: Annotated[bool, typer.Option("--guest", help=VERIFY_GUEST_HELP)] = False,
+    data: Annotated[bool, typer.Option("--data", help=VERIFY_DATA_HELP)] = False,
     profile: ProfileOption = None,
 ) -> None:
     """Run an integrity check against REPO and report every Finding; exits 3 when any is still unresolved."""
     state: CliState = ctx.obj
     verify_meter = build_progress_meter(state)
-    tuning = _tuning(concurrent_reads=concurrent_reads, concurrent_decodes=concurrent_decodes)
+    options = VerifyOptions(
+        level,
+        _scope(guest=guest, data=data),
+        _tuning(concurrent_reads=concurrent_reads, concurrent_decodes=concurrent_decodes),
+    )
     async with opened_repo_or_profile(ctx, repo, key, profile=profile) as repository:
         # Two stages: one "items" tick per discovered workload/version, then
         # one per bucket checked ("bytes" at FULL, "buckets" at QUICK).
-        summary = summarize_findings(await repository.verify(level, progress=verify_meter.update, tuning=tuning))
+        # With --guest, one "items" tick per disk version verified.
+        findings = await repository.verify(options, progress=verify_meter.update)
+        summary = summarize_findings(findings)
 
-    report = _build_report(summary, level, verbose=state.verbose)
-    render(console, state, json=report, human=lambda: _render_human(summary, level, verbose=state.verbose), page=True)
+    report = _build_report(summary, options, verbose=state.verbose)
+    render(console, state, json=report, human=lambda: _render_human(summary, options, verbose=state.verbose), page=True)
     if summary.problem_count:
         raise typer.Exit(code=ExitCode.FINDINGS)

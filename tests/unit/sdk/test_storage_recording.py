@@ -31,7 +31,7 @@ async def test_tracing_passes_through_to_backing(backing: LocalFsStore) -> None:
     assert await tracer.read("a.txt") == b"0123456789"
     assert await tracer.size("a.txt") == 10
     assert await tracer.exists("a.txt") is True
-    assert await tracer.listdir("") == [Entry("a.txt", 10), Entry("sub", None)]
+    assert await tracer.listdir("") == [Entry("a.txt", 10), Entry("sub", None, is_dir=True)]
 
 
 async def test_tracing_close_forwards_to_the_backing_store() -> None:
@@ -101,6 +101,6 @@ async def test_tracing_a_listing_is_one_listdir_event_counting_its_entries(backi
 
     entries = await tracer.listdir("")
 
-    assert entries == [Entry("a.txt", 10), Entry("sub", None)]
+    assert entries == [Entry("a.txt", 10), Entry("sub", None, is_dir=True)]
     assert [(e.method, e.path, e.result_length) for e in events] == [("listdir", "", 2)]
     assert events[0].started > 0

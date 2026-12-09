@@ -9,10 +9,10 @@ from synology_apm_repo.browser.core.keys import (
     CatalogKey,
     Epoch,
     JobId,
-    ProviderHandle,
     RepoHandle,
     RequestId,
     Slot,
+    ViewsHandle,
     WorkloadKey,
     is_stale,
 )
@@ -99,5 +99,5 @@ def test_is_stale_is_true_when_the_slot_has_nothing_in_flight_at_all() -> None:
     assert is_stale(Epoch(1), {}, slot, Epoch(1), RequestId(3)) is True
 
 
-def test_a_provider_handle_never_equals_a_repo_handle_with_the_same_id() -> None:
-    assert RepoHandle(1) != ProviderHandle(1)  # type: ignore[comparison-overlap]
+def test_a_views_handle_never_equals_a_repo_handle_with_the_same_id() -> None:
+    assert RepoHandle(1) != ViewsHandle(1)  # type: ignore[comparison-overlap]

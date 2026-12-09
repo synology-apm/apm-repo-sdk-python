@@ -12,7 +12,7 @@ import asyncio
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
-from ..errors import DataCorruptError, FormatError, NotFoundError, StorageBackendError
+from ..errors import DataCorruptError, DataMissingError, FormatError, NotFoundError, StorageBackendError
 from ..findings import Finding, Stage, Symptom
 from ..format.bucket import expected_bucket_size
 from ..format.composition import (
@@ -67,7 +67,7 @@ async def check_composition_header(reader: CompositionReader, *, path: str) -> F
     skips. Call once per distinct ``(stream_id, session_id)``."""
     try:
         await reader.verify_header()
-    except NotFoundError as exc:
+    except (NotFoundError, DataMissingError) as exc:
         return Finding(Stage.COMPOSITION, Symptom.DATA_MISSING, path, str(exc))
     except FormatError as exc:
         return Finding(Stage.COMPOSITION, Symptom.CORRUPTION, path, str(exc))
@@ -83,7 +83,7 @@ async def check_record_head(
     try:
         raw = await reader.read_at(comp_offset, RECORD_HEAD_LENGTH)
         return None, parse_record_head(raw)
-    except NotFoundError as exc:
+    except (NotFoundError, DataMissingError) as exc:
         return Finding(Stage.FILE_MAP, Symptom.DATA_MISSING, path, str(exc)), None
     except FormatError as exc:
         return Finding(Stage.FILE_MAP, Symptom.CORRUPTION, path, str(exc)), None
@@ -150,10 +150,9 @@ async def check_map_and_attr_crc(
     Returns:
         ``(findings, verified_array, repaired_array)``, at most one array
         set: the chunk-map array bytes ``map_crc`` confirmed as read, or the
-        ones a parity repair confirmed. A caller that re-reads this array
-        must pass a non-``None`` ``repaired_array`` to
-        ``CompositionRecord.seed_pages_from_array``, or it reads the
-        still-corrupted on-disk bytes.
+        ones a parity repair confirmed. A caller walks a non-``None``
+        ``repaired_array`` through ``DedupFile.with_repaired_map``: the
+        stored record reads the still-corrupted bytes.
     """
     if record_head.map_num == 0:
         return [], None, None
@@ -162,7 +161,7 @@ async def check_map_and_attr_crc(
     map_array_len = record_head.map_num * CHUNK_MAP_RECORD_LENGTH
     try:
         combined_raw = await reader.read_at(map_array_off, map_array_len + record_head.attr_leng)
-    except (NotFoundError, FormatError) as exc:
+    except (NotFoundError, DataMissingError, FormatError) as exc:
         return [Finding(Stage.COMPOSITION, Symptom.DATA_MISSING, path, str(exc))], None, None
     array_raw = combined_raw[:map_array_len]
     attr_raw = combined_raw[map_array_len:]

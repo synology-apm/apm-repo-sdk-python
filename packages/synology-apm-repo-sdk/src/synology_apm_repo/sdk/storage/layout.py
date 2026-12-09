@@ -5,12 +5,13 @@ Two shapes exist, both at a fixed depth:
 - **Vault** (APV, or any local-filesystem Copy destination): a directory
   (conventionally ``@ActiveProtectVault``; detection is by marker, not name)
   *is* the repository root, one level under the admin-chosen shared folder.
-  Identified by ``repo_info``, ``link.key`` and ``.fully_created`` together
-  at that path. One repository per root, one vault per shared folder.
+  Identified by ``repo_info`` (bare or ``repo_info.<N>``), ``link.key`` and
+  ``.fully_created`` together at that path. One repository per root, one
+  vault per shared folder.
 - **Object storage** (S3/Azure landed copies): the root contains an
   ``@ActiveProtectData/<12-char-repo-id>/`` subtree, possibly with several
   sibling ``<repo-id>`` directories, and a parallel
-  ``@ActiveProtectKey/{userKey,link}/`` tree one level up from
+  ``@ActiveProtectKey/{userKey,link}/`` tree beside
   ``@ActiveProtectData``. Each ``<repo-id>`` is an independent repository
   sharing the same key tree.
 
@@ -29,10 +30,12 @@ from __future__ import annotations
 
 import dataclasses
 import enum
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Collection
 
-from ..errors import NotFoundError
-from .base import ObjectStore, join_path, list_names
+from ..concurrency import bounded_gather_first_error
+from ..errors import NotFoundError, PermissionDeniedError
+from .base import ObjectStore, join_path
+from .dircache import split_seq_suffix
 
 _DATA_DIR = "@ActiveProtectData"
 _VAULT_DIR = "@ActiveProtectVault"
@@ -40,8 +43,11 @@ _KEY_DIR = "@ActiveProtectKey"
 REPO_INFO_NAME = "repo_info"
 """The logical name of the repository-root ``repo_info`` file, as
 FORMAT-SPEC.md's repo_info section defines it."""
-_VAULT_MARKERS = (REPO_INFO_NAME, "link.key", ".fully_created")
+#: The vault markers besides ``repo_info``; neither carries a suffix.
+_VAULT_BARE_MARKERS = ("link.key", ".fully_created")
 _DEFAULT_MAX_DEPTH = 2
+#: A bucket's catalog directories listed at once.
+_CATALOG_LISTINGS = 16
 
 
 class RepoKind(enum.Enum):
@@ -72,22 +78,52 @@ class RepoLayout:
     repo_id: str | None = None
 
 
-async def _looks_like_vault_root(store: ObjectStore, path: str) -> bool:
-    for marker in _VAULT_MARKERS:
-        if not await store.exists(join_path(path, marker)):
-            return False
-    return True
+def _is_vault(names: Collection[str]) -> bool:
+    """Whether a directory listing ``names`` holds a bare ``repo_info``,
+    ``link.key`` and ``.fully_created``; ``_is_vault_with_suffixed_repo_info``
+    covers a ``repo_info.<N>``."""
+    return REPO_INFO_NAME in names and _has_bare_vault_markers(names)
 
 
-async def _looks_like_object_store_repo(store: ObjectStore, repo_root: str) -> bool:
-    return await store.exists(join_path(repo_root, "db")) and await store.exists(join_path(repo_root, "@data"))
+def _is_vault_with_suffixed_repo_info(names: Collection[str]) -> bool:
+    """Whether a listing ``names``, already known to hold ``db`` and
+    ``@data``, is a vault whose ``repo_info`` exists only as
+    ``repo_info.<N>`` (FORMAT-SPEC.md: Sequence suffixes)."""
+    return _has_bare_vault_markers(names) and any(
+        base == REPO_INFO_NAME and seq is not None for base, seq in map(split_seq_suffix, names)
+    )
 
 
-async def _safe_listdir(store: ObjectStore, path: str) -> list[str]:
+def _has_bare_vault_markers(names: Collection[str]) -> bool:
+    return all(marker in names for marker in _VAULT_BARE_MARKERS)
+
+
+def _is_object_store_repo(names: Collection[str]) -> bool:
+    return "db" in names and "@data" in names
+
+
+async def _names(store: ObjectStore, path: str) -> dict[str, bool]:
+    """What ``path`` lists, each name with its ``Entry.is_dir``; empty when
+    it does not exist.
+
+    Raises:
+        PermissionDeniedError: ``path`` cannot be listed.
+    """
     try:
-        return await list_names(store, path)
+        return {entry.name: entry.is_dir for entry in await store.listdir(path)}
     except NotFoundError:
-        return []
+        return {}
+
+
+async def _found_names(store: ObjectStore, path: str) -> dict[str, bool]:
+    """``_names`` of a directory the scan came across (not the one it was
+    pointed at), empty when it cannot be listed either: a locked folder (a
+    NAS ``#recycle``) holds no repository the scan can open, and does not
+    stop the scan."""
+    try:
+        return await _names(store, path)
+    except PermissionDeniedError:
+        return {}
 
 
 def _data_dir_ancestor(root: str) -> tuple[str, str] | None:
@@ -102,21 +138,29 @@ def _data_dir_ancestor(root: str) -> tuple[str, str] | None:
     return "/".join(segments[:-2]), segments[-1]
 
 
-async def _bucket_at(store: ObjectStore, root: str) -> tuple[str | None, list[str]] | None:
-    """For a bucket root (one holding ``@ActiveProtectData``), its
-    ``@ActiveProtectKey`` directory (``None`` if absent) and its valid
-    repository ids, sorted; ``None`` when ``root`` is not a bucket root."""
-    data_dir = join_path(root, _DATA_DIR)
-    if not await store.exists(data_dir):
+async def _bucket_at(store: ObjectStore, root: str, names: Collection[str]) -> tuple[str | None, list[str]] | None:
+    """For a bucket root (one listing ``names`` that hold ``@ActiveProtectData``),
+    its ``@ActiveProtectKey`` directory (``None`` if absent) and its valid
+    repository ids, sorted; ``None`` when ``root`` is not a bucket root. Its
+    catalog directories are listed ``_CATALOG_LISTINGS`` at once.
+
+    Raises:
+        PermissionDeniedError: ``@ActiveProtectData`` cannot be listed: the
+            bucket's catalogs cannot be known.
+    """
+    if _DATA_DIR not in names:
         return None
-    key_dir = join_path(root, _KEY_DIR)
-    resolved_key_dir = key_dir if await store.exists(key_dir) else None
-    repo_ids = [
-        repo_id
-        for repo_id in sorted(await _safe_listdir(store, data_dir))
-        if await _looks_like_object_store_repo(store, join_path(data_dir, repo_id))
-    ]
-    return resolved_key_dir, repo_ids
+    key_dir = join_path(root, _KEY_DIR) if _KEY_DIR in names else None
+    data_dir = join_path(root, _DATA_DIR)
+    candidates = sorted(name for name, is_dir in (await _names(store, data_dir)).items() if is_dir)
+    valid: set[str] = set()
+
+    async def check(repo_id: str) -> None:
+        if _is_object_store_repo(await _found_names(store, join_path(data_dir, repo_id))):
+            valid.add(repo_id)
+
+    await bounded_gather_first_error(candidates, check, max_concurrent=_CATALOG_LISTINGS)
+    return key_dir, [repo_id for repo_id in candidates if repo_id in valid]
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -149,30 +193,35 @@ class RepositoryLayout:
         return "/".join(s for s in self.repo_root.split("/") if s not in (_VAULT_DIR, _DATA_DIR))
 
 
-async def _repository_layout_at(store: ObjectStore, root: str) -> RepositoryLayout | None:
-    """Classify ``root`` itself, non-recursively. A root is a vault, a
-    bucket, or nothing, so there is at most one result; ``None`` means no
-    recognized shape.
+async def _repository_layout_at(store: ObjectStore, root: str, names: Collection[str]) -> RepositoryLayout | None:
+    """Classify ``root``, whose listing is ``names``, non-recursively. A root
+    is a vault, a bucket, or nothing, so there is at most one result;
+    ``None`` means no recognized shape. Reads only listings.
     """
-    if await _looks_like_vault_root(store, root):
+    if _is_vault(names):
         return RepositoryLayout(kind=RepoKind.VAULT, repo_root=root)
 
-    if (bucket := await _bucket_at(store, root)) is not None:
+    if (bucket := await _bucket_at(store, root, names)) is not None:
         key_root, repo_ids = bucket
         return RepositoryLayout(kind=RepoKind.OBJECT_STORE, repo_root=root, key_root=key_root, catalog_ids=repo_ids)
 
-    if await _looks_like_object_store_repo(store, root):
+    if _is_object_store_repo(names):
         # ``root`` is one catalog directory; if it is @ActiveProtectData/<repoId>,
         # the Repository is the whole bucket two levels up.
         ancestor = _data_dir_ancestor(root)
         if ancestor is not None:
             bucket_root, _narrowed_repo_id = ancestor
-            return await _repository_layout_at(store, bucket_root)
+            whole = await _repository_layout_at(store, bucket_root, await _found_names(store, bucket_root))
+            if whole is not None:
+                return whole
+            # The bucket root cannot be listed: ``root`` alone, as below.
+        # A vault holds db/ and @data too; one whose repo_info is only
+        # suffixed reaches here, told apart by its other markers.
+        if _is_vault_with_suffixed_repo_info(names):
+            return RepositoryLayout(kind=RepoKind.VAULT, repo_root=root)
         # No bucket-root ancestor: a single catalog (`catalog_ids=None`).
-        key_dir = join_path(root, _KEY_DIR)
-        return RepositoryLayout(
-            kind=RepoKind.OBJECT_STORE, repo_root=root, key_root=key_dir if await store.exists(key_dir) else None
-        )
+        key_root = join_path(root, _KEY_DIR) if _KEY_DIR in names else None
+        return RepositoryLayout(kind=RepoKind.OBJECT_STORE, repo_root=root, key_root=key_root)
 
     return None
 
@@ -187,19 +236,35 @@ async def iter_repository_layouts(
     vault's shared folder), yielding each as found. A bucket with several
     catalogs yields one ``RepositoryLayout`` whose ``catalog_ids`` lists them.
 
-    Only ``exists()``/``listdir()`` calls, never a scan into ``Pool``/
+    Only ``listdir()`` calls, never a scan into ``Pool``/
     ``Composition``/``db``. A found root ends the walk along its branch;
     otherwise ``max_depth`` (default 2, see the module docstring) bounds it.
+    A directory below ``root`` that cannot be listed counts as empty, except
+    a found bucket's ``@ActiveProtectData``.
+
+    Raises:
+        PermissionDeniedError: ``root`` itself, or a found bucket's
+            ``@ActiveProtectData``, cannot be listed.
     """
-    layout = await _repository_layout_at(store, root)
+    async for layout in _walk(store, root, await _names(store, root), max_depth):
+        yield layout
+
+
+async def _walk(
+    store: ObjectStore, root: str, names: dict[str, bool], max_depth: int
+) -> AsyncGenerator[RepositoryLayout, None]:
+    """``iter_repository_layouts`` from ``root``, whose listing is ``names``;
+    only its directories are walked into."""
+    layout = await _repository_layout_at(store, root, names)
     if layout is not None:
         yield layout
         return
 
     if max_depth <= 0:
         return
-    for child in sorted(await _safe_listdir(store, root)):
-        async for layout in iter_repository_layouts(store, join_path(root, child), max_depth=max_depth - 1):
+    for child in sorted(name for name, is_dir in names.items() if is_dir):
+        path = join_path(root, child)
+        async for layout in _walk(store, path, await _found_names(store, path), max_depth - 1):
             yield layout
 
 
@@ -243,8 +308,11 @@ async def detect_repository_layout(store: ObjectStore, root: str = "") -> Reposi
 
     Raises:
         NotFoundError: ``root`` is not a repository root.
+        PermissionDeniedError: ``root`` itself, or the
+            ``@ActiveProtectData`` of the bucket it is or lies in, cannot be
+            listed.
     """
-    layout = await _repository_layout_at(store, root)
+    layout = await _repository_layout_at(store, root, await _names(store, root))
     if layout is None:
         raise NotFoundError("no repository layout detected", ref=root)
     return layout

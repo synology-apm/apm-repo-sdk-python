@@ -16,12 +16,13 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import random
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Buffer, Callable, Sequence
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
 
+from support.composition import composition_root
 from support.format_builders import (
     mapping_record,
     zero_record,
@@ -33,12 +34,12 @@ from synology_apm_repo.sdk.dedup import export_scheduler as export_scheduler_mod
 from synology_apm_repo.sdk.dedup import local_file_sink as local_file_sink_mod
 from synology_apm_repo.sdk.dedup.composition_reader import CompositionReader
 from synology_apm_repo.sdk.dedup.dedup_file import DedupFile
-from synology_apm_repo.sdk.dedup.export_scheduler import ExportTuning, SharedExportTuning
+from synology_apm_repo.sdk.dedup.export_scheduler import ExportContext, ExportTuning
 from synology_apm_repo.sdk.dedup.export_sink import run_sink_export
 from synology_apm_repo.sdk.dedup.extent import ExportResult
 from synology_apm_repo.sdk.dedup.pool import Pool
 from synology_apm_repo.sdk.errors import NotFoundError
-from synology_apm_repo.sdk.export import LocalFileSink, run_export
+from synology_apm_repo.sdk.export import Destination, ExportOptions, Holes, LocalFileSink, run_export
 from synology_apm_repo.sdk.identifiers import SessionId, StreamId
 from synology_apm_repo.sdk.storage.dircache import DirCache
 from synology_apm_repo.sdk.storage.local import LocalFsStore
@@ -48,15 +49,15 @@ from synology_apm_repo.sdk.units.content.pcps_disk import (
     VirtualDiskContentSource,
     _winning_segments,
 )
-from unit.sdk.dedup_export_fakes import SegmentCollector
+from unit.sdk.dedup_export_fakes import SegmentCollector, export_context
 
 
 async def _run_local_file_export(
-    dst: Path, logical_size: int, *, sparse: bool, body: Callable[[LocalFileSink], Awaitable[ExportResult]]
+    dst: Path, logical_size: int, *, holes: Holes, body: Callable[[LocalFileSink], Awaitable[ExportResult]]
 ) -> ExportResult:
     """``run_sink_export`` into an unstaged ``LocalFileSink`` at ``dst``; ``body`` receives the open sink."""
-    sink = LocalFileSink(dst, staged=False)
-    return await run_sink_export(sink, logical_size, sparse=sparse, body=lambda: body(sink))
+    sink = LocalFileSink(dst, Destination.in_place())
+    return await run_sink_export(sink, logical_size, holes=holes, body=lambda: body(sink))
 
 
 _HEAD_OFF = 64
@@ -80,8 +81,8 @@ def two_fragment_disk(tmp_path: Path) -> VirtualDiskContentSource:
     store = LocalFsStore(tmp_path)
     dir_cache = DirCache(store)
     pool = Pool(store, "Pool", dir_cache)
-    comp_reader_a = CompositionReader(store, dir_cache, "Composition", StreamId(10), SessionId(1))
-    comp_reader_b = CompositionReader(store, dir_cache, "Composition", StreamId(11), SessionId(1))
+    comp_reader_a = CompositionReader(composition_root(store, dir_cache), StreamId(10), SessionId(1))
+    comp_reader_b = CompositionReader(composition_root(store, dir_cache), StreamId(11), SessionId(1))
     file_a = DedupFile(comp_reader_a, pool, _HEAD_OFF, size=_DISK_SIZE)
     file_b = DedupFile(comp_reader_b, pool, _HEAD_OFF, size=_DISK_SIZE)
     frag_a = DiskFragment(
@@ -115,8 +116,8 @@ def overlapping_fragment_disk(tmp_path: Path) -> VirtualDiskContentSource:
     store = LocalFsStore(tmp_path)
     dir_cache = DirCache(store)
     pool = Pool(store, "Pool", dir_cache)
-    comp_reader_early = CompositionReader(store, dir_cache, "Composition", StreamId(30), SessionId(1))
-    comp_reader_late = CompositionReader(store, dir_cache, "Composition", StreamId(31), SessionId(1))
+    comp_reader_early = CompositionReader(composition_root(store, dir_cache), StreamId(30), SessionId(1))
+    comp_reader_late = CompositionReader(composition_root(store, dir_cache), StreamId(31), SessionId(1))
     file_early = DedupFile(comp_reader_early, pool, _HEAD_OFF, size=_OVERLAP_DISK_SIZE)
     file_late = DedupFile(comp_reader_late, pool, _HEAD_OFF, size=_OVERLAP_DISK_SIZE)
     frag_early = DiskFragment(
@@ -147,13 +148,13 @@ def late_zero_over_early_data_disk(tmp_path: Path) -> VirtualDiskContentSource:
     dir_cache = DirCache(store)
     pool = Pool(store, "Pool", dir_cache)
     early = DedupFile(
-        CompositionReader(store, dir_cache, "Composition", StreamId(40), SessionId(1)),
+        CompositionReader(composition_root(store, dir_cache), StreamId(40), SessionId(1)),
         pool,
         _HEAD_OFF,
         size=_LATE_ZERO_DISK_SIZE,
     )
     late = DedupFile(
-        CompositionReader(store, dir_cache, "Composition", StreamId(41), SessionId(1)),
+        CompositionReader(composition_root(store, dir_cache), StreamId(41), SessionId(1)),
         pool,
         _HEAD_OFF,
         size=_LATE_ZERO_DISK_SIZE,
@@ -211,24 +212,30 @@ class TestOverlappingFragments:
         self, overlapping_fragment_disk: VirtualDiskContentSource, tmp_path: Path
     ) -> None:
         dst = tmp_path / "disk.img"
-        result = await run_export(overlapping_fragment_disk, LocalFileSink(dst, staged=False), sparse=False)
+        result = await run_export(
+            overlapping_fragment_disk, LocalFileSink(dst, Destination.in_place()), ExportOptions(holes=Holes.ZERO)
+        )
         assert dst.read_bytes() == await overlapping_fragment_disk.read(0, _OVERLAP_DISK_SIZE)
         # frag_early's ZERO extent is counted for [0, 4096), which frag_late
         # (starting at 4096) never overrides.
         assert result.zeros >= 4096
 
-    @pytest.mark.parametrize("sparse", [True, False])
+    @pytest.mark.parametrize("holes", list(Holes))
     async def test_export_writes_a_later_zero_declaration_over_an_earlier_fragments_data(
         self,
         late_zero_over_early_data_disk: VirtualDiskContentSource,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
-        sparse: bool,
+        holes: Holes,
     ) -> None:
         """The later fragment's ZERO wins over earlier data even when the file is preallocated."""
         monkeypatch.setattr(local_file_sink_mod, "preallocate", lambda fd, size: True)
         dst = tmp_path / "disk.img"
-        await run_export(late_zero_over_early_data_disk, LocalFileSink(dst, staged=False), sparse=sparse)
+        await run_export(
+            late_zero_over_early_data_disk,
+            LocalFileSink(dst, Destination.in_place()),
+            ExportOptions(holes=holes),
+        )
         expected = _LATE_ZERO_PLAINTEXT[0] + bytes(8192)
         assert dst.read_bytes() == expected
         assert await late_zero_over_early_data_disk.read(0, _LATE_ZERO_DISK_SIZE) == expected
@@ -237,7 +244,9 @@ class TestOverlappingFragments:
         self, overlapping_fragment_disk: VirtualDiskContentSource, tmp_path: Path
     ) -> None:
         result = await run_export(
-            overlapping_fragment_disk, LocalFileSink(tmp_path / "disk.img", staged=False), sparse=False
+            overlapping_fragment_disk,
+            LocalFileSink(tmp_path / "disk.img", Destination.in_place()),
+            ExportOptions(holes=Holes.ZERO),
         )
         # early fragment: winning [0, 4096) of zeros; late fragment: 2 chunks of data.
         assert result.zeros == 4096
@@ -300,6 +309,19 @@ class TestConstruction:
 
     def test_size_is_the_whole_disk_capacity(self, two_fragment_disk: VirtualDiskContentSource) -> None:
         assert two_fragment_disk.size == _DISK_SIZE
+
+
+class TestOnce:
+    async def test_a_disk_read_once_reads_the_same_bytes_and_caches_no_chunk(
+        self, two_fragment_disk: VirtualDiskContentSource
+    ) -> None:
+        once = two_fragment_disk.once()
+        assert [(f.fid, f.start, f.end) for f in once.fragments] == [
+            (f.fid, f.start, f.end) for f in two_fragment_disk.fragments
+        ]
+        whole = await once.read(0, _DISK_SIZE)
+        assert len(two_fragment_disk.fragments[0].dedup_file.pool._chunks) == 0
+        assert await two_fragment_disk.read(0, _DISK_SIZE) == whole
 
 
 class TestRead:
@@ -365,46 +387,40 @@ class TestRead:
     ) -> None:
         # Each fragment's read waits until the other has started: a serial
         # loop would never get past the first.
-        real_read = DedupFile.read
+        real_read_ranges = DedupFile.read_ranges
         started: list[int] = []
         both_started = asyncio.Event()
 
-        async def gated_read(self: DedupFile, offset: int = 0, length: int | None = None) -> bytes | bytearray:
-            started.append(offset)
+        async def gated_read_ranges(self: DedupFile, reads: Sequence[tuple[int, Buffer]], /) -> None:
+            started.append(reads[0][0])
             if len(started) == 2:
                 both_started.set()
             await both_started.wait()
-            return await real_read(self, offset, length)
+            await real_read_ranges(self, reads)
 
-        monkeypatch.setattr(DedupFile, "read", gated_read)
+        monkeypatch.setattr(DedupFile, "read_ranges", gated_read_ranges)
         expected = _PLAINTEXT_A[0] + _PLAINTEXT_A[1] + bytes(8192) + _PLAINTEXT_B[0] + _PLAINTEXT_B[1] + bytes(8192)
         assert await two_fragment_disk.read(0, _DISK_SIZE) == expected
         assert sorted(started) == [_FRAG_A_START, _FRAG_B_START]
 
-    async def test_a_short_fragment_read_leaves_a_zero_tail_and_moves_nothing_else(
-        self, two_fragment_disk: VirtualDiskContentSource, monkeypatch: pytest.MonkeyPatch
+    async def test_read_into_a_dirty_buffer_writes_zeros_where_no_fragment_has_data(
+        self, two_fragment_disk: VirtualDiskContentSource
     ) -> None:
-        real_read = DedupFile.read
-
-        async def short_a(self: DedupFile, offset: int = 0, length: int | None = None) -> bytes | bytearray:
-            data = await real_read(self, offset, length)
-            return data[:4096] if offset < _FRAG_B_START else data
-
-        monkeypatch.setattr(DedupFile, "read", short_a)
-        expected = _PLAINTEXT_A[0] + bytes(3 * 4096) + _PLAINTEXT_B[0] + _PLAINTEXT_B[1] + bytes(8192)
-        assert await two_fragment_disk.read(0, _DISK_SIZE) == expected
+        buf = bytearray(b"\xaa" * _DISK_SIZE)
+        assert await two_fragment_disk.read_into(0, buf) == _DISK_SIZE
+        assert buf == await two_fragment_disk.read(0, _DISK_SIZE)
 
     async def test_a_failing_fragment_raises_its_own_error_not_a_group(
         self, two_fragment_disk: VirtualDiskContentSource, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        real_read = DedupFile.read
+        real_read_ranges = DedupFile.read_ranges
 
-        async def failing_b(self: DedupFile, offset: int = 0, length: int | None = None) -> bytes | bytearray:
-            if offset >= _FRAG_B_START:
+        async def failing_b(self: DedupFile, reads: Sequence[tuple[int, Buffer]], /) -> None:
+            if reads[0][0] >= _FRAG_B_START:
                 raise NotFoundError("fragment B's bucket is gone")
-            return await real_read(self, offset, length)
+            await real_read_ranges(self, reads)
 
-        monkeypatch.setattr(DedupFile, "read", failing_b)
+        monkeypatch.setattr(DedupFile, "read_ranges", failing_b)
         with pytest.raises(NotFoundError, match="fragment B"):
             await two_fragment_disk.read(0, _DISK_SIZE)
 
@@ -424,7 +440,9 @@ class TestExportTo:
         self, two_fragment_disk: VirtualDiskContentSource, tmp_path: Path
     ) -> None:
         dst = tmp_path / "disk.img"
-        result = await run_export(two_fragment_disk, LocalFileSink(dst, staged=False), sparse=True)
+        result = await run_export(
+            two_fragment_disk, LocalFileSink(dst, Destination.in_place()), ExportOptions(holes=Holes.LEAVE)
+        )
         assert dst.stat().st_size == _DISK_SIZE
         assert dst.read_bytes() == await two_fragment_disk.read(0, _DISK_SIZE)
         assert result.logical_size == _DISK_SIZE
@@ -435,7 +453,7 @@ class TestExportTo:
         self, two_fragment_disk: VirtualDiskContentSource, tmp_path: Path
     ) -> None:
         dst = tmp_path / "disk.img"
-        await run_export(two_fragment_disk, LocalFileSink(dst, staged=False), sparse=False)
+        await run_export(two_fragment_disk, LocalFileSink(dst, Destination.in_place()), ExportOptions(holes=Holes.ZERO))
         content = dst.read_bytes()
         assert content[_FRAG_A_END:_FRAG_B_START] == bytes(_FRAG_B_START - _FRAG_A_END)
         assert content[_FRAG_B_END:_DISK_SIZE] == bytes(_DISK_SIZE - _FRAG_B_END)
@@ -449,7 +467,11 @@ class TestExportTo:
         async def _progress(done: int, total: int) -> None:
             calls.append((done, total))
 
-        await run_export(two_fragment_disk, LocalFileSink(tmp_path / "disk.img", staged=False), progress=_progress)
+        await run_export(
+            two_fragment_disk,
+            LocalFileSink(tmp_path / "disk.img", Destination.in_place()),
+            ExportOptions(progress=_progress),
+        )
 
         # One report per fragment, against the combined DATA total across both.
         assert calls == [(2 * 4096, 4 * 4096), (4 * 4096, 4 * 4096)]
@@ -462,12 +484,12 @@ class TestExportTo:
         async def _progress(written: int) -> None:
             calls.append(written)
 
-        sink = LocalFileSink(tmp_path / "disk.img", staged=False)
+        sink = LocalFileSink(tmp_path / "disk.img", Destination.in_place())
         await run_sink_export(
             sink,
             _DISK_SIZE,
-            sparse=True,
-            body=lambda: two_fragment_disk.export_range(sink, 0, _DISK_SIZE, progress=_progress),
+            holes=Holes.LEAVE,
+            body=lambda: two_fragment_disk.export_range(sink, 0, _DISK_SIZE, export_context(progress=_progress)),
         )
 
         assert sum(calls) == 4 * 4096
@@ -488,7 +510,11 @@ class TestExportTo:
         async def _progress(done: int, total: int) -> None:
             pass
 
-        await run_export(two_fragment_disk, LocalFileSink(tmp_path / "disk.img", staged=False), progress=_progress)
+        await run_export(
+            two_fragment_disk,
+            LocalFileSink(tmp_path / "disk.img", Destination.in_place()),
+            ExportOptions(progress=_progress),
+        )
 
         assert len(walks) == 2  # one per winning segment, for the total only: the export itself never walks
 
@@ -501,7 +527,9 @@ class TestExportTo:
             calls.append((done, total))
 
         await run_export(
-            late_zero_over_early_data_disk, LocalFileSink(tmp_path / "disk.img", staged=False), progress=_progress
+            late_zero_over_early_data_disk,
+            LocalFileSink(tmp_path / "disk.img", Destination.in_place()),
+            ExportOptions(progress=_progress),
         )
 
         assert calls == [(4096, 4096)]  # ZERO extents count toward neither side
@@ -513,7 +541,7 @@ class TestExportTo:
         real_export_to = export_scheduler_mod.export_to_writer
 
         async def _spy_export_to(*args: Any, **kwargs: Any) -> object:
-            received.append(cast(ExportTuning, kwargs["tuning"]).max_concurrent_reads)
+            received.append(cast(ExportContext, args[2]).options.tuning.max_concurrent_reads)
             return await real_export_to(*args, **kwargs)
 
         monkeypatch.setattr(export_scheduler_mod, "export_to_writer", _spy_export_to)
@@ -521,9 +549,9 @@ class TestExportTo:
         await _run_local_file_export(
             tmp_path / "disk.img",
             two_fragment_disk.size,
-            sparse=True,
+            holes=Holes.LEAVE,
             body=lambda sink: two_fragment_disk.export_range(
-                sink, 0, two_fragment_disk.size, tuning=ExportTuning(max_concurrent_reads=8)
+                sink, 0, two_fragment_disk.size, export_context(tuning=ExportTuning(max_concurrent_reads=8))
             ),
         )
 
@@ -536,7 +564,7 @@ class TestExportTo:
         real_export_to = export_scheduler_mod.export_to_writer
 
         async def _spy_export_to(*args: Any, **kwargs: Any) -> object:
-            received.append(cast(SharedExportTuning, kwargs["tuning"]).max_concurrent_opens)
+            received.append(cast(ExportContext, args[2]).options.tuning.max_concurrent_opens)
             return await real_export_to(*args, **kwargs)
 
         monkeypatch.setattr(export_scheduler_mod, "export_to_writer", _spy_export_to)
@@ -544,32 +572,38 @@ class TestExportTo:
         await _run_local_file_export(
             tmp_path / "disk.img",
             two_fragment_disk.size,
-            sparse=True,
+            holes=Holes.LEAVE,
             body=lambda sink: two_fragment_disk.export_range(
-                sink, 0, two_fragment_disk.size, tuning=SharedExportTuning(max_concurrent_opens=8)
+                sink, 0, two_fragment_disk.size, export_context(tuning=ExportTuning(max_concurrent_opens=8))
             ),
         )
 
         assert received == [8, 8]  # once per fragment
 
     @pytest.mark.parametrize("workers", [0, 2])
-    @pytest.mark.parametrize("sparse", [True, False])
+    @pytest.mark.parametrize("holes", list(Holes))
     @pytest.mark.parametrize("segment_size", [4096, 8192, 12288])
     async def test_a_segmented_sink_gets_the_same_bytes_and_totals_as_a_local_file(
         self,
         two_fragment_disk: VirtualDiskContentSource,
         tmp_path: Path,
-        sparse: bool,
+        holes: Holes,
         segment_size: int,
         workers: int,
     ) -> None:
         """Segments cut across the fragments and the gaps between and around them, decoded in this
         process or by one pool of workers both fragments share."""
         local = tmp_path / "local.img"
-        expected = await run_export(two_fragment_disk, LocalFileSink(local, staged=False), sparse=sparse)
+        expected = await run_export(
+            two_fragment_disk,
+            LocalFileSink(local, Destination.in_place()),
+            ExportOptions(holes=holes),
+        )
 
         sink = SegmentCollector(segment_size)
-        result = await run_export(two_fragment_disk, sink, sparse=sparse, tuning=ExportTuning(workers=workers))
+        result = await run_export(
+            two_fragment_disk, sink, ExportOptions(holes=holes, tuning=ExportTuning(workers=workers))
+        )
 
         assert bytes(sink.output) == local.read_bytes()
         assert (result.bytes_written, result.logical_size, result.holes, result.zeros) == (
@@ -588,8 +622,8 @@ class TestExportTo:
         result = await _run_local_file_export(
             dst,
             16384,
-            sparse=False,
-            body=lambda sink: two_fragment_disk.export_range(sink, 4096, 20480, sparse=False),
+            holes=Holes.ZERO,
+            body=lambda sink: two_fragment_disk.export_range(sink, 4096, 20480, export_context(holes=Holes.ZERO)),
         )
 
         assert dst.read_bytes() == await two_fragment_disk.read(4096, 16384)
@@ -601,8 +635,8 @@ class TestExportTo:
         result = await _run_local_file_export(
             tmp_path / "gap.img",
             4096,
-            sparse=True,
-            body=lambda sink: two_fragment_disk.export_range(sink, 10240, 14336),
+            holes=Holes.LEAVE,
+            body=lambda sink: two_fragment_disk.export_range(sink, 10240, 14336, export_context()),
         )
 
         assert (result.bytes_written, result.logical_size, result.holes) == (0, 4096, 4096)
@@ -628,13 +662,13 @@ class TestExportTo:
         store = LocalFsStore(tmp_path)
         dir_cache = DirCache(store)
         pool = Pool(store, "Pool", dir_cache)
-        comp_reader = CompositionReader(store, dir_cache, "Composition", StreamId(20), SessionId(1))
+        comp_reader = CompositionReader(composition_root(store, dir_cache), StreamId(20), SessionId(1))
         file_a = DedupFile(comp_reader, pool, _HEAD_OFF, size=size)
         frag = DiskFragment(fid=1, start=0, end=size, dedup_file=file_a, src_file_path="D(x)O(0)S(0).img")
         disk = VirtualDiskContentSource(size=size, fragments=[frag])
 
         dst = tmp_path / "disk.img"
-        result = await run_export(disk, LocalFileSink(dst, staged=False), sparse=False)
+        result = await run_export(disk, LocalFileSink(dst, Destination.in_place()), ExportOptions(holes=Holes.ZERO))
         assert dst.read_bytes() == _PLAINTEXT_A[0] + _PLAINTEXT_A[1]
         assert result.holes == 0
 
@@ -652,7 +686,9 @@ class TestDenseExportWithPreallocation:
         for label, reserved in (("written", False), ("reserved", True)):
             monkeypatch.setattr(local_file_sink, "preallocate", lambda fd, size, answer=reserved: answer)
             dst = tmp_path / f"{label}.img"
-            await run_export(two_fragment_disk, LocalFileSink(dst, staged=False), sparse=False)
+            await run_export(
+                two_fragment_disk, LocalFileSink(dst, Destination.in_place()), ExportOptions(holes=Holes.ZERO)
+            )
             results[label] = dst.read_bytes()
 
         assert results["reserved"] == results["written"]

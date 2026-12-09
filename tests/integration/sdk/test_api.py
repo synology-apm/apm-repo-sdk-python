@@ -17,7 +17,7 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 
 from support.recording.sample_constants import VAULT_ENCRYPTED_KEY_STRING
-from synology_apm_repo.sdk import api
+from synology_apm_repo.sdk import BackupView, api
 from synology_apm_repo.sdk.storage.base import ObjectStore
 from synology_apm_repo.sdk.units.base import UnitKind
 from synology_apm_repo.sdk.units.device import DeviceProvider
@@ -44,12 +44,12 @@ async def test_replayed_session_discover_from_parent_directory_lists_real_device
         catalog, vm = next((c, w) for c, w in workload_pairs if w.workload_id == _WINDOWS_VM_WORKLOAD_ID)
         version = next(v for v in await catalog.versions(vm) if v.meta is not None)
 
-        provider = await catalog.provider(version)
+        provider = await (await catalog.open_version(version)).provider(BackupView())
         assert isinstance(provider, DeviceProvider)
-        devices = await provider.children(provider.root())
+        devices = (await provider.children(provider.root())).nodes
         assert len(devices) == 1
 
-        objects = await provider.children(devices[0])
+        objects = (await provider.children(devices[0])).nodes
         disk = next(o for o in objects if o.kind is UnitKind.DISK_IMAGE)
         content = (await provider.unit(disk)).content
         header = await content.read(0, 520)
@@ -83,7 +83,7 @@ async def test_replayed_repository_raw_file_and_file_map_tree_fallback_axes(
 
         tree = await repo.file_map_tree()
         root = tree.root()
-        children = await tree.children(root)
+        children = (await tree.children(root)).nodes
         assert {c.name for c in children} == {
             "1fd2d9bd-faab-4b26-a610-109ccb5a093e",
             "33d68fc3-b01f-4b07-a280-d34986d9d100",
@@ -101,7 +101,7 @@ async def test_replayed_repository_raw_file_and_file_map_tree_fallback_axes(
         leaf = next(c for c in children if c.name == "1fd2d9bd-faab-4b26-a610-109ccb5a093e")
         path = [leaf.name]
         while not leaf.is_leaf:
-            leaf = (await tree.children(leaf))[0]
+            leaf = ((await tree.children(leaf)).nodes)[0]
             path.append(leaf.name)
         assert path == ["1fd2d9bd-faab-4b26-a610-109ccb5a093e", "50", "dedup.img"]
         unit = await tree.unit(leaf)
@@ -167,9 +167,9 @@ async def test_replayed_repository_key_status_and_set_key_wrong_then_right(
         catalog, vm = next((c, w) for c, w in workload_pairs if w.workload_type == "VM")
         version = next(v for v in await catalog.versions(vm) if v.meta is not None)
 
-        provider = await catalog.provider(version)
-        devices = await provider.children(provider.root())
-        objects = await provider.children(devices[0])
+        provider = await (await catalog.open_version(version)).provider(BackupView())
+        devices = (await provider.children(provider.root())).nodes
+        objects = (await provider.children(devices[0])).nodes
         disk = next(o for o in objects if o.kind is UnitKind.DISK_IMAGE)
         content = (await provider.unit(disk)).content
         header = await content.read(0, 520)

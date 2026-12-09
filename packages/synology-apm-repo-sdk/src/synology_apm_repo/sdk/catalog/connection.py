@@ -9,6 +9,7 @@ holding both ids.
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 
 from ..dedup.repository import DedupRepo
@@ -17,7 +18,6 @@ from ..identifiers import ConnectionConfigId, ConnectionId, WorkloadId
 from ..storage.base import list_names
 from ..storage.layout import RepoKind
 from ..storage.table import Column, Table, as_int, as_str, sql_placeholders
-from .workload_config import WORKLOAD_COLUMNS, workload_spec_from_row
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -31,20 +31,11 @@ class Connection:
         display_name: The source's name from its link record (FORMAT-SPEC.md:
             Connections), or ``connection_id``
             when none matches.
-        namespaces: The distinct non-empty workload namespaces under this
-            source, in first-seen order.
-        workload_count: Distinct workloads in this source's
-            ``copy_target_version`` rows.
-        version_count: This source's ``copy_target_version`` rows, deleted
-            versions included.
     """
 
     connection_config_id: ConnectionConfigId
     connection_id: ConnectionId
     display_name: str
-    namespaces: tuple[str, ...]
-    workload_count: int
-    version_count: int
 
 
 _CONNECTION_CONFIG_COLUMNS = [Column("connection_config_id"), Column("connection_id")]
@@ -53,38 +44,19 @@ _CONNECTION_CONFIG_COLUMNS = [Column("connection_config_id"), Column("connection
 async def connections(repo: DedupRepo) -> list[Connection]:
     """Every backup source in ``repo``, sorted by ``display_name``
     (case-insensitive); ``connection_config`` has no time field to sort by.
-    Each enrichment (workload ids, namespaces, version counts) is one
-    batched query for all rows.
-
-    Raises:
-        DataCorruptError: A workload's ``workload_spec`` is not a JSON object.
     """
-    table = await Table.create(await repo.db("connection_config"), "connection_config", _CONNECTION_CONFIG_COLUMNS)
-    rows = [row async for row in table.select()]
-    connection_config_ids = [ConnectionConfigId(as_int(row["connection_config_id"])) for row in rows]
-
-    workload_ids_of = await workload_ids_by_connection(repo, connection_config_ids)
-    version_counts_by_connection = await _version_counts_by_connection(repo, connection_config_ids)
-    all_workload_ids = [wid for ids in workload_ids_of.values() for wid in ids]
-    namespace_by_workload = await _namespace_by_workload(repo, all_workload_ids)
-    display_name_candidates = await _connection_display_name_candidates(repo)
-
+    config_db, display_name_candidates = await asyncio.gather(
+        repo.db("connection_config"), _connection_display_name_candidates(repo)
+    )
+    table = await Table.create(config_db, "connection_config", _CONNECTION_CONFIG_COLUMNS)
     result = []
-    for row in rows:
-        connection_config_id = ConnectionConfigId(as_int(row["connection_config_id"]))
+    async for row in table.select():
         connection_id = as_str(row["connection_id"])
-        workload_ids = workload_ids_of.get(connection_config_id, [])
-        namespaces = list(
-            dict.fromkeys(namespace_by_workload[wid] for wid in workload_ids if namespace_by_workload.get(wid))
-        )
         result.append(
             Connection(
-                connection_config_id=connection_config_id,
+                connection_config_id=ConnectionConfigId(as_int(row["connection_config_id"])),
                 connection_id=ConnectionId(connection_id),
                 display_name=_connection_display_name(display_name_candidates, connection_id),
-                namespaces=tuple(namespaces),
-                workload_count=len(workload_ids),
-                version_count=version_counts_by_connection.get(connection_config_id, 0),
             )
         )
     result.sort(key=lambda connection: connection.display_name.casefold())
@@ -109,39 +81,6 @@ async def workload_ids_by_connection(
     result: dict[ConnectionConfigId, list[WorkloadId]] = {}
     for connection_config_id, workload_id in rows:
         result.setdefault(ConnectionConfigId(as_int(connection_config_id)), []).append(WorkloadId(workload_id))
-    return result
-
-
-async def _version_counts_by_connection(
-    repo: DedupRepo, connection_config_ids: list[ConnectionConfigId]
-) -> dict[ConnectionConfigId, int]:
-    """Version count per connection in one query; a connection with none
-    is absent, not ``0``."""
-    if not connection_config_ids:
-        return {}
-    placeholders = sql_placeholders(len(connection_config_ids))
-    conn = await repo.db("copy_target_version")
-    cursor = await conn.execute(
-        "SELECT connection_config_id, COUNT(*) FROM copy_target_version "
-        f"WHERE connection_config_id IN ({placeholders}) GROUP BY connection_config_id",
-        connection_config_ids,
-    )
-    rows = await cursor.fetchall()
-    return {ConnectionConfigId(as_int(connection_config_id)): count for connection_config_id, count in rows}
-
-
-async def _namespace_by_workload(repo: DedupRepo, workload_ids: list[WorkloadId]) -> dict[WorkloadId, str]:
-    """``workload_id -> namespace`` for the ids in ``workload_ids`` that
-    have one, in one query."""
-    if not workload_ids:
-        return {}
-    placeholders = sql_placeholders(len(workload_ids))
-    table = await Table.create(await repo.db("workload_config"), "workload_config", WORKLOAD_COLUMNS)
-    result: dict[WorkloadId, str] = {}
-    async for row in table.select(f"workload_id IN ({placeholders})", workload_ids):
-        namespace = workload_spec_from_row(row).get("namespace")
-        if namespace:
-            result[WorkloadId(as_int(row["workload_id"]))] = namespace
     return result
 
 

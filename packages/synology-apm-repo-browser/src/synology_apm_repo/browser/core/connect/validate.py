@@ -5,8 +5,8 @@ backend's fields through ``sdk.profiles``; a problem is a
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping
-from pathlib import Path
 
 from synology_apm_repo.browser.strings import (
     CONNECT_NO_BUCKET_WARNING,
@@ -14,7 +14,6 @@ from synology_apm_repo.browser.strings import (
     CONNECT_NO_PATH_WARNING,
     CONNECT_NO_SERVER_WARNING,
     CONNECT_NO_SHARE_WARNING,
-    CONNECT_PATH_NOT_A_DIRECTORY_WARNING,
     CONNECT_SMB_INVALID_PORT_WARNING,
 )
 from synology_apm_repo.sdk.profiles import BackendKind, ProfileConfig, ProfileFieldError, config_from_fields
@@ -24,19 +23,20 @@ class ConnectValidationError(Exception):
     """A field problem found before any scan, without network I/O."""
 
 
-def _require(value: str, message: str) -> None:
-    if not value:
-        raise ConnectValidationError(message)
+def local_path(raw_path: str) -> str | None:
+    """The absolute path typed text names (``~`` expanded, a relative path
+    taken from the current directory); ``None`` for blank text. No I/O:
+    whether it exists is the caller's check."""
+    text = raw_path.strip()
+    return os.path.abspath(os.path.expanduser(text)) if text else None
 
 
-def validate_local(raw_path: str) -> Path:
-    """The expanded directory ``raw_path`` names; raises
-    ``ConnectValidationError`` when it is empty or not a directory (a local
-    stat, not network I/O)."""
-    _require(raw_path, CONNECT_NO_PATH_WARNING)
-    path = Path(raw_path).expanduser()
-    if not path.is_dir():
-        raise ConnectValidationError(CONNECT_PATH_NOT_A_DIRECTORY_WARNING)
+def validate_local(raw_path: str) -> str:
+    """``local_path(raw_path)``; raises ``ConnectValidationError`` for
+    blank text."""
+    path = local_path(raw_path)
+    if path is None:
+        raise ConnectValidationError(CONNECT_NO_PATH_WARNING)
     return path
 
 

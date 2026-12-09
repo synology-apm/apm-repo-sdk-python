@@ -4,6 +4,9 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
+import gc
+import logging
 from collections.abc import Mapping, Sequence
 from importlib.metadata import version as _pkg_version
 from pathlib import Path
@@ -11,6 +14,7 @@ from typing import ClassVar, override
 
 from textual.app import App, ComposeResult
 from textual.binding import BindingType
+from textual.notifications import SeverityLevel
 from textual.reactive import var
 from textual.widgets import Header, Static
 from textual.worker import Worker
@@ -26,14 +30,16 @@ from synology_apm_repo.browser.runtime.app_effects import AppEffects
 from synology_apm_repo.browser.runtime.browse_effects import BROWSE_REPO_CLOSE_GROUP
 from synology_apm_repo.browser.runtime.resources import ResourceTable
 from synology_apm_repo.browser.runtime.store import Store
-from synology_apm_repo.browser.runtime.unit_effects import UNIT_PROVIDER_CLOSE_GROUP
+from synology_apm_repo.browser.runtime.unit_effects import UNIT_VIEWS_CLOSE_GROUP
 from synology_apm_repo.browser.screens.browse_screen import BrowseScreen
 from synology_apm_repo.browser.worker_drain import drain
-from synology_apm_repo.sdk import Repository, Session
-from synology_apm_repo.sdk.export import preload_resource_tracker
+from synology_apm_repo.sdk import DiskCache, Repository, Session, Unused
+from synology_apm_repo.sdk.export import Holes, preload_resource_tracker
 from synology_apm_repo.sdk.presentation import configure_logging
 
 _CSS_PATH = Path(__file__).with_name("theme.tcss")
+
+_log = logging.getLogger(__name__)
 
 
 class ApmRepoBrowserApp(App[None]):
@@ -41,11 +47,14 @@ class ApmRepoBrowserApp(App[None]):
     repositories.
 
     Holds the state shared across every screen: the one ``Session`` (closed
-    on exit), the selected repository (``repo_handle``), ``verbose`` mode,
-    ``default_sparse`` (set once at launch, for every export), ``resources``
-    (the ``ResourceTable`` every ``ProviderHandle``/``RepoHandle`` resolves
-    through), and ``store``, the app-level MVU loop that lets background
-    exports outlive the screen that started them."""
+    on exit, reading remote stores through ``disk_cache``), the selected
+    repository (``repo_handle``), ``verbose`` mode, ``default_holes`` and
+    ``default_unused`` (set once at launch, for every export: how ranges
+    holding no data are written, and whether a disk image's unused blocks
+    are restored), ``resources`` (the ``ResourceTable`` every
+    ``ViewsHandle``/``RepoHandle`` resolves through), and ``store``, the
+    app-level MVU loop that lets background exports outlive the screen that
+    started them."""
 
     TITLE = "APM Repository Browser"
     CSS_PATH = _CSS_PATH
@@ -60,15 +69,22 @@ class ApmRepoBrowserApp(App[None]):
     #: can watch it wherever they sit in the screen stack.
     jobs: var[Mapping[JobId, Job]] = var(dict)
 
-    def __init__(self, *, default_sparse: bool = True) -> None:
+    def __init__(
+        self,
+        *,
+        default_holes: Holes = Holes.LEAVE,
+        default_unused: Unused = Unused.OMIT,
+        disk_cache: DiskCache | None = None,
+    ) -> None:
         super().__init__()
-        self.session = Session()
+        self.session = Session(disk_cache=disk_cache)
         self.resources = ResourceTable(self.session)
         #: The selected repository's handle; ``resources`` owns the object.
         self.repo_handle: RepoHandle | None = None
-        self.default_sparse = default_sparse
+        self.default_holes = default_holes
+        self.default_unused = default_unused
         self.store: Store[AppModel, AppMsg, AppCmd] = Store(AppModel(), update, self._perform)
-        self.effects = AppEffects(self, self.store, self.resources.load_gate)
+        self.effects = AppEffects(self, self.store, self.resources)
         self.store.subscribe(lambda model: model.jobs, self._sync_jobs, init=False)
 
     @property
@@ -106,12 +122,29 @@ class ApmRepoBrowserApp(App[None]):
             cancelled.extend(self.workers.cancel_group(self, job.group))
         await drain(cancelled)
 
-        # Provider/repo-close workers are drained, not cancelled: their
+        # Views/repo-close workers are drained, not cancelled: their
         # cleanup must finish before session.close() below closes the same
         # connections they're still releasing.
-        resource_closes = [w for w in self.workers if w.group in (UNIT_PROVIDER_CLOSE_GROUP, BROWSE_REPO_CLOSE_GROUP)]
+        resource_closes = [w for w in self.workers if w.group in (UNIT_VIEWS_CLOSE_GROUP, BROWSE_REPO_CLOSE_GROUP)]
         await drain(resource_closes)
         await self.session.close()
+
+    @override
+    def notify(
+        self,
+        message: str,
+        *,
+        title: str = "",
+        severity: SeverityLevel = "information",
+        timeout: float | None = None,
+        markup: bool = True,
+    ) -> None:
+        """Every toast, a widget's or a screen's included, shows ``message`` as plain text,
+        whatever ``markup`` says: a message carries names and errors from the repository,
+        and a ref's ``[...]`` would read as a markup tag. A caller passes a name in it
+        through ``visible()``."""
+        del markup
+        super().notify(message, title=title, severity=severity, timeout=timeout, markup=False)
 
     def action_quit_app(self) -> None:
         self.exit()
@@ -147,12 +180,31 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         version=f"synology-apm-repo-browser {_pkg_version('synology-apm-repo-browser')}",
     )
     parser.add_argument(
-        "--no-sparse-export",
-        action="store_true",
-        help="Export writes sparse files by default (skips zero/hole regions). "
-        "ExportScreen has no per-export toggle — this is the one place to turn that off.",
+        "--holes",
+        choices=[h.value for h in Holes],
+        default=Holes.LEAVE.value,
+        help="How every export writes the ranges holding no data. leave (default): left as holes where "
+        "the destination can have them, else written as zeros; zero: written as zeros. ExportScreen has "
+        "no per-export choice.",
+    )
+    parser.add_argument(
+        "--unused",
+        choices=[u.value for u in Unused],
+        default=Unused.OMIT.value,
+        help="For a disk image: whether the blocks no guest file system uses are restored. omit (default): "
+        "not read, written as --holes says; keep: restored as the backup holds them.",
     )
     return parser.parse_args(argv)
+
+
+async def open_disk_cache() -> DiskCache | None:
+    """The default disk cache, or none (logged) if its directory cannot be
+    used."""
+    try:
+        return await DiskCache.open()
+    except OSError as exc:
+        _log.warning("reading without the disk cache: %s", exc)
+        return None
 
 
 def main(argv: list[str] | None = None) -> None:  # pragma: no cover - opens a real terminal
@@ -166,7 +218,13 @@ def main(argv: list[str] | None = None) -> None:  # pragma: no cover - opens a r
     # to a capture stream whose fileno() isn't a real descriptor, which
     # preload_resource_tracker() requires.
     preload_resource_tracker()
-    ApmRepoBrowserApp(default_sparse=not args.no_sparse_export).run()
+    disk_cache = asyncio.run(open_disk_cache())
+    # What the imports made lives as long as the app: frozen out of the collector's
+    # reach, so its full collections, which hold the event loop, visit only what
+    # browsing made.
+    gc.collect()
+    gc.freeze()
+    ApmRepoBrowserApp(default_holes=Holes(args.holes), default_unused=Unused(args.unused), disk_cache=disk_cache).run()
 
 
 if __name__ == "__main__":

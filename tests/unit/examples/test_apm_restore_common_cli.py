@@ -193,6 +193,20 @@ def test_common_args_defaults(ex: ModuleType) -> None:
     assert (args.cpus, args.memory_gib, args.firmware, args.disk_bus) == (1, 2, "auto", "sata")
     assert args.profile is None and args.key is None and args.vm_name is None
     assert args.insecure is False
+    assert (args.holes, args.unused) == ("leave", "omit")
+
+
+@pytest.mark.parametrize("unused", ["omit", "keep"])
+@pytest.mark.parametrize("holes", ["leave", "zero"])
+def test_common_args_take_holes_and_unused_apart(ex: ModuleType, holes: str, unused: str) -> None:
+    args = _parse(ex, ["repo#a/b/c", "--dry-run", "--holes", holes, "--unused", unused])
+    assert (args.holes, args.unused) == (holes, unused)
+
+
+@pytest.mark.parametrize("unused", ["skip", "zero", "copy"])
+def test_common_args_refuse_the_old_unused_values(ex: ModuleType, unused: str) -> None:
+    with pytest.raises(SystemExit):
+        _parse(ex, ["repo#a/b/c", "--dry-run", "--unused", unused])
 
 
 def test_common_args_without_a_disk_bus(ex: ModuleType) -> None:

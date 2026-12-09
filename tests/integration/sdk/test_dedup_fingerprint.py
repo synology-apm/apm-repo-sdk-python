@@ -32,13 +32,19 @@ from synology_apm_repo.sdk.storage import DirCache
 from synology_apm_repo.sdk.storage.base import ObjectStore
 
 
+async def _read_chunk(pool: Pool, addr: ChunkAddress) -> bytes:
+    out: dict[int, bytes] = {}
+    await pool.place_chunks(addr.stream_id, addr.bucket_id, [addr.chunk_idx], out.__setitem__)
+    return out[addr.chunk_idx]
+
+
 async def test_replayed_plaintext_apv_chunk_zero(record_target: Callable[..., Awaitable[ObjectStore]]) -> None:
     # allow_content=True: the chunk's plaintext is a structural oracle
     # (SHA-256 fingerprint match), never its meaning.
     store = await record_target("fingerprint_vault_plain.json.gz", allow_content=True)
     dir_cache = DirCache(store)
     pool = Pool(store, "@data/Pool", dir_cache)
-    plaintext = await pool.read_chunk(ChunkAddress(StreamId(132), BucketId(0), ChunkIdx(0)))
+    plaintext = await _read_chunk(pool, ChunkAddress(StreamId(132), BucketId(0), ChunkIdx(0)))
     expected = (await FingerprintIndex(store, dir_cache, "@data/Pool").digests(StreamId(132), BucketId(0), [0]))[0]
     assert hashlib.sha256(plaintext).digest() == expected
 
@@ -51,7 +57,7 @@ async def test_replayed_plaintext_apv_chunk_crossing_fgp_segment_boundary(
     dir_cache = DirCache(store)
     pool = Pool(store, "@data/Pool", dir_cache)
     for chunk_idx in (1023, 1024, 1025):
-        plaintext = await pool.read_chunk(ChunkAddress(StreamId(132), BucketId(16), ChunkIdx(chunk_idx)))
+        plaintext = await _read_chunk(pool, ChunkAddress(StreamId(132), BucketId(16), ChunkIdx(chunk_idx)))
         expected = (
             await FingerprintIndex(store, dir_cache, "@data/Pool").digests(StreamId(132), BucketId(16), [chunk_idx])
         )[chunk_idx]
@@ -65,7 +71,7 @@ async def test_replayed_encrypted_apv_chunk_zero(record_target: Callable[..., Aw
     store = await record_target("fingerprint_vault_encrypted.json.gz", allow_content=True)
     dir_cache = DirCache(store)
     pool = Pool(store, "@data/Pool", dir_cache, vault_key=vault_key)
-    plaintext = await pool.read_chunk(ChunkAddress(StreamId(247), BucketId(0), ChunkIdx(0)))
+    plaintext = await _read_chunk(pool, ChunkAddress(StreamId(247), BucketId(0), ChunkIdx(0)))
     expected = (await FingerprintIndex(store, dir_cache, "@data/Pool").digests(StreamId(247), BucketId(0), [0]))[0]
     assert hashlib.sha256(plaintext).digest() == expected
 
@@ -80,6 +86,6 @@ async def test_replayed_encrypted_object_store_chunk_zero(
     store = await record_target("fingerprint_objstore_encrypted.json.gz", allow_content=True)
     dir_cache = DirCache(store)
     pool = Pool(store, "@data/Pool", dir_cache, vault_key=vault_key)
-    plaintext = await pool.read_chunk(ChunkAddress(StreamId(246), BucketId(0), ChunkIdx(0)))
+    plaintext = await _read_chunk(pool, ChunkAddress(StreamId(246), BucketId(0), ChunkIdx(0)))
     expected = (await FingerprintIndex(store, dir_cache, "@data/Pool").digests(StreamId(246), BucketId(0), [0]))[0]
     assert hashlib.sha256(plaintext).digest() == expected

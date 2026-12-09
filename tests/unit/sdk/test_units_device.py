@@ -18,33 +18,36 @@ import pytest
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 import synology_apm_repo.sdk.units.device as device_module
-import synology_apm_repo.sdk.units.device_pcps as device_pcps_module
 from support.model_factories import make_version
+from support.refs import browse_ref
 from support.repo_builders import write_bucket, write_composition, write_file_map, write_pcps_file_meta, write_repo_info
 from synology_apm_repo.sdk.catalog.version import Version, VersionMeta, open_target_db
 from synology_apm_repo.sdk.dedup.repository import DedupRepo, FileLocation
-from synology_apm_repo.sdk.errors import DataCorruptError, NotFoundError, NotRestorableError, UnsupportedDataFormatError
+from synology_apm_repo.sdk.errors import (
+    DataCorruptError,
+    DataMissingError,
+    NotFoundError,
+    NotRestorableError,
+    UnsupportedDataFormatError,
+)
 from synology_apm_repo.sdk.identifiers import (
     CatalogId,
 )
 from synology_apm_repo.sdk.storage.layout import RepoKind, RepoLayout
 from synology_apm_repo.sdk.storage.local import LocalFsStore
-from synology_apm_repo.sdk.units.base import Node, UnitKind
+from synology_apm_repo.sdk.units.base import DiskProblem, MissingFragments, MissingObjects, Node, Page, UnitKind
 from synology_apm_repo.sdk.units.content.pcps_disk import VirtualDiskContentSource
 from synology_apm_repo.sdk.units.device import DeviceProvider
 from synology_apm_repo.sdk.units.device_handles import (
     Device,
     DeviceRoot,
-    DiskFsDiagnostic,
-    DiskFsEntry,
-    DiskFsRoot,
-    PcpsDiagnostic,
     PcpsDisk,
     PcpsRoot,
     VmObject,
 )
 from synology_apm_repo.sdk.units.device_pcps import PcpsDiskTree, _pcps_disk_key
 from synology_apm_repo.sdk.units.node_ref import NodeRef
+from synology_apm_repo.sdk.units.views import BackupView
 from unit.sdk.device_fakes import (
     DISK_PLAINTEXT,
     VM_STREAM_ID,
@@ -74,9 +77,6 @@ def _pcps_version(version_uid: str = "vuid-pcps", target_type: str = "PC", meta:
     return make_version(version_uid=version_uid, target_type=target_type, target_id="PC-uid", meta=meta)
 
 
-pytestmark = pytest.mark.usefixtures("no_disk_fs_sibling")
-
-
 @pytest.fixture
 async def repo(tmp_path: Path) -> AsyncIterator[DedupRepo]:
     build_vm_repo(tmp_path)
@@ -95,26 +95,26 @@ class TestTree:
 
     async def test_children_of_an_unrecognized_node_is_empty(self, repo: DedupRepo) -> None:
         async with await DeviceProvider.create(repo, vm_version()) as provider:
-            mystery_node = Node(ref=NodeRef("repo", ("mystery",)), name="mystery", is_leaf=False, handle="?")
-            assert await provider.children(mystery_node) == []
+            mystery_node = Node(ref=browse_ref("repo", "mystery"), name="mystery", is_leaf=False, handle="?")
+            assert (await provider.children(mystery_node)).nodes == []
 
     async def test_unit_on_an_unrecognized_node_raises(self, repo: DedupRepo) -> None:
         async with await DeviceProvider.create(repo, vm_version()) as provider:
-            mystery_node = Node(ref=NodeRef("repo", ("mystery",)), name="mystery", is_leaf=True, handle="?")
+            mystery_node = Node(ref=browse_ref("repo", "mystery"), name="mystery", is_leaf=True, handle="?")
             with pytest.raises(NotRestorableError, match="not a restorable unit"):
                 await provider.unit(mystery_node)
 
     async def test_children_of_root_are_devices(self, repo: DedupRepo) -> None:
         async with await DeviceProvider.create(repo, vm_version()) as provider:
-            devices = await provider.children(provider.root())
+            devices = (await provider.children(provider.root())).nodes
             assert len(devices) == 1
             assert devices[0].name == "my-vm"
             assert devices[0].details["os_name"] == "Windows"
 
     async def test_children_of_device_are_objects(self, repo: DedupRepo) -> None:
         async with await DeviceProvider.create(repo, vm_version()) as provider:
-            device = (await provider.children(provider.root()))[0]
-            objects = await provider.children(device)
+            device = ((await provider.children(provider.root())).nodes)[0]
+            objects = (await provider.children(device)).nodes
             assert len(objects) == 1
             assert objects[0].kind is UnitKind.DISK_IMAGE
             assert objects[0].size == 4096
@@ -123,7 +123,7 @@ class TestTree:
         # close() is required: an unclosed aiosqlite worker thread is
         # non-daemon and keeps the interpreter alive.
         async with await DeviceProvider.create(repo, vm_version()) as provider:
-            device = (await provider.children(provider.root()))[0]
+            device = ((await provider.children(provider.root())).nodes)[0]
             await provider.children(device)  # populates _target_db via _object_nodes -> _target_db_source()
             target_db = await provider._target_db_source()
             # from_enveloped_store() always materializes into a
@@ -158,32 +158,40 @@ class TestTree:
             await asyncio.gather(provider.children(root), provider.children(root))
         assert len(opened) == 1
 
-    async def test_dedup_object_gets_a_disk_fs_sibling_node_when_available(
-        self, repo: DedupRepo, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Re-enables what the module's ``no_disk_fs_sibling`` fixture disables, to
-        exercise ``_object_nodes``'s ``disk_fs_available()`` branch."""
-        monkeypatch.setattr(device_module, "disk_fs_available", lambda: True)
-        async with await DeviceProvider.create(repo, vm_version()) as provider:
-            device = (await provider.children(provider.root()))[0]
-            objects = await provider.children(device)
-
-            assert len(objects) == 2
-            disk = next(n for n in objects if n.kind is UnitKind.DISK_IMAGE)
-            sibling = next(n for n in objects if n is not disk)
-            assert sibling.name == f"{disk.name} (filesystem)"
-            assert sibling.kind is UnitKind.DISK_FILESYSTEM
-            # disk_fs_containers_before_leaves(): the container sibling
-            # lists ahead of its disk-image leaf.
-            assert objects == [sibling, disk]
+    async def test_a_disk_that_cannot_be_read_keeps_its_place_among_the_versions_disks(self, tmp_path: Path) -> None:
+        """A CBT chain (unsupported) and a disk whose data is missing open as why they
+        cannot be read but keep their places, so the disks after them keep their numbers."""
+        extra = [
+            (2, 2, "cbt.img", "VM-uid/cbt", "", 1, 4096),
+            (3, 1, "missing.img", "VM-uid/missing", "", 1, 4096),
+            (4, 0, "vm.vmx", "", "", 0, 10),
+        ]
+        build_vm_repo(tmp_path, extra_objects=extra)
+        store = LocalFsStore(tmp_path)
+        layout = RepoLayout(kind=RepoKind.VAULT, repo_root="")
+        async with (
+            await DedupRepo.open(store, layout) as repo,
+            await DeviceProvider.create(repo, vm_version()) as provider,
+        ):
+            slots = await provider.disks()
+            # Ordered by file_path: ActiveBackup_.../disk.img (the readable one), cbt.img, missing.img.
+            assert [(slot.place, slot.node.name) for slot in slots] == [
+                (0, "disk.img"),
+                (1, "cbt.img"),
+                (2, "missing.img"),
+            ]
+            readable, cbt, missing = await provider.disk_contents(slots)
+            assert not isinstance(readable, DiskProblem)
+            assert (cbt, missing) == (DiskProblem.UNSUPPORTED, DiskProblem.DATA_MISSING)
 
     async def test_device_and_object_refs_round_trip_through_str_and_parse(self, repo: DedupRepo) -> None:
         async with await DeviceProvider.create(repo, vm_version()) as provider:
-            device = (await provider.children(provider.root()))[0]
-            obj = (await provider.children(device))[0]
+            device = ((await provider.children(provider.root())).nodes)[0]
+            obj = ((await provider.children(device)).nodes)[0]
 
             for node in (device, obj):
-                roundtripped = NodeRef.parse(str(node.ref))
+                assert node.ref.view == BackupView()
+                roundtripped = NodeRef.parse(str(node.ref), view=BackupView())
                 assert roundtripped == node.ref
                 assert roundtripped.canonical_ids == (
                     CatalogId(str(vm_version().connection_config_id)),
@@ -208,8 +216,8 @@ class TestTree:
             await DedupRepo.open(store, layout) as repo,
             await DeviceProvider.create(repo, vm_version()) as provider,
         ):
-            device = (await provider.children(provider.root()))[0]
-            objects = await provider.children(device)
+            device = ((await provider.children(provider.root())).nodes)[0]
+            objects = (await provider.children(device)).nodes
             assert len(objects) == 1  # the temp_postfix row is excluded
 
     async def test_non_dedup_row_is_kind_file(self, tmp_path: Path) -> None:
@@ -227,8 +235,8 @@ class TestTree:
             await DedupRepo.open(store, layout) as repo,
             await DeviceProvider.create(repo, vm_version()) as provider,
         ):
-            device = (await provider.children(provider.root()))[0]
-            objects = await provider.children(device)
+            device = ((await provider.children(provider.root())).nodes)[0]
+            objects = (await provider.children(device)).nodes
             delta = next(o for o in objects if o.kind is UnitKind.FILE)
             unit = await provider.unit(delta)
             content = unit.content
@@ -278,8 +286,8 @@ class TestVmTargetDbMissingRaisesNotFound:
 class TestOpenDiskImage:
     async def test_reads_the_real_dedup_content(self, repo: DedupRepo) -> None:
         async with await DeviceProvider.create(repo, vm_version()) as provider:
-            device = (await provider.children(provider.root()))[0]
-            disk = (await provider.children(device))[0]
+            device = ((await provider.children(provider.root())).nodes)[0]
+            disk = ((await provider.children(device)).nodes)[0]
             unit = await provider.unit(disk)
             assert (await unit.content.read(0, 4096)) == DISK_PLAINTEXT
 
@@ -294,8 +302,8 @@ class TestOpenDiskImage:
             await DedupRepo.open(store, layout) as repo,
             await DeviceProvider.create(repo, vm_version()) as provider,
         ):
-            device = (await provider.children(provider.root()))[0]
-            objects = await provider.children(device)
+            device = ((await provider.children(provider.root())).nodes)[0]
+            objects = (await provider.children(device)).nodes
             assert len(objects) == 1  # still listed
             assert isinstance(objects[0].handle, VmObject)
             assert objects[0].handle.unsupported is True
@@ -359,8 +367,8 @@ class TestEncryptedTargetDb:
             await DedupRepo.open(store, layout, keys) as repo,
             await DeviceProvider.create(repo, vm_version()) as provider,
         ):
-            device = (await provider.children(provider.root()))[0]
-            disk = (await provider.children(device))[0]
+            device = ((await provider.children(provider.root())).nodes)[0]
+            disk = ((await provider.children(device)).nodes)[0]
             content = (await provider.unit(disk)).content
             assert await content.read(0, 4096) == DISK_PLAINTEXT
 
@@ -411,7 +419,7 @@ class TestVmVsPcPsDispatch:
         ):
             assert isinstance(provider.root().handle, PcpsRoot)
             # Must not raise trying to open a target.db that was never there.
-            assert await provider.children(provider.root()) == []
+            assert (await provider.children(provider.root())).nodes == []
 
 
 class TestPcPsDiskKey:
@@ -461,7 +469,7 @@ class TestPcPsFallback:
             await DedupRepo.open(store, layout) as repo,
             await DeviceProvider.create(repo, _pcps_version()) as provider,
         ):
-            assert await provider.children(provider.root()) == []
+            assert (await provider.children(provider.root())).nodes == []
 
     async def test_unknown_version_uid_gives_no_disks(self, tmp_path: Path) -> None:
         store, layout = write_repo_info_and_vault_key_db(tmp_path)
@@ -471,7 +479,7 @@ class TestPcPsFallback:
             await DedupRepo.open(store, layout) as repo,
             await DeviceProvider.create(repo, _pcps_version(version_uid="no-such-version")) as provider,
         ):
-            assert await provider.children(provider.root()) == []
+            assert (await provider.children(provider.root())).nodes == []
 
     async def test_no_matching_fids_gives_no_disks(self, tmp_path: Path) -> None:
         store, layout = write_repo_info_and_vault_key_db(tmp_path)
@@ -483,7 +491,7 @@ class TestPcPsFallback:
             await DedupRepo.open(store, layout) as repo,
             await DeviceProvider.create(repo, _pcps_version()) as provider,
         ):
-            assert await provider.children(provider.root()) == []
+            assert (await provider.children(provider.root())).nodes == []
 
     async def test_pcps_lists_disks_via_copy_target_file_chain(self, tmp_path: Path) -> None:
         store, layout = write_repo_info_and_vault_key_db(tmp_path)
@@ -506,7 +514,7 @@ class TestPcPsFallback:
             await DedupRepo.open(store, layout) as repo,
             await DeviceProvider.create(repo, _pcps_version()) as provider,
         ):
-            disks = await provider.children(provider.root())
+            disks = (await provider.children(provider.root())).nodes
             assert len(disks) == 1
             assert disks[0].name == "disk0.img"
             # The listing carries file_meta.file_size, as the VM path does.
@@ -537,17 +545,17 @@ class TestPcPsFallback:
             await DedupRepo.open(store, layout) as repo,
             await DeviceProvider.create(repo, _pcps_version()) as provider,
         ):
-            disks = await provider.children(provider.root())
+            disks = (await provider.children(provider.root())).nodes
             assert len(disks) == 1
             assert disks[0].size is None  # nothing cheap available at listing time
             unit = await provider.unit(disks[0])
             assert unit.size == len(DISK_PLAINTEXT)  # re-derived from the real extent once opened
             assert (await unit.content.read(0, len(DISK_PLAINTEXT))) == DISK_PLAINTEXT
 
-    async def test_fid_registered_but_absent_from_file_meta_surfaces_a_diagnostic_node(self, tmp_path: Path) -> None:
+    async def test_fid_registered_but_absent_from_file_meta_surfaces_as_a_note(self, tmp_path: Path) -> None:
         """A fid registered in ``copy_target_file`` with no row in
         ``file_meta``'s resolved generation (FORMAT-SPEC.md: Generation selection) surfaces
-        as a diagnostic node, not a silent empty list."""
+        as a ``MissingObjects`` note, not a silent empty list."""
         store, layout = write_repo_info_and_vault_key_db(tmp_path)
         write_file_map(tmp_path / "db" / "file_map", [])
         _write_copy_target_version_and_file(
@@ -562,15 +570,10 @@ class TestPcPsFallback:
             await DedupRepo.open(store, layout) as repo,
             await DeviceProvider.create(repo, _pcps_version()) as provider,
         ):
-            nodes = await provider.children(provider.root())
-            assert len(nodes) == 1
-            assert nodes[0].handle == PcpsDiagnostic((100,))
-            with pytest.raises(NotFoundError, match="copy_target_file registers"):
-                await provider.unit(nodes[0])
+            assert await provider.children(provider.root()) == Page([], (MissingObjects(1),))
 
-    async def test_diagnostic_node_not_appended_when_the_first_page_is_already_full(self, tmp_path: Path) -> None:
-        """The never-resolved-fid diagnostic is appended only while the first
-        page has room; it never pushes the page past ``limit``."""
+    async def test_the_missing_objects_note_comes_with_every_page(self, tmp_path: Path) -> None:
+        """The never-resolved-fid note is not a node: it never takes a page's room."""
         store, layout = write_repo_info_and_vault_key_db(tmp_path)
         src_path = "PC-uid/ActiveBackup_2026-01-01/disk0.img"
         write_file_map(tmp_path / "db" / "file_map", [(src_path, VM_STREAM_ID, 9, 64, 1, 2)])
@@ -589,9 +592,10 @@ class TestPcPsFallback:
             await DedupRepo.open(store, layout) as repo,
             await DeviceProvider.create(repo, _pcps_version()) as provider,
         ):
-            nodes = await provider.children(provider.root(), offset=0, limit=1)
-            assert len(nodes) == 1
-            assert isinstance(nodes[0].handle, PcpsDisk)
+            page = await provider.children(provider.root(), offset=0, limit=1)
+            assert len(page.nodes) == 1
+            assert isinstance(page.nodes[0].handle, PcpsDisk)
+            assert page.notes == (MissingObjects(1),)
 
     async def test_pcps_object_nodes_builds_once_across_concurrent_and_repeated_calls(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -648,7 +652,7 @@ class TestPcPsFallback:
             await DedupRepo.open(store, layout) as repo,
             await DeviceProvider.create(repo, _pcps_version()) as provider,
         ):
-            disk_node = (await provider.children(provider.root()))[0]
+            disk_node = ((await provider.children(provider.root())).nodes)[0]
             unit_1 = await provider.unit(disk_node)
             unit_2 = await provider.unit(disk_node)
             assert unit_1 is unit_2
@@ -672,10 +676,10 @@ class TestPcPsFallback:
             await DedupRepo.open(store, layout) as repo,
             await DeviceProvider.create(repo, _pcps_version()) as provider,
         ):
-            nodes = await provider.children(provider.root())
+            nodes = (await provider.children(provider.root())).nodes
             assert len(nodes) == 1  # listing succeeds -- looks like a normal disk node
             assert isinstance(nodes[0].handle, PcpsDisk)
-            with pytest.raises(NotFoundError, match="file_map"):
+            with pytest.raises(DataMissingError, match="file_map"):
                 await provider.unit(nodes[0])
 
     async def test_two_fragments_of_the_same_disk_assemble_into_one_disk_node(self, tmp_path: Path) -> None:
@@ -708,13 +712,13 @@ class TestPcPsFallback:
             await DedupRepo.open(store, layout) as repo,
             await DeviceProvider.create(repo, _pcps_version()) as provider,
         ):
-            disks = await provider.children(provider.root())
+            disks = (await provider.children(provider.root())).nodes
             assert len(disks) == 1  # both fragments grouped into one disk, not two nodes
             disk = disks[0]
-            assert disk.name == "Disk 0"
+            assert disk.name == "Disk 1"
             assert disk.size == disk_total
             assert len(_pcps_disk(disk).fragments) == 2
-            assert not disk.is_diagnostic
+            assert disk.incomplete is None
 
             content = (await provider.unit(disk)).content
             assert await content.read(0, 4096) == DISK_PLAINTEXT
@@ -739,8 +743,8 @@ class TestPcPsFallback:
             await DedupRepo.open(store, layout) as repo,
             await DeviceProvider.create(repo, _pcps_version()) as provider,
         ):
-            disks = await provider.children(provider.root())
-            assert [d.name for d in disks] == ["Disk 0", "Disk 1"]
+            disks = (await provider.children(provider.root())).nodes
+            assert [(d.name, d.details["disk_index"]) for d in disks] == [("Disk 1", "0"), ("Disk 2", "1")]
 
     async def test_disk_with_non_numeric_disk_index_sorts_after_numeric_disks(self, tmp_path: Path) -> None:
         store, layout = write_repo_info_and_vault_key_db(tmp_path)
@@ -761,39 +765,41 @@ class TestPcPsFallback:
             await DedupRepo.open(store, layout) as repo,
             await DeviceProvider.create(repo, _pcps_version()) as provider,
         ):
-            disks = await provider.children(provider.root())
-            assert [d.name for d in disks] == ["Disk 0", "Disk 1", "Disk x"]
+            disks = (await provider.children(provider.root())).nodes
+            assert [(d.name, d.details["disk_index"]) for d in disks] == [
+                ("Disk 1", "0"),
+                ("Disk 2", "1"),
+                ("Disk 3", "x"),
+            ]
 
-    async def test_disk_fs_siblings_are_listed_ahead_of_every_disk_image(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Every "(filesystem)" container sibling lists ahead of every disk-image leaf,
-        keeping disk-index order within each group."""
-        monkeypatch.setattr(device_pcps_module, "disk_fs_available", lambda: True)
+    async def test_a_pcps_versions_disks_are_numbered_in_disk_index_order(self, tmp_path: Path) -> None:
+        """A PC/PS version's disks, numbered in disk-index order, are its disk set; one
+        whose fragments are not in ``file_map`` keeps its place as unreadable."""
         store, layout = write_repo_info_and_vault_key_db(tmp_path)
         path_disk0 = "PC-uid/ActiveBackup_2026-01-01/D(AAAA)S(0).img"
         path_disk1 = "PC-uid/ActiveBackup_2026-01-01/D(BBBB)S(1).img"
         _write_copy_target_version_and_file(
             tmp_path / "db" / "copy_target_version",
             version_rows=[(1, "vuid-pcps")],
-            file_rows=[(1, 100), (1, 101)],
+            file_rows=[(1, 100), (1, 101), (1, 102)],
         )
         write_pcps_file_meta(
             tmp_path / "db" / "file_meta",
             [(100, path_disk0, 4096), (101, path_disk1, 8192)],
         )
+        write_file_map(tmp_path / "db" / "file_map", [])
 
         async with (
             await DedupRepo.open(store, layout) as repo,
             await DeviceProvider.create(repo, _pcps_version()) as provider,
         ):
-            nodes = await provider.children(provider.root())
-            assert [(n.name, n.is_leaf) for n in nodes] == [
-                ("Disk 0 (filesystem)", False),
-                ("Disk 1 (filesystem)", False),
-                ("Disk 0", True),
-                ("Disk 1", True),
-            ]
+            page = await provider.children(provider.root())
+            nodes = page.nodes
+            assert [(n.name, n.is_leaf) for n in nodes] == [("Disk 1", True), ("Disk 2", True)]
+            assert page.notes == (MissingObjects(1),)  # fid 102, never resolved: not a disk
+            slots = await provider.disks()
+            assert [(slot.place, slot.node) for slot in slots] == [(0, nodes[0]), (1, nodes[1])]
+            assert await provider.disk_contents(slots) == [DiskProblem.DATA_MISSING, DiskProblem.DATA_MISSING]
 
     async def test_checkpoint_chained_fragments_sharing_one_nominal_offset_assemble_correctly(
         self, tmp_path: Path
@@ -830,7 +836,7 @@ class TestPcPsFallback:
             await DedupRepo.open(store, layout) as repo,
             await DeviceProvider.create(repo, _pcps_version()) as provider,
         ):
-            disks = await provider.children(provider.root())
+            disks = (await provider.children(provider.root())).nodes
             assert len(disks) == 1  # both checkpoint files are one disk, not two
             disk = disks[0]
             assert len(_pcps_disk(disk).fragments) == 2
@@ -842,7 +848,7 @@ class TestPcPsFallback:
 
     async def test_one_fragment_of_a_disk_unresolvable_degrades_that_disks_opened_unit(self, tmp_path: Path) -> None:
         """A fragment with no ``file_map`` row is discovered only at ``open_disk``; the
-        disk still opens with ``degraded`` set and the gap in ``details["missing_fragments"]``."""
+        disk still opens ``incomplete`` and the gap in ``details["missing_fragments"]``."""
         store, layout = write_repo_info_and_vault_key_db(tmp_path)
         path_a = "PC-uid/ActiveBackup_2026-01-01/D(AAAA)O(0)S(0).img"
         path_b = "PC-uid/ActiveBackup_2026-01-01/D(AAAA)O(8192)S(0).img"
@@ -863,15 +869,15 @@ class TestPcPsFallback:
             await DedupRepo.open(store, layout) as repo,
             await DeviceProvider.create(repo, _pcps_version()) as provider,
         ):
-            disks = await provider.children(provider.root())
+            disks = (await provider.children(provider.root())).nodes
             assert len(disks) == 1  # still one real disk node, not a diagnostic sibling
             disk = disks[0]
             assert isinstance(disk.handle, PcpsDisk)
-            assert not disk.is_diagnostic  # not yet known at listing time
+            assert disk.incomplete is None  # not yet known at listing time
             assert len(_pcps_disk(disk).fragments) == 2  # both still listed -- the gap isn't known yet
 
             unit = await provider.unit(disk)
-            assert unit.degraded == "1 of 2 parts of this disk are missing from the backup; they read as zeros"
+            assert unit.incomplete == MissingFragments(missing=1, total=2)
             assert "fid=101" in str(unit.details["missing_fragments"])
             content = unit.content
             assert await content.read(0, 4096) == DISK_PLAINTEXT
@@ -901,10 +907,10 @@ class TestPcPsFallback:
             await DedupRepo.open(store, layout) as repo,
             await DeviceProvider.create(repo, _pcps_version()) as provider,
         ):
-            disks = await provider.children(provider.root())
+            disks = (await provider.children(provider.root())).nodes
             disk = disks[0]
             unit = await provider.unit(disk)
-            assert unit.degraded == "1 of 2 parts of this disk are missing from the backup; they read as zeros"
+            assert unit.incomplete == MissingFragments(missing=1, total=2)
             assert "fid=101" in str(unit.details["missing_fragments"])
             content = unit.content
             assert await content.read(0, 4096) == DISK_PLAINTEXT
@@ -935,7 +941,7 @@ class TestPcPsFallback:
             await DedupRepo.open(store, layout) as repo,
             await DeviceProvider.create(repo, _pcps_version()) as provider,
         ):
-            disks = await provider.children(provider.root())
+            disks = (await provider.children(provider.root())).nodes
             disk = disks[0]
             with pytest.raises(DataCorruptError, match=r"file_map row for path .* \(Corrupted/Tainted\)"):
                 await provider.unit(disk)
@@ -968,7 +974,7 @@ class TestPcPsFallback:
             await DedupRepo.open(store, layout) as repo,
             await DeviceProvider.create(repo, _pcps_version()) as provider,
         ):
-            disks = await provider.children(provider.root())
+            disks = (await provider.children(provider.root())).nodes
             disk = disks[0]
 
             called: list[str] = []
@@ -1022,16 +1028,14 @@ async def test_object_nodes_raises_not_found_when_version_table_is_empty(tmp_pat
         await DedupRepo.open(store, layout) as repo,
         await DeviceProvider.create(repo, vm_version()) as provider,
     ):
-        device = (await provider.children(provider.root()))[0]
+        device = ((await provider.children(provider.root())).nodes)[0]
         with pytest.raises(NotFoundError, match=r"target\.db has no version_table row"):
             await provider.children(device)
 
 
 class TestPagination:
-    """``children()`` pagination: device listing pushes ``ORDER BY host_name,
-    device_id LIMIT ? OFFSET ?`` to SQL, while object listing slices in
-    Python, since a dedup object can yield two nodes (itself and a
-    "(filesystem)" sibling)."""
+    """``children()`` pagination: device and object listings push ``LIMIT ?
+    OFFSET ?`` to SQL."""
 
     async def test_object_pagination_matches_full_list_slice_sorted_by_file_path(self, tmp_path: Path) -> None:
         # Inserted out of file_path order; the ORDER BY decides the result.
@@ -1043,19 +1047,19 @@ class TestPagination:
             await DedupRepo.open(store, layout) as repo,
             await DeviceProvider.create(repo, vm_version()) as provider,
         ):
-            device = (await provider.children(provider.root()))[0]
-            full = await provider.children(device)
+            device = ((await provider.children(provider.root())).nodes)[0]
+            full = (await provider.children(device)).nodes
             assert len(full) == 6  # the original dedup object (id=1) + 5 extra
             paths = [str(n.details["file_path"]) for n in full]
             assert paths == sorted(paths)
 
-            page = await provider.children(device, offset=2, limit=2)
+            page = (await provider.children(device, offset=2, limit=2)).nodes
             assert [n.details["file_path"] for n in page] == [n.details["file_path"] for n in full[2:4]]
 
     async def test_object_pagination_offset_past_end_returns_empty(self, repo: DedupRepo) -> None:
         async with await DeviceProvider.create(repo, vm_version()) as provider:
-            device = (await provider.children(provider.root()))[0]
-            assert await provider.children(device, offset=100, limit=10) == []
+            device = ((await provider.children(provider.root())).nodes)[0]
+            assert (await provider.children(device, offset=100, limit=10)).nodes == []
 
     async def test_object_pagination_still_excludes_temp_postfix_rows(self, tmp_path: Path) -> None:
         # The WHERE clause excludes temp_postfix rows before paginate(),
@@ -1072,54 +1076,11 @@ class TestPagination:
             await DedupRepo.open(store, layout) as repo,
             await DeviceProvider.create(repo, vm_version()) as provider,
         ):
-            device = (await provider.children(provider.root()))[0]
-            page = await provider.children(device, offset=0, limit=3)
+            device = ((await provider.children(provider.root())).nodes)[0]
+            page = (await provider.children(device, offset=0, limit=3)).nodes
             assert len(page) == 3  # the temp_postfix row never counted against the window
             assert all("interrupted" not in str(n.details["file_path"]) for n in page)
 
     async def test_device_pagination_limit_none_returns_everything(self, repo: DedupRepo) -> None:
         async with await DeviceProvider.create(repo, vm_version()) as provider:
-            assert len(await provider.children(provider.root(), offset=0, limit=None)) == 1
-
-
-class TestDiskFsDispatch:
-    """``DeviceProvider`` hands a "(filesystem)" sibling's nodes to its
-    ``DiskFsSibling`` (``test_units_device_disk_fs.py`` tests that class);
-    the synthetic disk image carries no recognizable filesystem."""
-
-    async def _sibling_node(self, provider: DeviceProvider, monkeypatch: pytest.MonkeyPatch) -> Node:
-        monkeypatch.setattr(device_module, "disk_fs_available", lambda: True)
-        device = (await provider.children(provider.root()))[0]
-        return next(n for n in await provider.children(device) if n.kind is UnitKind.DISK_FILESYSTEM)
-
-    async def test_children_of_a_sibling_parse_the_disk_image_through_unit(
-        self, repo: DedupRepo, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        async with await DeviceProvider.create(repo, vm_version()) as provider:
-            sibling = await self._sibling_node(provider, monkeypatch)
-            (diagnostic,) = await provider.children(sibling)
-            assert isinstance(diagnostic.handle, DiskFsDiagnostic)
-
-    async def test_unit_of_a_sibling_diagnostic_raises_not_found(
-        self, repo: DedupRepo, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        async with await DeviceProvider.create(repo, vm_version()) as provider:
-            (diagnostic,) = await provider.children(await self._sibling_node(provider, monkeypatch))
-            with pytest.raises(NotFoundError, match="no filesystem could be recognized") as exc_info:
-                await provider.unit(diagnostic)
-            assert exc_info.value.ref == "vuid-1"
-
-    async def test_unit_of_a_sibling_entry_is_opened_by_the_sibling(
-        self, repo: DedupRepo, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        async with await DeviceProvider.create(repo, vm_version()) as provider:
-            sibling = await self._sibling_node(provider, monkeypatch)
-            assert isinstance(sibling.handle, DiskFsRoot)
-            entry = Node(
-                ref=sibling.ref.child("p0"),
-                name="file.txt",
-                is_leaf=True,
-                handle=DiskFsEntry(sibling.handle.disk_key, sibling.handle.source_node, 0, "/file.txt"),
-            )
-            with pytest.raises(NotFoundError, match="no filesystem recognized"):
-                await provider.unit(entry)
+            assert len((await provider.children(provider.root(), offset=0, limit=None)).nodes) == 1

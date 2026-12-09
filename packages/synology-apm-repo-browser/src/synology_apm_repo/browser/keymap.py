@@ -28,14 +28,16 @@ NAV_BINDINGS: list[BindingType] = [
     Binding("backspace", "cursor_to_parent", "To parent", show=False),
 ]
 
-#: Item-tree actions: ``e`` export, ``i`` detail, ``x`` hex, ``+``/``=``
-#: load more.
+#: Item-tree actions: ``e`` export, ``i`` detail, ``s`` the selected folder's size, ``x``
+#: hex, ``+``/``=`` and ``-`` the next and previous page of the selected folder.
 UNIT_BINDINGS: list[BindingType] = [
     Binding("e", "export_selected", "Export"),
     Binding("i", "show_detail", "Detail"),
+    Binding("s", "folder_size", "Folder size", show=False),
     Binding("x", "hex_preview", "Hex", show=False),  # verbose-mode only
-    Binding("plus", "load_more", "Load more", show=False),
-    Binding("equals_sign", "load_more", "Load more", show=False),  # '+' without shift on most layouts
+    Binding("plus", "page_forward", "Page +", show=False),
+    Binding("equals_sign", "page_forward", "Page +", show=False),  # '+' without shift on most layouts
+    Binding("minus", "page_back", "Page -", show=False),
 ]
 
 #: Background-work status panel toggle (``t``).
@@ -47,6 +49,9 @@ VERIFY_BINDING = Binding("v", "show_diagnostics", "Verify", show=False)
 #: Refresh (``r``) and filter (``/``).
 REFRESH_BINDING = Binding("r", "refresh", "Refresh")
 FILTER_BINDING = Binding("slash", "filter", "Filter", key_display="/")
+
+#: A version of disks' other view (``b``): its backup items, or the files in its volumes.
+SWITCH_VIEW_BINDING = Binding("b", "switch_view", "Switch view")
 
 #: Copy canonical NodeRef (``y``) and jump to a pasted one (``g``).
 COPY_REF_BINDING = Binding("y", "copy_ref", "Copy ref", show=False)

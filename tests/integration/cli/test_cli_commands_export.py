@@ -24,7 +24,7 @@ def _replay(patch_profile_store: Callable[..., None]) -> None:
 
 def test_exports_a_small_non_dedup_file_replayed(tmp_path: Path) -> None:
     dst = tmp_path / "out.delta"
-    invoke(["export", _DELTA_REF, "-o", str(dst), "--profile", "anything"])
+    invoke(["export", _DELTA_REF, "-o", str(dst), "--no-browse", "--profile", "anything"])
     assert dst.read_bytes()[:4] == b"CbTT"
     assert not dst.with_name(dst.name + ".part").exists()
 
@@ -33,6 +33,6 @@ def test_failed_export_leaves_no_final_file_replayed(tmp_path: Path) -> None:
     dst = tmp_path / "out.bin"
     # A canonical ref naming a version UUID that doesn't exist.
     bogus_ref = "#@cat:1/wl:2/ver:00000000-0000-0000-0000-000000000000"
-    result = invoke(["export", bogus_ref, "-o", str(dst), "--profile", "anything"], exit_code=None)
+    result = invoke(["export", bogus_ref, "-o", str(dst), "--no-browse", "--profile", "anything"], exit_code=None)
     assert result.exit_code != 0
     assert not dst.exists()

@@ -39,6 +39,7 @@ from integration.browser.pilot_drivers import (
 from support.content_fakes import BlockingContentSource
 from support.pilot import RUN_TEST_SIZE, SDK_TIMEOUT, UI_TIMEOUT, focus_widget, settle, wait_for_screen, wait_until
 from support.recording.sample_constants import VAULT_ENCRYPTED_KEY_STRING
+from support.refs import browse_ref
 from synology_apm_repo.browser.app import ApmRepoBrowserApp
 from synology_apm_repo.browser.core.app.msg import CancelJobRequested, ExportProgressed, StartExport
 from synology_apm_repo.browser.runtime import unit_effects
@@ -46,14 +47,17 @@ from synology_apm_repo.browser.screens.browse_screen import BrowseScreen
 from synology_apm_repo.browser.screens.connect_dialog import ConnectDialog
 from synology_apm_repo.browser.screens.export_screen import ExportScreen
 from synology_apm_repo.browser.screens.key_dialog import KeyDialog
+from synology_apm_repo.browser.screens.local_path_picker import LocalPathPicker
 from synology_apm_repo.browser.screens.unit_screen import UnitScreen
+from synology_apm_repo.sdk import Unused
 from synology_apm_repo.sdk.api import KeyStatus, Session
 from synology_apm_repo.sdk.errors import KeyRequiredError
+from synology_apm_repo.sdk.export import Holes
 from synology_apm_repo.sdk.presentation.format import format_bytes
 from synology_apm_repo.sdk.presentation.progress import Progress, ProgressMeter
 from synology_apm_repo.sdk.storage.base import ObjectStore
 from synology_apm_repo.sdk.units.base import RestorableUnit
-from synology_apm_repo.sdk.units.node_ref import NodeRef
+from unit.browser.unit_screen_fakes import export_target
 
 
 def test_open_browse_and_unit_tree_happy_path_replayed(
@@ -165,7 +169,7 @@ def test_tasks_hint_stays_in_sync_across_browse_and_unit_screens_replayed(
 
         await replay_local_store("tui_vault_plain_pilot_walk.json.gz")
         unit = RestorableUnit(
-            ref=NodeRef("repo", ("item",)),
+            ref=browse_ref("repo", "item"),
             name="exporting.bin",
             is_leaf=True,
             content=BlockingContentSource(),
@@ -175,7 +179,14 @@ def test_tasks_hint_stays_in_sync_across_browse_and_unit_screens_replayed(
             await open_browser_pilot(app, pilot, tmp_path)
             idle_on_browse_screen = _breadcrumb_text(app)
 
-            app.store.dispatch(StartExport(target=unit, dst_text=str(tmp_path / "out.bin"), sparse=True))
+            app.store.dispatch(
+                StartExport(
+                    target=export_target(app.resources, unit),
+                    dst_text=str(tmp_path / "out.bin"),
+                    holes=Holes.LEAVE,
+                    unused=Unused.OMIT,
+                )
+            )
             job_id = next(iter(app.jobs))
 
             await drill_to_unit_screen_via_fs_device(app, pilot)
@@ -433,7 +444,7 @@ def test_default_repo_lands_on_the_first_discovered_one_not_the_last_without_aut
         app = ApmRepoBrowserApp()
         async with app.run_test(size=RUN_TEST_SIZE) as pilot:
             dialog = await wait_for_screen(pilot, ConnectDialog)
-            dialog.query_one("#connect-local-path", Input).value = str(tmp_path)
+            dialog.query_one(LocalPathPicker).path = str(tmp_path)
             dialog.query_one("#connect-submit", Button).press()
             await wait_until(
                 pilot,

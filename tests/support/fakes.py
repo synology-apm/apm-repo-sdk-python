@@ -6,8 +6,10 @@ the real method grew or lost a parameter. Every public method the fake
 itself defines must exist on ``Real`` (or on one of several real classes)
 with the same parameters (names, kinds, which have defaults) and the same
 sync/async-ness; members a fake adds beyond the real API (counters,
-switches, gates) are underscore-prefixed or plain attributes. A subclass of
-a decorated fake is checked against the same real class when it is defined.
+switches, gates) are underscore-prefixed or plain attributes. A fake of a
+class with a ``@final`` method (``UnitProvider.unit``) must subclass it, to run
+that method, and may not redefine it. A subclass of a decorated fake is checked
+against the same real class when it is defined.
 """
 
 from __future__ import annotations
@@ -43,10 +45,18 @@ def _describe(parameters: list[inspect.Parameter]) -> str:
     return "(" + ", ".join(str(p.replace(annotation=inspect.Parameter.empty)) for p in parameters) + ")"
 
 
+def _has_final_method(real: type) -> bool:
+    return any(getattr(member, "__final__", False) for member in vars(real).values())
+
+
 def fidelity_problems(fake: type, *reals: type) -> list[str]:
     """Every way the methods ``fake`` itself defines differ from ``reals``':
     each must exist on one of them, and match the first that defines it."""
-    problems: list[str] = []
+    problems: list[str] = [
+        f"{fake.__name__} does not subclass {real.__name__}"
+        for real in reals
+        if _has_final_method(real) and not issubclass(fake, real)
+    ]
     names = " or ".join(real.__name__ for real in reals)
     for name, member in vars(fake).items():
         if name.startswith("_") or not inspect.isfunction(member):
@@ -56,7 +66,9 @@ def fidelity_problems(fake: type, *reals: type) -> list[str]:
             problems.append(f"{fake.__name__}.{name}() does not exist on {names}")
             continue
         real_member = getattr(real, name)
-        if inspect.iscoroutinefunction(member) != inspect.iscoroutinefunction(real_member):
+        if getattr(real_member, "__final__", False):
+            problems.append(f"{fake.__name__}.{name}() overrides the final {real.__name__}.{name}()")
+        elif inspect.iscoroutinefunction(member) != inspect.iscoroutinefunction(real_member):
             problems.append(f"{fake.__name__}.{name}() is sync/async unlike {real.__name__}.{name}()")
         elif not _compatible(_parameters(member), _parameters(real_member)):
             problems.append(
@@ -97,7 +109,7 @@ def faithful_to(*reals: type) -> Callable[[_T], _T]:
 def unchecked_fake(stands_in_for: str) -> Callable[[_T], _T]:
     """Class decorator for a fake whose real counterpart ``faithful_to``
     can't check: a third-party API with no importable class to compare
-    against (a ``boto3`` client, a ``dissect`` entry), or an ``examples/``
+    against (a ``boto3`` client, an ``azure`` blob client), or an ``examples/``
     seam loaded only at test time. ``stands_in_for`` names it; the decorator
     changes nothing."""
 

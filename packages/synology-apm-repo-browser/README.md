@@ -34,11 +34,16 @@ is encrypted, then browse connections → workloads → versions → files.
 Press `c` to reconnect to a different repository, `d` to toggle verbose
 mode, `?` for a full list of keys, `q` to quit.
 Press `e` on a file to export it, or on a folder to export everything
-below it into a destination directory (existing files are never overwritten).
+below it into a destination directory (existing files are never overwritten);
+`s` on a folder sums up its size.
+A VM, PC or PS version opens on the files in its volumes; press `b` to switch
+to its backup items (disk images, VM configuration files) and back.
 
-Flags: `-h`/`--help`, `--version`, and `--no-sparse-export` (exports write
-sparse files — skipping zero/hole regions — by default; this turns that
-off for the whole session).
+Flags: `-h`/`--help`, `--version`, `--holes leave|zero` (how every export
+writes the ranges holding no data: left as holes where the destination can
+have them, the default, or written as zeros) and `--unused omit|keep`
+(whether a disk image's blocks no guest file system uses are restored; by
+default they are not). Both hold for the whole session.
 
 ## Requirements
 

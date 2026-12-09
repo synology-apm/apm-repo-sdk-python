@@ -11,7 +11,8 @@ from collections.abc import Awaitable, Callable
 
 import pytest
 
-from synology_apm_repo.sdk import api
+from support.refs import human_ref, parse_ref, version_ref
+from synology_apm_repo.sdk import BackupView, api
 from synology_apm_repo.sdk.errors import NotFoundError
 from synology_apm_repo.sdk.identifiers import CatalogId, VersionUid, WorkloadId
 from synology_apm_repo.sdk.storage.base import ObjectStore
@@ -33,12 +34,12 @@ async def test_replayed_resolve_canonical_ref_to_a_real_vm_disk_image(
         catalog, vm = next((c, w) for c, w in workload_pairs if w.workload_id == _WINDOWS_VM_WORKLOAD_ID)
         version = next(v for v in await catalog.versions(vm) if v.meta is not None)
 
-        provider = await catalog.provider(version)
-        device = (await provider.children(provider.root()))[0]
-        objects = await provider.children(device)
+        provider = await (await catalog.open_version(version)).provider(BackupView())
+        device = ((await provider.children(provider.root())).nodes)[0]
+        objects = (await provider.children(device)).nodes
         disk = next(o for o in objects if o.kind is UnitKind.DISK_IMAGE)
 
-        resolved_str = await (await session.resolve(str(disk.ref))).unit()
+        resolved_str = await (await session.resolve(NodeRef.parse(str(disk.ref), view=BackupView()))).unit()
         resolved_obj = await (await session.resolve(disk.ref)).unit()
         for resolved in (resolved_str, resolved_obj):
             assert resolved.name == disk.name
@@ -59,7 +60,7 @@ async def test_replayed_resolve_raw_ref_to_a_real_file_map_leaf(
         node = tree.root()
         path = []
         while not node.is_leaf:
-            children = await tree.children(node)
+            children = (await tree.children(node)).nodes
             assert children, "expected at least one leaf under the file_map tree"
             node = children[0]
             path.append(node.name)
@@ -67,7 +68,7 @@ async def test_replayed_resolve_raw_ref_to_a_real_file_map_leaf(
         assert path == ["1fd2d9bd-faab-4b26-a610-109ccb5a093e", "50", "dedup.img"]
         assert str(node.ref) == "@ActiveProtectVault#@raw/1fd2d9bd-faab-4b26-a610-109ccb5a093e/50/dedup.img"
 
-        resolved = await (await session.resolve(str(node.ref))).unit()
+        resolved = await (await session.resolve(node.ref)).unit()
         assert resolved.name == "dedup.img"
         assert isinstance(resolved, RestorableUnit)
         assert resolved.content.size == 893317120
@@ -84,9 +85,9 @@ async def test_replayed_resolve_human_ref_down_to_a_real_device_disk(
         catalog, vm = next((c, w) for c, w in workload_pairs if w.workload_id == _WINDOWS_VM_WORKLOAD_ID)
         version = next(v for v in await catalog.versions(vm) if v.meta is not None)
 
-        provider = await catalog.provider(version)
-        device = (await provider.children(provider.root()))[0]
-        objects = await provider.children(device)
+        provider = await (await catalog.open_version(version)).provider(BackupView())
+        device = ((await provider.children(provider.root())).nodes)[0]
+        objects = (await provider.children(device)).nodes
         disk = next(o for o in objects if o.kind is UnitKind.DISK_IMAGE)
 
         versions_list = await catalog.versions(vm)
@@ -95,10 +96,10 @@ async def test_replayed_resolve_human_ref_down_to_a_real_device_disk(
             name for name, v in zip(disambiguated, versions_list, strict=True) if v.version_uid == version.version_uid
         )
 
-        human_ref = NodeRef.human(
+        ref = human_ref(
             repo.layout.repo_root, catalog.display_name, vm.display_name, version_display, device.name, disk.name
-        )
-        resolved = await (await session.resolve(str(human_ref))).unit()
+        ).in_view(BackupView())
+        resolved = await (await session.resolve(ref)).unit()
         assert resolved.name == disk.name
 
 
@@ -109,7 +110,7 @@ async def test_replayed_resolve_unknown_human_segment_raises_not_found(
         store = await record_target("api_resolve_vault_plain_walk.json.gz")
         [repo] = await session.open(store)
         with pytest.raises(NotFoundError, match="no backup source named"):
-            await session.resolve(f"{repo.layout.repo_root}#does-not-exist/foo/bar")
+            await session.resolve(parse_ref(f"{repo.layout.repo_root}#does-not-exist/foo/bar"))
 
 
 async def test_replayed_resolve_ref_from_unopened_repo_raises_not_found(
@@ -118,11 +119,11 @@ async def test_replayed_resolve_ref_from_unopened_repo_raises_not_found(
     async with api.Session() as session:
         store = await record_target("api_resolve_vault_plain_walk.json.gz")
         await session.open(store)
-        bogus = NodeRef.canonical(
+        bogus = version_ref(
             "some/other/repo_root",
             catalog_id=CatalogId("1"),
             workload_id=WorkloadId(1),
             version_uid=VersionUid("x"),
         )
         with pytest.raises(NotFoundError, match="no open repository matches ref"):
-            await session.resolve(str(bogus))
+            await session.resolve(bogus)

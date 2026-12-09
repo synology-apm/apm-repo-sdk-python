@@ -1,7 +1,7 @@
 """``ExportScreen``: the modal that exports one item to a file, or a
 folder's items into a directory -- destination path, progress and cancel,
 with ``b`` sending the export to the background. Every export uses
-``app.default_sparse`` (``--no-sparse-export``).
+``app.default_holes`` and ``app.default_unused`` (``--holes``, ``--unused``).
 
 ``_start`` dispatches ``StartExport`` into ``app.store``, which mints the
 job (``QUEUED`` while another export or a verify FULL runs);
@@ -17,19 +17,16 @@ from typing import ClassVar, override
 from textual.app import ComposeResult
 from textual.binding import Binding, BindingType
 from textual.containers import Horizontal, Vertical
-from textual.screen import ModalScreen
 from textual.widgets import Button, Input, ProgressBar, Static
 
-from synology_apm_repo.browser.core.app.model import AppModel, ExportTarget, FinishedJob, FolderExport, Job, JobStatus
+from synology_apm_repo.browser.core.app.model import AppModel, ExportTarget, FinishedJob, Job, JobStatus
 from synology_apm_repo.browser.core.app.msg import CancelJobRequested, StartExport
 from synology_apm_repo.browser.core.app.select import ExportButtonSpec, export_button_spec
 from synology_apm_repo.browser.core.keys import JobId
 from synology_apm_repo.browser.keymap import COMMON_BINDINGS
 from synology_apm_repo.browser.runtime.store import Subscription
 from synology_apm_repo.browser.screens._shared import (
-    AppStateMixin,
-    DelegatesCommonActions,
-    ReleasesOnPrune,
+    BrowserModal,
     modal_box_css,
 )
 from synology_apm_repo.browser.strings import (
@@ -43,13 +40,12 @@ from synology_apm_repo.browser.strings import (
     EXPORT_START_LABEL,
     EXPORT_STATUS_BAR,
 )
-from synology_apm_repo.sdk.export import safe_file_name
-from synology_apm_repo.sdk.presentation import format_bytes, safe
+from synology_apm_repo.sdk.export import NameRule
+from synology_apm_repo.sdk.presentation import format_bytes, safe, visible
 
 
-class ExportScreen(ReleasesOnPrune, AppStateMixin, DelegatesCommonActions, ModalScreen[None]):
-    """``DelegatesCommonActions`` routes ``COMMON_BINDINGS``' ``q``/``d``/``?``
-    to the App, which this modal's truncated binding chain wouldn't reach."""
+class ExportScreen(BrowserModal[None]):
+    """Binds ``COMMON_BINDINGS``, which ``BrowserModal`` hands to the App."""
 
     DEFAULT_CSS = (
         modal_box_css("ExportScreen", width=76, guard_child_horizontal=True)
@@ -92,21 +88,28 @@ class ExportScreen(ReleasesOnPrune, AppStateMixin, DelegatesCommonActions, Modal
         #: tick skips the write (Static.update() always repaints).
         self._last_rendered_status: JobStatus | None = None
 
+    def _default_name(self) -> str:
+        """The name the destination starts as: an item's ``file_name`` when it has one (a
+        synthesized item, e.g. a mail's ``.eml``), else its name."""
+        target = self._target
+        return (target.node.file_name or target.name) if target.node.is_leaf else target.name
+
     @override
     def compose(self) -> ComposeResult:
         with Vertical():
             target = self._target
-            if isinstance(target, FolderExport):
-                yield Static(f"Export folder: [b]{safe(target.name)}[/b]")
+            size = target.node.size
+            if not target.node.is_leaf:
+                yield Static(f"Export folder: [b]{safe(visible(target.name))}[/b]")
             else:
                 yield Static(
-                    f"Export: [b]{safe(target.name)}[/b]" + (f" ({format_bytes(target.size)})" if target.size else "")
+                    f"Export: [b]{safe(visible(target.name))}[/b]" + (f" ({format_bytes(size)})" if size else "")
                 )
-            yield Static(EXPORT_FOLDER_DST_LABEL if isinstance(target, FolderExport) else EXPORT_DST_LABEL)
+            yield Static(EXPORT_DST_LABEL if target.node.is_leaf else EXPORT_FOLDER_DST_LABEL)
             yield Input(
                 placeholder=EXPORT_DST_PLACEHOLDER,
                 id="export-dst",
-                value=f"./{safe_file_name(self._target.name)}",
+                value=f"./{NameRule.export().safe(self._default_name())}",
             )
             with Horizontal(id="export-actions"):
                 yield Button(EXPORT_START_LABEL, id="export-start", variant="primary")
@@ -187,7 +190,9 @@ class ExportScreen(ReleasesOnPrune, AppStateMixin, DelegatesCommonActions, Modal
         # update() validates dst_text; a new job id after the dispatch means
         # it was accepted.
         jobs_before = set(app.store.model.jobs)
-        app.store.dispatch(StartExport(target=self._target, dst_text=dst_text, sparse=app.default_sparse))
+        app.store.dispatch(
+            StartExport(target=self._target, dst_text=dst_text, holes=app.default_holes, unused=app.default_unused)
+        )
         new_job_ids = set(app.store.model.jobs) - jobs_before
         if not new_job_ids:
             return
@@ -222,9 +227,11 @@ class ExportScreen(ReleasesOnPrune, AppStateMixin, DelegatesCommonActions, Modal
         app = self.app_state
         job = app.store.model.jobs.get(self._job_id)
         if job is not None and job.status is JobStatus.QUEUED:
-            self.notify(f"{self._target.name}: {EXPORT_QUEUED_MESSAGE}", title=EXPORT_BACKGROUNDED_TITLE)
+            self.notify(f"{visible(self._target.name)}: {EXPORT_QUEUED_MESSAGE}", title=EXPORT_BACKGROUNDED_TITLE)
         else:
-            self.notify(f"{self._target.name}: continuing export in the background", title=EXPORT_BACKGROUNDED_TITLE)
+            self.notify(
+                f"{visible(self._target.name)}: continuing export in the background", title=EXPORT_BACKGROUNDED_TITLE
+            )
         self.app.pop_screen()
 
     def action_cancel_or_back(self) -> None:

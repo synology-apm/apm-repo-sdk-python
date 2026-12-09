@@ -20,13 +20,29 @@ PROGRESS_HELP = (
     "Progress display on stderr: auto (default, live bar on a real terminal, "
     "periodic text line otherwise), always (force the live bar), or never (fully silent)."
 )
-TRACE_HELP = "Log every ObjectStore call (path/offset/length/elapsed) to stderr as it happens."
-QUIET_HELP = "Suppress success-confirmation output (errors and each command's primary report are unaffected)."
+TRACE_HELP = "Log every storage call (path/offset/length/elapsed) to stderr as it happens."
+QUIET_HELP = (
+    "Suppress warnings, status lines and success confirmations (errors and each command's "
+    "primary report are unaffected)."
+)
 NO_INPUT_HELP = (
-    "Never prompt; profile add reads secrets from stdin instead, and profile remove "
-    "requires --force for anything that would otherwise ask for confirmation."
+    "Never prompt: secrets (profile add) are read one per line from stdin, and profile remove requires --force."
 )
 VERSION_HELP = "Show the installed version and exit."
+DISK_CACHE_DIR_HELP = (
+    "With --profile: keep backup data read from the remote store in this directory, so a later read of it, by this "
+    "command or a later one, does not download it again. It is kept as the repository stores it, encrypted if the "
+    "repository is; the least recently used goes once it passes --disk-cache-mib, and data unused for 30 days is "
+    "deleted. Commands running at once share it. Default: synology-apm-repo/disk-cache-python in the user's cache "
+    "folder (%LOCALAPPDATA% on Windows, ~/Library/Caches on macOS, $XDG_CACHE_HOME or ~/.cache elsewhere)."
+)
+DISK_CACHE_MIB_HELP = (
+    "Most disk space the disk cache may take, in MiB. The limit is this command's: a command run with a smaller "
+    "value trims the shared cache down to it."
+)
+NO_DISK_CACHE_HELP = "With --profile: keep no backup data on local disk."
+CACHE_HELP = "Show or clear the disk cache of remote stores' backup data."
+CACHE_PROFILE_HELP = "Only this saved profile's store; default: every store's."
 
 # -- shared across multiple commands --------------------------------------
 
@@ -60,7 +76,20 @@ CAT_OFFSET_HELP = "Byte offset to start reading from."
 CAT_LENGTH_HELP = "Number of bytes to read (default: to the end)."
 
 EXPORT_OUTPUT_HELP = "Destination file path; a directory when REF is a folder."
-EXPORT_SPARSE_HELP = "Skip writing zero/hole regions (default: on)."
+EXPORT_HOLES_HELP = (
+    "How the ranges holding no data are written. leave (default): left as holes where the destination "
+    "can have them, else written as zeros; zero: written as zeros."
+)
+EXPORT_UNUSED_HELP = (
+    "For a disk image: whether the blocks no guest file system uses (deleted files' old contents, and the "
+    "page file, hibernation file and shadow-copy area) are restored. omit (default): not read, written as "
+    "--holes says; keep: restored as the backup holds them."
+)
+EXPORT_ACL_HELP = (
+    "Also write each guest file's and folder's ACL and owner (default: its times, permissions, extended "
+    "attributes and named streams only). The guest's permissions then apply on this machine and may deny "
+    "the current user access to the export."
+)
 EXPORT_KEEP_PARTIAL_HELP = "Keep the .part file after a cancelled or failed export instead of deleting it."
 EXPORT_FORCE_HELP = "Overwrite the destination file if it already exists (default: refuse)."
 EXPORT_WORKERS_HELP = (
@@ -82,6 +111,14 @@ VERIFY_LEVEL_HELP = (
     "repository."
 )
 
+VERIFY_GUEST_HELP = (
+    "Check the file systems inside every VM/PC/PS version instead of the repository's own data: "
+    "each version's partition tables, volume managers and volume metadata, with the file systems' "
+    "own checks."
+)
+
+VERIFY_DATA_HELP = "Also read and check every file's content in those file systems; implies --guest."
+
 VERIFY_CONCURRENT_READS_HELP = (
     f"Buckets checked at once (default {_VERIFY_DEFAULTS.max_concurrent_reads}). More hide a remote "
     "repository's latency; past what the storage itself serves, more only add latency and load on it. "
@@ -95,11 +132,35 @@ VERIFY_CONCURRENT_DECODES_HELP = (
 )
 
 TREE_DEPTH_HELP = "Maximum levels to descend."
+FIND_NAME_HELP = (
+    "Only entries whose whole name matches this glob, case as written: * any run, ? any one character, "
+    "[...] one of a set, [!...] or [^...] one not in it, \\ the next character as itself."
+)
+FIND_TYPE_HELP = (
+    "Only entries of this type: file (a leaf with content), dir, symlink, or other (devices, FIFOs, sockets, "
+    "volumes that cannot be read)."
+)
+FIND_SIZE_HELP = (
+    "Only regular files of a size in MIN..MAX bytes (either end may be left out: 1024.., ..4096); "
+    "a file of unknown size never matches."
+)
+FIND_SIZE_INVALID = "expected MIN..MAX in bytes, either end optional, MIN at most MAX; got {value!r}"
+FIND_MAX_DEPTH_HELP = "Only this many levels below REF (1: its own entries)."
+NOT_A_FOLDER = "{ref} is not a folder inside a version"
 
 OBJECT_DB_ID_HELP = (
     "List a SaaS version raw, as the objects of this ObjectDB by id — "
     "'<streamUuid>_<offset>_<length>', from an online SnapshotDB or a prior --verbose browse."
 )
+NO_BROWSE_HELP = (
+    "Read REF in the backup's own items (disk images, VM configuration) instead of the volumes "
+    "of a version of disks. Versions of other workload types (FS, M365, ...) read the same either way."
+)
+NO_BROWSE_CONFLICT = "the argument '--no-browse' cannot be used with '--object-db-id <OBJECT_DB_ID>'"
+#: What to pass or drop instead, after ``other_view_message`` for a ref that lands ``Elsewhere``.
+DISK_IMAGE_IN_BROWSE_HINT = "add --no-browse to read the image itself"
+BACKUP_ITEM_IN_BROWSE_HINT = "add --no-browse to read the backup's items, or list {version} for its volumes"
+VOLUME_PATH_IN_BACKUP_HINT = "drop --no-browse"
 
 # -- dump bucket|composition|chunkmap -------------------------------------
 

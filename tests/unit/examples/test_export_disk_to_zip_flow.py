@@ -11,16 +11,20 @@ from typing import Any
 
 import pytest
 
+from support.content_fakes import ReadsThroughRead
 from support.fakes import faithful_to
-from synology_apm_repo.sdk import Node, NodeRef, RestorableUnit, UnitKind
-from synology_apm_repo.sdk.export import ExportResult, run_export
-from synology_apm_repo.sdk.units.base import ContentSource, UnitProvider
+from support.refs import browse_ref
+from synology_apm_repo.sdk import DiskReadOptions, Node, Page, RestorableUnit, UnitKind, Unused
+from synology_apm_repo.sdk.export import ExportContext, ExportResult, Holes, run_export
+from synology_apm_repo.sdk.units.base import ContentSource
+from synology_apm_repo.sdk.units.unit_provider import UnitProvider
+from unit.examples.hypervisor_restore_fakes import FakeProvider, located
 
 _SEG = 4096
 
 
 @faithful_to(ContentSource)
-class _Content:
+class _Content(ReadsThroughRead):
     """A ``ContentSource`` over bytes whose export writes them, optionally failing at one offset."""
 
     def __init__(self, data: bytes, *, fail_at: int | None = None) -> None:
@@ -37,27 +41,18 @@ class _Content:
     async def planned_bytes(self, start: int, end: int) -> int:
         return end - start
 
-    async def export_range(
-        self, writer: Any, start: int, end: int, *, sparse: bool = True, progress: Any = None, tuning: object = None
-    ) -> ExportResult:
+    async def export_range(self, writer: Any, start: int, end: int, ctx: ExportContext, /) -> ExportResult:
         if start == self._fail_at:
             raise RuntimeError(f"synthetic failure at {start}")
         await writer.write_at(0, self._data[start:end])
-        if progress is not None:
-            await progress(end - start)
+        await ctx.wrote(end - start)
         return ExportResult(bytes_written=end - start, logical_size=end - start, holes=0, zeros=0)
 
 
-def _disk(ex: ModuleType, label: str, content: _Content) -> Any:
-    unit = RestorableUnit(
-        ref=NodeRef("repo", (label,)),
-        name=label,
-        is_leaf=True,
-        kind=UnitKind.DISK_IMAGE,
-        size=content.size,
-        content=content,
-    )
-    return ex.SourceDisk(label, unit, content.size)
+def _disk(ex: ModuleType, label: str, content: _Content, *, unused: Unused = Unused.OMIT) -> Any:
+    """A disk to export whose provider opens it as ``content``, recording how (``provider.reads``)."""
+    image = Node(ref=browse_ref("repo", label), name=label, is_leaf=True, kind=UnitKind.DISK_IMAGE, size=content.size)
+    return ex.SourceDisk(label, image, content.size, FakeProvider({}, content=content), unused)
 
 
 def _settings(ex: ModuleType, output: Path, *, segment_size: int = _SEG) -> Any:
@@ -120,7 +115,7 @@ async def test_zip_sink_keeps_the_archive_usable_after_a_failed_export(ex: Modul
 async def test_zip_sink_uses_shared_memory_so_workers_can_write_into_it(ex: ModuleType, tmp_path: Path) -> None:
     with zipfile.ZipFile(tmp_path / "out.zip", "w") as archive:
         sink = ex.ZipSink(archive, "disk.img", segment_size=_SEG, buffered_segments=2)
-        await sink.open(_SEG, sparse=True)
+        await sink.open(_SEG, holes=Holes.LEAVE)
         try:
             writer = await sink.begin_segment(0, 0, _SEG)
             assert writer.worker_target() is not None
@@ -187,9 +182,7 @@ async def test_a_cancelled_export_leaves_no_part_file(ex: ModuleType, tmp_path: 
     started = asyncio.Event()
 
     class _Stuck(_Content):
-        async def export_range(
-            self, writer: Any, start: int, end: int, *, sparse: bool = True, progress: Any = None, tuning: Any = None
-        ) -> ExportResult:
+        async def export_range(self, writer: Any, start: int, end: int, ctx: ExportContext, /) -> ExportResult:
             started.set()
             await asyncio.Event().wait()
             raise AssertionError("unreachable")
@@ -207,41 +200,62 @@ async def test_a_cancelled_export_leaves_no_part_file(ex: ModuleType, tmp_path: 
 
 
 @faithful_to(UnitProvider)
-class _Provider:
+class _Provider(UnitProvider):
     def __init__(self, children: dict[str, list[Node]]) -> None:
         self._children = children
 
-    async def children(self, node: Node, offset: int = 0, limit: int | None = None) -> list[Node]:
-        return self._children.get(node.name, [])
+    async def children(self, node: Node, offset: int = 0, limit: int | None = None) -> Page:
+        return Page(self._children.get(node.name, []))
 
-    async def unit(self, node: Node) -> RestorableUnit:
+    def root(self) -> Node:
+        raise AssertionError("not used")
+
+    async def _open(self, node: Node) -> RestorableUnit:
         return RestorableUnit(
             ref=node.ref, name=node.name, is_leaf=True, kind=node.kind, size=node.size, content=_Content(b"")
         )
 
 
 def _node(name: str, *, leaf: bool, kind: UnitKind | None = None, size: int | None = None) -> Node:
-    return Node(ref=NodeRef("repo", (name,)), name=name, is_leaf=leaf, kind=kind, size=size)
+    return Node(ref=browse_ref("repo", name), name=name, is_leaf=leaf, kind=kind, size=size)
 
 
-async def test_collect_disks_lists_every_disk_image_and_skips_the_filesystem_view(ex: ModuleType) -> None:
+async def test_collect_disks_lists_every_disk_image_and_skips_other_files(ex: ModuleType) -> None:
     root = _node("Devices", leaf=False)
     provider = _Provider(
         {
             "Devices": [_node("host-1", leaf=False)],
             "host-1": [
                 _node("disk.img", leaf=True, kind=UnitKind.DISK_IMAGE, size=30),
-                _node("(filesystem)", leaf=False, kind=UnitKind.DISK_FILESYSTEM),
+                _node("vm.vmx", leaf=True, kind=UnitKind.FILE, size=1),
             ],
-            "(filesystem)": [_node("boot.ini", leaf=True, kind=UnitKind.FILE, size=1)],
         }
     )
 
-    disks = await ex.collect_disks(provider, root)
+    disks = await ex.collect_disks(located(provider, root))
 
     assert [(disk.label, disk.size) for disk in disks] == [("host-1/disk.img", 30)]
 
 
+@pytest.mark.parametrize("unused", list(Unused))
+async def test_collect_disks_gives_each_disk_the_unused_asked_for(ex: ModuleType, unused: Unused) -> None:
+    root = _node("Disks", leaf=False)
+    start = located(_Provider({"Disks": [_node("Disk 0", leaf=True, kind=UnitKind.DISK_IMAGE, size=8)]}), root)
+
+    (disk,) = await ex.collect_disks(start, unused=unused)
+
+    assert disk.unused is unused
+
+
+@pytest.mark.parametrize("unused", list(Unused))
+async def test_export_disk_opens_the_disk_as_unused_says(ex: ModuleType, tmp_path: Path, unused: Unused) -> None:
+    disk = _disk(ex, "Disk 0", _Content(_payload(_SEG, 1)), unused=unused)
+
+    await ex.write_zip([disk], ["disk.img"], _settings(ex, tmp_path / "out.zip"))
+
+    assert disk.provider.reads == [("Disk 0", DiskReadOptions(unused=unused))]
+
+
 async def test_collect_disks_refuses_a_ref_without_disks(ex: ModuleType) -> None:
     with pytest.raises(SystemExit, match="no restorable disk images"):
-        await ex.collect_disks(_Provider({}), _node("Devices", leaf=False))
+        await ex.collect_disks(located(_Provider({}), _node("Devices", leaf=False)))

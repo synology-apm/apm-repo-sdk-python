@@ -12,8 +12,8 @@ Flow:
 
 1. Resolve a ref (``<path>#<source>/<workload>/<version>``, as the CLI takes it) and list every disk image at or
    below it; VM, PC and PS versions all qualify.
-2. Write ``<output>.part``: one zip entry per disk, each exported with ``run_export`` into a ``ZipSink`` that owns
-   the entry (the zip itself belongs to this script, which closes it).
+2. Write ``<output>.part``: one zip entry per disk, each exported with ``export_item`` into a ``ZipSink`` that
+   owns the entry (the zip itself belongs to this script, which closes it).
 3. Rename ``<output>.part`` to ``<output>``; on any failure it is deleted instead (a zip cannot drop a
    half-written entry).
 
@@ -21,6 +21,10 @@ Caveats:
     * Throughput is bounded by one deflate thread, which segment size and buffering cannot raise; ``--level 1``
       trades size for speed. Holes in a sparse disk are shipped as zeros, so the zip holds the whole logical
       disk: they compress to almost nothing but still take deflate time.
+    * By default (``--unused omit``) a disk's blocks that no guest file system uses are not read and are zeros in
+      the zip: the guest's deleted files and the page file, hibernation file and shadow-copy area are left out.
+      ``--unused keep`` exports every block as backed up. A disk whose file systems cannot be interpreted is
+      exported whole, with a warning.
     * The "waited for the zip" time each disk prints is how long the exporter was held back because the zip could
       not take the next segment: when it is most of the run, compression is the bottleneck.
     * ``--buffered-segments x --segment-size-mib`` (default 2 x 32 MiB) of shared memory is held.
@@ -51,18 +55,25 @@ from typing import IO, TextIO
 
 from synology_apm_repo.sdk import (
     ApmRepoError,
+    BackupView,
+    BrowseView,
+    DiskReadOptions,
+    Elsewhere,
+    Located,
+    Missing,
     Node,
-    NodeFrame,
     NodeRef,
     RefKind,
     Repository,
-    RestorableUnit,
     Session,
     UnitKind,
     UnitProvider,
+    Unused,
+    VersionFrame,
 )
-from synology_apm_repo.sdk.export import BufferedExportSink, FlushableSegment, run_export
+from synology_apm_repo.sdk.export import BufferedExportSink, ExportOptions, FlushableSegment, Holes, export_item
 from synology_apm_repo.sdk.presentation import Progress, ProgressMeter, format_bytes
+from synology_apm_repo.sdk.presentation.wording import other_view_message
 from synology_apm_repo.sdk.profiles import store_from_profile
 
 _MIB = 1 << 20
@@ -87,7 +98,7 @@ class ZipSink(BufferedExportSink):
         self._entry_name = entry_name
         self._entry: IO[bytes] | None = None
 
-    async def create_destination(self, logical_size: int, *, sparse: bool) -> None:
+    async def create_destination(self, logical_size: int, *, holes: Holes) -> None:
         # By name, not a ``ZipInfo``: only a name takes the archive's compression and level. The size is not
         # known to ``ZipFile`` this way, so zip64 is forced (a disk over 4 GiB needs it).
         self._entry = await asyncio.to_thread(self._archive.open, self._entry_name, "w", force_zip64=True)
@@ -117,41 +128,66 @@ class ZipSink(BufferedExportSink):
 
 @dataclass(frozen=True)
 class SourceDisk:
+    """A disk image to export: ``node`` of ``provider``, read as ``unused`` says."""
+
     label: str
-    unit: RestorableUnit
+    node: Node
     size: int
+    provider: UnitProvider
+    unused: Unused = Unused.OMIT
 
 
-async def resolve_start(repo: Repository, ref: NodeRef) -> tuple[UnitProvider, Node]:
-    """The provider and node a ``<path>#<source>/<workload>/<version>[/...]`` ref names."""
+async def resolve_start(repo: Repository, ref: NodeRef) -> Located:
+    """Where a ``<path>#<source>/<workload>/<version>[/...]`` ref lands among the version's backup items
+    (``BackupView``), where its disk images are."""
     if ref.kind is RefKind.RAW:
         raise SystemExit("raw refs are not supported")
-    frame = await repo.locate(ref)
-    if not isinstance(frame, NodeFrame):
+    frame = await repo.locate(ref.in_view(BackupView()))
+    if not isinstance(frame, VersionFrame):
         raise SystemExit("REF must reach a backup version: <path>#<source>/<workload>/<version>")
-    return frame.provider, frame.node
+    match frame.location:
+        case Located() as located:
+            return located
+        case Elsewhere(match=match):
+            raise SystemExit(other_view_message(match))
+        case Missing(error=error):
+            raise error
 
 
-async def collect_disks(provider: UnitProvider, start: Node) -> list[SourceDisk]:
-    """Every disk image at or below ``start``: a VM's devices, a PC/PS version's disks, or one disk itself."""
+async def disk_images(start: Located) -> list[tuple[str, Node]]:
+    """Every disk image at or below ``start``, with its path below it (its own name for ``start`` itself), in the
+    tree's order: each folder's entries in turn, a subfolder's disks before those of the entries after it. The
+    folders are listed by one walk of the subtree (``UnitProvider.walk``)."""
+    if start.node.is_leaf:
+        return [(start.node.name, start.node)] if start.node.kind == UnitKind.DISK_IMAGE else []
+    entries: dict[NodeRef, list[Node]] = {}
+    async with contextlib.aclosing(start.provider.walk(start.node)) as walk:
+        async for batch in walk:
+            if batch.failed is not None:
+                raise batch.failed
+            entries[batch.dir.ref] = batch.entries
     found: list[tuple[str, Node]] = []
 
-    async def visit(node: Node, path: tuple[str, ...]) -> None:
-        if node.is_leaf:
-            if node.kind == UnitKind.DISK_IMAGE:
-                found.append(("/".join(path) or node.name, node))
-            return
-        for child in await provider.children(node):
-            # A disk's "(filesystem)" browse container holds files, not disks; walking it reads the whole tree.
-            if child.kind != UnitKind.DISK_FILESYSTEM:
-                await visit(child, (*path, child.name) if node is not start else (child.name,))
+    def visit(folder: Node, path: tuple[str, ...]) -> None:
+        for child in entries.get(folder.ref, []):
+            below = (*path, child.name)
+            if not child.is_leaf:
+                visit(child, below)
+            elif child.kind == UnitKind.DISK_IMAGE:
+                found.append(("/".join(below), child))
 
-    await visit(start, ())
+    visit(start.node, ())
+    return found
+
+
+async def collect_disks(start: Located, *, unused: Unused = Unused.OMIT) -> list[SourceDisk]:
+    """Every disk image at or below ``start``: a VM's devices, a PC/PS version's disks, or one disk itself, each to
+    be read as ``unused`` says (``export_disk``)."""
     disks = []
-    for label, node in found:
+    for label, node in await disk_images(start):
         if node.size is None:
             raise SystemExit(f"disk {label!r} has no known size")
-        disks.append(SourceDisk(label, await provider.unit(node), node.size))
+        disks.append(SourceDisk(label, node, node.size, start.provider, unused))
     if not disks:
         raise SystemExit("REF contains no restorable disk images")
     return disks
@@ -193,7 +229,8 @@ async def open_repository(session: Session, ref: NodeRef, *, profile: str | None
 
 class DiskProgress:
     """Progress line for one disk: percent, bytes, speed, ETA and elapsed (rate/ETA math is the SDK's
-    ``ProgressMeter``). Counts planned bytes, so holes and zero ranges a sparse export skips are not in it.
+    ``ProgressMeter``). It counts planned bytes: holes, zero ranges and blocks left out by ``--unused omit`` are
+    not in it.
 
     On a tty the line is rewritten in place every 0.5 s; otherwise a new line is printed every 10 s."""
 
@@ -289,13 +326,19 @@ class ZipSettings:
 async def export_disk(
     archive: zipfile.ZipFile, disk: SourceDisk, name: str, index: int, total: int, settings: ZipSettings
 ) -> None:
-    """``run_export`` of one disk into its own entry of ``archive``, with progress and a summary line."""
+    """``export_item`` of one disk into its own entry of ``archive``, read as ``disk.unused`` says (a disk whose
+    file systems cannot be interpreted is read whole, with a warning), with progress and a summary line."""
     label = f"disk {index + 1}/{total}"
     sink = ZipSink(archive, name, segment_size=settings.segment_size, buffered_segments=settings.buffered_segments)
     progress = DiskProgress(label)
     started = time.monotonic()
-    result = await run_export(disk.unit.content, sink, sparse=True, progress=progress.update)
+    options = ExportOptions(progress=progress.update)
+    done = await export_item(disk.provider, disk.node, sink, options, disk=DiskReadOptions(unused=disk.unused))
     progress.finish()
+    if done.opened.fallback is not None:
+        unknown = f"its file systems' used blocks unknown: {done.opened.fallback.safe_message}"
+        print(f"warning: every block of {disk.label!r} is exported, {unknown}", file=sys.stderr)
+    result = done.result
     seconds = max(time.monotonic() - started, 1e-9)
     stored = archive.getinfo(name).compress_size
     print(
@@ -327,8 +370,7 @@ async def run(args: argparse.Namespace) -> None:
     async with Session() as session:
         repo = await open_repository(session, ref, profile=args.profile, key=args.key)
         async with stage("resolving ref and listing disks"):
-            provider, start = await resolve_start(repo, ref)
-            disks = await collect_disks(provider, start)
+            disks = await collect_disks(await resolve_start(repo, ref), unused=Unused(args.unused))
         names = entry_names(disks, settings.output)
         describe_disks(disks, names)
         if args.dry_run:
@@ -339,7 +381,7 @@ async def run(args: argparse.Namespace) -> None:
 
 def parse_ref(value: str) -> NodeRef:
     """A bare path is accepted as a human ref with no segments (and then fails in ``resolve_start``)."""
-    return NodeRef.parse(value) if "#" in value else NodeRef.human(value)
+    return NodeRef.parse(value, view=BrowseView()) if "#" in value else NodeRef.human(value, view=BrowseView())
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -362,6 +404,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--key", help="repository key '<userKeyID>@<base64 userKey>' if encrypted")
     parser.add_argument("--dry-run", action="store_true", help="list the source disks and stop")
     parser.add_argument("--force", action="store_true", help="replace OUTPUT if it already exists")
+    parser.add_argument(
+        "--unused",
+        choices=[u.value for u in Unused],
+        default=Unused.OMIT.value,
+        help="the blocks no guest file system uses (deleted files' old contents, the page file, hibernation file and "
+        "shadow-copy area): omit leaves them as zeros (default), keep exports them as backed up",
+    )
     parser.add_argument(
         "--segment-size-mib",
         type=int,

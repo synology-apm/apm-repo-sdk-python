@@ -17,10 +17,12 @@ from pathlib import Path
 import pytest
 
 from support.cli import invoke
+from support.content_fakes import ReadsThroughRead
 from support.fakes import faithful_to
+from support.refs import browse_ref
 from synology_apm_repo.cli.commands.export import _install_sigint_cancel
-from synology_apm_repo.sdk.api import NodeFrame, RawView, Repository
-from synology_apm_repo.sdk.export import ExportResult, ExportWriter
+from synology_apm_repo.sdk.api import Frame, Repository
+from synology_apm_repo.sdk.export import ExportContext, ExportResult, ExportWriter
 from synology_apm_repo.sdk.units.base import ContentSource, RestorableUnit
 from synology_apm_repo.sdk.units.node_ref import NodeRef
 from unit.cli.export_fakes import item_frame
@@ -32,7 +34,7 @@ class _ItemRepo:
     def __init__(self, unit: RestorableUnit) -> None:
         self._unit = unit
 
-    async def resolve(self, ref: str | NodeRef, *, raw: RawView | None = None) -> NodeFrame:
+    async def locate(self, ref: NodeRef) -> Frame:
         return item_frame(self._unit)
 
 
@@ -90,7 +92,7 @@ def test_first_sigint_during_a_stderr_write_announces_the_cancel_on_the_raw_desc
 
 
 @faithful_to(ContentSource)
-class _CancellingContentSource:
+class _CancellingContentSource(ReadsThroughRead):
     """A ``ContentSource`` whose ``export_range()`` writes some bytes, then is cancelled."""
 
     size = 100
@@ -104,23 +106,14 @@ class _CancellingContentSource:
     async def planned_bytes(self, start: int, end: int) -> int:
         return end - start
 
-    async def export_range(
-        self,
-        sink: ExportWriter,
-        start: int,
-        end: int,
-        *,
-        sparse: bool = True,
-        progress: object = None,
-        tuning: object = None,
-    ) -> ExportResult:
+    async def export_range(self, sink: ExportWriter, start: int, end: int, ctx: ExportContext, /) -> ExportResult:
         await sink.write_at(0, b"partial")  # bytes land before the cancellation
         raise asyncio.CancelledError("cancelled mid-export")
 
 
 @pytest.fixture(autouse=True)
 def _fake_session(monkeypatch: pytest.MonkeyPatch) -> None:
-    ref = NodeRef("", ("item",))
+    ref = browse_ref("", "item")
     unit = RestorableUnit(ref=ref, name="item", is_leaf=True, content=_CancellingContentSource())
 
     install_fake_session(monkeypatch, [_ItemRepo(unit)])

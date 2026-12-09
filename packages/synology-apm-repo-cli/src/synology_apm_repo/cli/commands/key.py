@@ -56,7 +56,7 @@ async def key(
     state: CliState = ctx.obj
     async with opened_repo_or_profile(ctx, repo, None, profile=profile) as repository:
         result = await repository.set_key(key_string)
-        if result.warning is not None:
+        if result.warning is not None and not state.quiet:
             # The key verified, but reopening a sibling catalog failed:
             # warn rather than fail, as the TUI's KeyDialog._verify does.
             err_console.print(f"[yellow]warning: {safe(result.warning)}[/yellow]")

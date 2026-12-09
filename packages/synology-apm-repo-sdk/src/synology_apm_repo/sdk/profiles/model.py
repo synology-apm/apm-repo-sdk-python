@@ -13,11 +13,15 @@ from __future__ import annotations
 import dataclasses
 import enum
 from collections.abc import Callable, Mapping
+from types import MappingProxyType
 from typing import Any, ClassVar
 
-from ..storage.base import ObjectStore
-from ..storage.smb import DEFAULT_SMB_PORT
+from ..storage.azure import AzureStoreDescriptor
+from ..storage.s3 import S3StoreDescriptor
+from ..storage.smb import DEFAULT_SMB_PORT, SmbStoreDescriptor
 from .errors import ProfileFieldError
+
+_NO_SECRETS: Mapping[str, object] = MappingProxyType({})
 
 
 class BackendKind(enum.StrEnum):
@@ -40,12 +44,11 @@ class S3ProfileConfig:
     region: str | None = None
     verify_tls: bool = True
 
-    def open_store(self, **client_kwargs: Any) -> ObjectStore:
-        """The ``S3Store`` for this bucket, built with ``client_kwargs``
-        (``client_kwargs_with_secrets``'s result)."""
-        from ..storage import S3Store
-
-        return S3Store(self.bucket, **client_kwargs)
+    def descriptor(self, secrets: Mapping[str, object] = _NO_SECRETS) -> S3StoreDescriptor:
+        """The recipe of the ``S3Store`` for this bucket, with credentials
+        from ``secrets`` (see ``client_kwargs_with_secrets``); without them
+        it still names the store's ``cache_identity``."""
+        return S3StoreDescriptor(self.bucket, client_kwargs_with_secrets(self, secrets))
 
     @property
     def client_kwargs(self) -> dict[str, Any]:
@@ -79,21 +82,10 @@ class AzureProfileConfig:
     account_url: str | None = None
     verify_tls: bool = True
 
-    def open_store(self, **client_kwargs: Any) -> ObjectStore:
-        """The ``AzureStore`` for this container; see
-        ``S3ProfileConfig.open_store``.
-
-        Raises:
-            ProfileFieldError: Azure rejected ``account_url`` (missing or
-                malformed).
-        """
-        from ..storage import AzureStore
-
-        try:
-            return AzureStore(self.container, **client_kwargs)
-        except (TypeError, ValueError) as exc:
-            # BlobServiceClient validates account_url while constructing.
-            raise ProfileFieldError("account_url", f"invalid Azure account URL: {exc}") from exc
+    def descriptor(self, secrets: Mapping[str, object] = _NO_SECRETS) -> AzureStoreDescriptor:
+        """The recipe of the ``AzureStore`` for this container; see
+        ``S3ProfileConfig.descriptor``."""
+        return AzureStoreDescriptor(self.container, client_kwargs_with_secrets(self, secrets))
 
     @property
     def client_kwargs(self) -> dict[str, Any]:
@@ -129,11 +121,11 @@ class SmbProfileConfig:
     port: int = DEFAULT_SMB_PORT
     username: str | None = None
 
-    def open_store(self, **client_kwargs: Any) -> ObjectStore:
-        """The ``SmbStore`` for this share; see ``S3ProfileConfig.open_store``."""
-        from ..storage import SmbStore
-
-        return SmbStore(self.share, **client_kwargs)
+    def descriptor(self, secrets: Mapping[str, object] = _NO_SECRETS) -> SmbStoreDescriptor:
+        """The recipe of the ``SmbStore`` for this share; see
+        ``S3ProfileConfig.descriptor``."""
+        kwargs = client_kwargs_with_secrets(self, secrets)
+        return SmbStoreDescriptor(self.share, self.server, self.port, kwargs.get("username"), kwargs.get("password"))
 
     @property
     def client_kwargs(self) -> dict[str, Any]:

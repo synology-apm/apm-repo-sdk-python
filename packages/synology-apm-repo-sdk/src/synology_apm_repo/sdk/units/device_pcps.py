@@ -13,15 +13,14 @@ from typing import TYPE_CHECKING
 
 from .._util.once import AsyncOnce
 from ..catalog.version import version_file_ids
-from ..errors import NotFoundError
+from ..errors import DataMissingError
 from ..presentation.format import pluralize
 from ..storage.sqlite import apply_index_hint
 from ..storage.table import sql_placeholders
-from ..units.provider_kit import diagnostic_node, disk_fs_containers_before_leaves, paginate
-from .base import Node, RestorableUnit, UnitKind
-from .content.disk_fs import disk_fs_available
+from ..units.provider_kit import cell_detail, paginate
+from .base import MissingFragments, MissingObjects, Node, Page, RestorableUnit, UnitKind
 from .content.pcps_disk import DiskFragment, VirtualDiskContentSource
-from .device_handles import PcpsDiagnostic, PcpsDisk, PcpsFragment
+from .device_handles import PcpsDisk, PcpsFragment
 
 if TYPE_CHECKING:
     from .device import DeviceProvider
@@ -60,9 +59,9 @@ _PCPS_NAME_RE = re.compile(r"D\(([^()]*)\)(?:O\([^()]*\))?(?:V\([^()]*\))?S\(([^
 def _pcps_disk_sort_key(key: tuple[str, str]) -> tuple[int, int, str]:
     """Display order for one ``_pcps_disk_key()`` group: real disks with a
     numeric ``diskIndex`` first, ordered by that index rather than
-    ``disk_uuid`` (UUID order doesn't match a user's "Disk 0"/"Disk 1"
-    expectations). A non-numeric index or a singleton fallback
-    (``disk_uuid == "_single"``) sorts after every real disk."""
+    ``disk_uuid`` (UUID order doesn't match the disks' own numbering). A
+    non-numeric index or a singleton fallback (``disk_uuid == "_single"``)
+    sorts after every real disk."""
     disk_uuid, disk_index = key
     if disk_uuid == "_single":
         return (1, int(disk_index), disk_uuid)
@@ -102,16 +101,12 @@ class PcpsDiskTree:
         # VirtualDiskContentSource reads are stateless.
         self._disk_units: dict[tuple[str, str], RestorableUnit] = {}
 
-    async def object_nodes(self, *, offset: int = 0, limit: int | None = None) -> list[Node]:
-        """List this PC/PS version's disks. Any registered ``fid`` that
-        never resolved in ``file_meta`` is summarized in one diagnostic
-        node, appended on the first page only and only when it fits within
-        ``limit``."""
+    async def object_nodes(self, *, offset: int = 0, limit: int | None = None) -> Page:
+        """This PC/PS version's disks, with a ``MissingObjects`` note when fragments it
+        registers never resolved in ``file_meta``."""
         all_nodes, never_resolved = await self._nodes.get()
-        nodes = paginate(all_nodes, offset, limit)
-        if never_resolved and offset == 0 and (limit is None or len(nodes) < limit):
-            nodes.append(self._diagnostic_node(never_resolved))
-        return nodes
+        notes = (MissingObjects(len(never_resolved)),) if never_resolved else ()
+        return Page(paginate(all_nodes, offset, limit), notes)
 
     async def _build_nodes(self) -> tuple[list[Node], list[int]]:
         """Group every resolved fragment by disk into nodes, without
@@ -141,68 +136,49 @@ class PcpsDiskTree:
         for fid, (path, file_size) in resolved.items():
             disks[_pcps_disk_key(fid, path)].append((fid, path, file_size))
 
-        # Sliced as a flat node list: a key can contribute two nodes.
         ordered_keys = sorted(disks.keys(), key=_pcps_disk_sort_key)
-        all_nodes: list[Node] = []
-        for key in ordered_keys:
-            all_nodes.extend(self._disk_nodes(key, disks[key]))
-        # Each "(filesystem)" sibling keeps its disk-index order among its peers.
-        all_nodes = disk_fs_containers_before_leaves(all_nodes)
+        all_nodes = [self._disk_node(key, disks[key], place + 1) for place, key in enumerate(ordered_keys)]
 
         # Registrations can age out of file_meta/file_map's generation
         # window (FORMAT-SPEC.md: Generation selection); the diagnostic doesn't guess why.
         never_resolved = [fid for fid in fids if fid not in resolved]
         return all_nodes, never_resolved
 
-    def _disk_nodes(self, key: tuple[str, str], fragments: list[tuple[int, str, int | None]]) -> list[Node]:
-        """Build one disk's listing node, plus its "(filesystem)" sibling
-        when disk-fs is available. The size is ``file_meta.file_size``
-        (identical across a disk's fragments), ``None`` when unknown until
-        ``open_disk``."""
+    def _disk_node(self, key: tuple[str, str], fragments: list[tuple[int, str, int | None]], number: int) -> Node:
+        """Build one disk's listing node, ``Disk {number}`` (its place among the disks, from
+        1; the backup's own ``disk_index`` is a detail); an unsplit image keeps its file
+        name. The size is ``file_meta.file_size`` (identical across a disk's fragments),
+        ``None`` when unknown until ``open_disk``."""
         disk_uuid, disk_index = key
         disk_size = next((file_size for _fid, _path, file_size in fragments if file_size is not None), None)
         is_single = disk_uuid == "_single"
-        name = fragments[0][1].rsplit("/", 1)[-1] if is_single else f"Disk {disk_index}"
+        name = fragments[0][1].rsplit("/", 1)[-1] if is_single else f"Disk {number}"
         ref_key = disk_index if is_single else _disk_label(disk_uuid, disk_index)
-        disk_node = Node(
+        return Node(
             ref=self._provider.extra_ref(f"pcps-disk:{ref_key}"),
             name=name,
             is_leaf=True,
             kind=UnitKind.DISK_IMAGE,
             size=disk_size,
-            details={"disk_uuid": disk_uuid, "disk_index": disk_index},
+            details={"disk_uuid": cell_detail(disk_uuid), "disk_index": cell_detail(disk_index)},
             handle=PcpsDisk(
                 disk_uuid=disk_uuid,
                 disk_index=disk_index,
                 fragments=tuple(PcpsFragment(fid, path, file_size) for fid, path, file_size in fragments),
             ),
         )
-        if not disk_fs_available():
-            return [disk_node]
-        fs_node = self._provider.disk_fs.root_node(
-            disk_key=("pcps", disk_uuid, disk_index), source_node=disk_node, name=name
-        )
-        return [disk_node, fs_node]
-
-    def _diagnostic_node(self, missing_fids: list[int]) -> Node:
-        return diagnostic_node(
-            self._provider.extra_ref(f"pcps-diagnostic:{','.join(str(fid) for fid in missing_fids)}"),
-            f"({len(missing_fids)} registered {pluralize(len(missing_fids), 'object')} not found in current data)",
-            _missing_fids_diagnostic(missing_fids, scope="this version", table="file_meta"),
-            handle=PcpsDiagnostic(tuple(missing_fids)),
-        )
 
     async def open_disk(self, node: Node, handle: PcpsDisk) -> RestorableUnit:
         """Assemble one PC/PS disk's fragments into a
         ``VirtualDiskContentSource``, resolving them concurrently.
 
-        Fragments that fail to resolve make the unit ``degraded`` (the
+        Fragments that fail to resolve make the unit ``incomplete`` (the
         technical detail goes in ``details["missing_fragments"]``) instead of
         failing the whole disk; reads in their range come back as a hole. A successful assembly is cached per
         disk; a failed one is retried on the next call.
 
         Raises:
-            NotFoundError: Every fragment failed to resolve.
+            DataMissingError: Every fragment failed to resolve.
         """
         repo = self._provider.repo
         disk_key = (handle.disk_uuid, handle.disk_index)
@@ -214,10 +190,10 @@ class PcpsDiskTree:
             fid, path, file_size = frag.fid, frag.src_file_path, frag.file_size
             try:
                 content = await repo.open_file(path, fallback_size=file_size)
-            except NotFoundError:
+            except DataMissingError:
                 # Per fragment: gather() would otherwise fail the whole disk.
                 return fid, None
-            record = await content.cached_record()
+            record = await content.record()
             start, end = await record.extent()
             return fid, DiskFragment(fid=fid, start=start, end=end, dedup_file=content, src_file_path=path)
 
@@ -227,7 +203,7 @@ class PcpsDiskTree:
 
         disk_label = _disk_label(*disk_key)
         if not disk_fragments:
-            raise NotFoundError(
+            raise DataMissingError(
                 f"disk {disk_label} has {len(failed_fids)} {pluralize(len(failed_fids), 'fragment')} "
                 f"registered in file_meta ({_format_fids(failed_fids)}), but none of them "
                 "resolve in file_map's currently committed generation",
@@ -236,14 +212,11 @@ class PcpsDiskTree:
 
         disk_size = node.size if node.size is not None else max(f.end for f in disk_fragments)
         vdisk = VirtualDiskContentSource(size=disk_size, fragments=disk_fragments)
-        degraded = None
+        incomplete = None
         details = dict(node.details)
         if failed_fids:
-            total = len(failed_fids) + len(disk_fragments)
-            degraded = (
-                f"{len(failed_fids)} of {total} parts of this disk are missing from the backup; they read as zeros"
-            )
+            incomplete = MissingFragments(len(failed_fids), len(failed_fids) + len(disk_fragments))
             details["missing_fragments"] = _missing_fids_diagnostic(failed_fids, scope="this disk", table="file_map")
-        unit = RestorableUnit.of(node, vdisk, size=disk_size, degraded=degraded, details=details)
+        unit = RestorableUnit.from_node(node, vdisk, size=disk_size, incomplete=incomplete, details=details)
         self._disk_units[disk_key] = unit
         return unit

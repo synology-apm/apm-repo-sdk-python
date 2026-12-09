@@ -4,15 +4,25 @@ decoded the way the SDK decodes it, searched for identifying text.
 A fixture's ``reads`` are searched as stored, and also as decoded: a whole
 zstd frame (``version.db.zst``) decompressed, an aHlT file decrypted, and
 every pool bucket chunk a ``.buk`` read covers decrypted and decompressed
-(``iter_stored_chunks``, ``chunk_plaintext``). Text is searched both as
-bytes and as UTF-16LE. Two things count as identifying
-(``find_identifying``):
+(``iter_stored_chunks``, ``chunk_plaintext``). Text is searched as bytes,
+as UTF-8 and as UTF-16LE. These count as identifying (``find_identifying``):
 
 - an email address under a real-looking top-level domain, unless it is under
   a domain reserved for documentation (``example.com``/``.net``/``.org``, the
   ``.example``/``.invalid``/``.test``/``.localhost`` TLDs);
 - a Windows domain SID (``S-1-5-21-<a>-<b>-<c>``) other than
-  ``SYNTHETIC_DOMAIN_SID``.
+  ``SYNTHETIC_DOMAIN_SID``;
+- a private IPv4 address (RFC 1918) other than its synthetic form
+  (``synthetic_ipv4``) or a Windows default (``WINDOWS_DEFAULT_IPV4``);
+- a Windows auto-generated computer name (``DESKTOP-`` + 7, ``WIN-`` + 11
+  upper-case letters and digits) other than its synthetic form
+  (``synthetic_computer_name``);
+- a user profile name in a ``\\Users\\<name>`` or ``/home/<name>`` path other
+  than a built-in profile (``BUILTIN_PROFILES``) or its synthetic form
+  (``synthetic_profile_name``).
+
+Each synthetic form keeps the real value's length, so a value inside a pool
+chunk can be replaced in place.
 
 ``tar_findings`` and ``gzip_findings`` check the disk-image fixtures'
 archive metadata: a tar member's owner name, a gzip header's file name and
@@ -57,13 +67,96 @@ from synology_apm_repo.sdk.format.headers import HEADER_LEN
 from synology_apm_repo.sdk.identifiers import BucketId, ChunkIdx, StreamId
 from synology_apm_repo.sdk.storage.layout import iter_repository_layouts, key_probe_layout
 
-#: The domain part of the one Windows domain SID a fixture may carry; a real
-#: one is rewritten to it, its RID kept. Every sub-authority keeps the digit
-#: count of the 9-10-10 form, so a same-length rewrite is possible.
+#: The domain part of the Windows domain SID a fixture carries in place of a
+#: real one, its RID kept: in its usual 9-10-10 digit form. Where a real SID
+#: must keep its length (inside a chunk), ``synthetic_domain_sid`` gives the
+#: same runs of 1s, 2s and 3s at its digit counts.
 SYNTHETIC_DOMAIN_SID = "S-1-5-21-111111111-2222222222-3333333333"
 
 #: A domain SID's domain part (the RID that may follow is not matched).
 DOMAIN_SID_RE = re.compile(r"S-1-5-21-\d+-\d+-\d+")
+
+
+def synthetic_domain_sid(like: str) -> str:
+    """The synthetic domain SID as long as ``like`` (a ``DOMAIN_SID_RE``
+    match): its three sub-authorities all 1s, all 2s and all 3s, each as
+    many digits as ``like``'s."""
+    parts = like.removeprefix("S-1-5-21-").split("-")
+    return "S-1-5-21-" + "-".join(digit * len(part) for digit, part in zip("123", parts, strict=True))
+
+
+_OCTET = r"(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])"
+
+#: A private IPv4 address (RFC 1918) standing alone, not inside a longer dotted
+#: number or a version string (``edk2-20990101-10.3.0.1s0``).
+PRIVATE_IPV4_RE = re.compile(
+    rf"(?<![A-Za-z0-9.-])(?:10(?:\.{_OCTET}){{3}}|172\.(?:1[6-9]|2[0-9]|3[01])(?:\.{_OCTET}){{2}}"
+    rf"|192\.168(?:\.{_OCTET}){{2}})(?![A-Za-z0-9]|\.[0-9])"
+)
+
+#: Private addresses Windows itself configures on every machine: Internet
+#: Connection Sharing's default gateway.
+WINDOWS_DEFAULT_IPV4 = frozenset({"192.168.137.1"})
+
+
+def synthetic_ipv4(like: str) -> str:
+    """``like`` with every octet after the first turned into 1s, each as
+    many digits as before (``10.11.111.111``)."""
+    first, *rest = like.split(".")
+    return ".".join([first, *("1" * len(octet) for octet in rest)])
+
+
+#: A computer name Windows Setup generates.
+AUTO_COMPUTER_NAME_RE = re.compile(r"(?<![A-Za-z0-9-])(?:DESKTOP-[A-Z0-9]{7}|WIN-[A-Z0-9]{11})(?![A-Za-z0-9])")
+
+
+def synthetic_computer_name(like: str) -> str:
+    """``like`` (an ``AUTO_COMPUTER_NAME_RE`` match) with its generated part all 0s."""
+    prefix, _, generated = like.partition("-")
+    return f"{prefix}-{'0' * len(generated)}"
+
+
+#: A user profile directory's name inside a Windows or Linux path, in text
+#: decoded as UTF-8 or UTF-16LE: letters and digits of any script, ``_``,
+#: ``.``, space and ``-``, starting with a letter or digit.
+PROFILE_PATH_RE = re.compile(r"[\\/](?:[Uu]sers|home)[\\/]([^\W_][\w. -]{0,63}?)(?=[^\w. -]|$)")
+
+#: ``PROFILE_PATH_RE`` for bytes read as Latin-1 text: an ASCII name only,
+#: not followed by a byte above ASCII, so a part of a UTF-8 name is not read
+#: as one.
+PROFILE_PATH_LATIN1_RE = re.compile(
+    r"[\\/](?:[Uu]sers|home)[\\/]([A-Za-z0-9][\w. -]{0,63}?)(?=[^\w. \x80-\xff-]|$)", re.ASCII
+)
+
+#: Entries of a Windows ``Users`` folder every installation has (compared in lower case).
+BUILTIN_PROFILES = frozenset(
+    {"all users", "default", "default user", "defaultuser0", "public", "administrator", "guest", "desktop.ini"}
+)
+
+
+def synthetic_profile_name(like: str, encoding: str = "utf-8") -> str:
+    """``like`` with every ASCII letter turned into ``x``/``X`` and digit into
+    ``0``, and every other character into as many ``x`` as fill its bytes in
+    ``encoding``, so the name keeps its encoded length. An ASCII first
+    character is kept, so a directory index keeps its order."""
+
+    def synthetic(c: str) -> str:
+        if not c.isascii():
+            return "x" * (len(c.encode(encoding, "surrogatepass")) // len("x".encode(encoding)))
+        if c.isdigit():
+            return "0"
+        if c.isalpha():
+            return "X" if c.isupper() else "x"
+        return c
+
+    head = like[:1] if like[:1].isascii() else synthetic(like[:1])
+    return head + "".join(synthetic(c) for c in like[1:])
+
+
+def is_identifying_profile(name: str) -> bool:
+    """Whether ``name``, a ``PROFILE_PATH_RE`` match, is neither built in nor synthetic."""
+    return name.lower() not in BUILTIN_PROFILES and name != synthetic_profile_name(name)
+
 
 #: An email address; its domain is judged by ``_is_identifying_domain``.
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]{1,64}@((?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,24})")
@@ -140,12 +233,29 @@ def _texts(data: bytes) -> Iterator[str]:
     yield re.sub(rb"([\x20-\x7e])\x00", rb"\1", data).decode("latin-1")
 
 
+def unicode_texts(data: bytes) -> Iterator[str]:
+    """``data`` as UTF-8, then as UTF-16LE at either byte alignment; what does
+    not decode is skipped."""
+    yield data.decode("utf-8", "replace")
+    yield data.decode("utf-16-le", "replace")
+    yield data[1:].decode("utf-16-le", "replace")
+
+
 def find_identifying(data: bytes) -> set[str]:
     """Every identifying string in ``data`` (see the module docstring)."""
     found: set[str] = set()
     for text in _texts(data):
         found.update(m.group(0) for m in _EMAIL_RE.finditer(text) if _is_identifying_domain(m.group(1)))
-        found.update(sid for sid in DOMAIN_SID_RE.findall(text) if sid != SYNTHETIC_DOMAIN_SID)
+        found.update(sid for sid in DOMAIN_SID_RE.findall(text) if sid != synthetic_domain_sid(sid))
+        found.update(
+            ip
+            for ip in (m.group(0) for m in PRIVATE_IPV4_RE.finditer(text))
+            if ip not in WINDOWS_DEFAULT_IPV4 and ip != synthetic_ipv4(ip)
+        )
+        found.update(name for name in AUTO_COMPUTER_NAME_RE.findall(text) if name != synthetic_computer_name(name))
+        found.update(name for name in PROFILE_PATH_LATIN1_RE.findall(text) if is_identifying_profile(name))
+    for text in unicode_texts(data):
+        found.update(name for name in PROFILE_PATH_RE.findall(text) if is_identifying_profile(name))
     return found
 
 

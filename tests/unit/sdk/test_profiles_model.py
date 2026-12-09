@@ -19,6 +19,7 @@ from synology_apm_repo.sdk.profiles.model import (
     secret_fields_for,
 )
 from synology_apm_repo.sdk.storage.smb import DEFAULT_SMB_PORT
+from synology_apm_repo.sdk.storage.store_descriptor import describe_store
 
 
 def test_s3_client_kwargs_omits_unset_optional_fields() -> None:
@@ -170,3 +171,33 @@ def test_client_kwargs_with_secrets_passes_smb_password_through() -> None:
     config = SmbProfileConfig(server="nas.example.com", share="backups", username="admin")
     kwargs = client_kwargs_with_secrets(config, {"password": "hunter2"})
     assert kwargs == {"server": "nas.example.com", "port": 445, "username": "admin", "password": "hunter2"}
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        S3ProfileConfig(bucket="b", endpoint="https://s3.example.com"),
+        AzureProfileConfig(container="c", account_url="https://acct.blob.core.windows.net"),
+        SmbProfileConfig(server="nas.example.com", share="s", port=4450),
+    ],
+    ids=["s3", "azure", "smb"],
+)
+def test_the_descriptor_is_that_of_the_store_the_config_opens_with_or_without_secrets(
+    config: S3ProfileConfig | AzureProfileConfig | SmbProfileConfig,
+) -> None:
+    secrets = {"access_key": "ak", "secret_key": "sk", "credential": "cred", "password": "pw"}
+    descriptor = config.descriptor(secrets)
+    assert describe_store(descriptor.build()) == descriptor
+    assert descriptor.cache_identity is not None
+    assert config.descriptor().cache_identity == descriptor.cache_identity
+
+
+def test_cache_identity_names_where_the_store_is_but_not_how_tls_is_checked() -> None:
+    def identity(config: S3ProfileConfig) -> str:
+        return config.descriptor().cache_identity
+
+    checked = S3ProfileConfig(bucket="b", endpoint="https://s3.example.com")
+    assert identity(checked) == identity(
+        S3ProfileConfig(bucket="b", endpoint="https://s3.example.com", verify_tls=False)
+    )
+    assert identity(checked) != identity(S3ProfileConfig(bucket="c", endpoint="https://s3.example.com"))

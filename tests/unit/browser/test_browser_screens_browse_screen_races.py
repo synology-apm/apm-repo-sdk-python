@@ -22,7 +22,7 @@ from synology_apm_repo.browser.core.browse.msg import (
 )
 from synology_apm_repo.browser.core.browse.select import WorkloadGroupKey
 from synology_apm_repo.sdk.api import Catalog
-from synology_apm_repo.sdk.errors import ApmRepoError
+from synology_apm_repo.sdk.errors import StorageBackendError
 from synology_apm_repo.sdk.identifiers import (
     CatalogId,
 )
@@ -164,7 +164,7 @@ async def test_reload_refreshes_the_target_even_when_a_sibling_fails_to_refetch(
 
     async def _catalog_by_id(catalog_id: CatalogId) -> Catalog | None:
         if catalog_id == CatalogId("cat-other"):
-            raise ApmRepoError("sibling boom")
+            raise StorageBackendError("sibling boom")
         return cast(Catalog, fresh)
 
     monkeypatch.setattr(repo, "catalogs", _catalogs)

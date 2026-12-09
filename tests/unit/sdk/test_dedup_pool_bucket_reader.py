@@ -21,6 +21,7 @@ from support.fakes import unchecked_fake
 from support.format_builders import encode_size_store, sizestore_region_pad
 from support.repo_builders import write_bucket
 from support.store_fakes import WrappingStore
+from synology_apm_repo.sdk import Admit
 from synology_apm_repo.sdk.dedup.pool import DECODE_BLOCK_CHUNKS, BucketReader, Pool
 from synology_apm_repo.sdk.dedup.pool._bucket_reader import _GAP_TOLERANCE, _IndexRun, _split_into_blocks
 from synology_apm_repo.sdk.errors import (
@@ -38,12 +39,12 @@ from synology_apm_repo.sdk.storage.dircache import DirCache
 from synology_apm_repo.sdk.storage.local import LocalFsStore
 from synology_apm_repo.sdk.storage.recording import TraceEvent, TracingStore
 from unit.sdk.pool_fakes import (
-    CIPHERTEXT_CRC,
     PLAINTEXTS,
+    decode_chunks,
     encrypted_pool_at,
     plaintext_pool_at,
-    pool_at,
     pool_chunk_addr,
+    read_chunk,
     write_bucket_with_real_size_store_redundancy,
 )
 
@@ -80,63 +81,6 @@ class TestLegacyUncompressedBucket:
         assert list(reader.index) == [SizeStoreEntry(CompressType.NONE, 0)] * 2
 
 
-class TestDecodeRawChunk:
-    """``decode_raw_chunk``: ``read_chunk``'s decrypt/decompress half, for a
-    caller already holding a chunk's raw bytes from ``read_raw_chunks``."""
-
-    async def test_matches_read_chunk_for_plaintext(self, plaintext_pool: Pool) -> None:
-        reader = await plaintext_pool.bucket(StreamId(5), BucketId(0))
-        raw_by_chunk = await reader.read_raw_chunks(list(range(len(PLAINTEXTS))))
-
-        for i, expected in enumerate(PLAINTEXTS):
-            decoded = await reader.decode_raw_chunk(i, pool_chunk_addr(i), raw_by_chunk[i])
-            assert decoded == expected == await plaintext_pool.read_chunk(pool_chunk_addr(i))
-
-    async def test_matches_read_chunk_for_encrypted(self, encrypted_pool: tuple[Pool, bytes]) -> None:
-        pool, _vault_key = encrypted_pool
-        reader = await pool.bucket(StreamId(5), BucketId(0))
-        raw_by_chunk = await reader.read_raw_chunks(list(range(len(PLAINTEXTS))))
-
-        for i, expected in enumerate(PLAINTEXTS):
-            decoded = await reader.decode_raw_chunk(i, pool_chunk_addr(i), raw_by_chunk[i])
-            assert decoded == expected == await pool.read_chunk(pool_chunk_addr(i))
-
-    async def test_a_reader_opened_with_ciphertext_crc_raises_on_mismatch(self, tmp_path: Path) -> None:
-        write_bucket(
-            tmp_path / "Pool" / "5" / "0.buk",
-            PLAINTEXTS,
-            stream_id=5,
-            bucket_id=0,
-            chunk_crc_store=True,
-            corrupt_chunk_crc_idx=0,
-        )
-        reader = await pool_at(tmp_path, verify=CIPHERTEXT_CRC).bucket(StreamId(5), BucketId(0))
-        raw_by_chunk = await reader.read_raw_chunks([0])
-
-        with pytest.raises(DataCorruptError, match="chunk ciphertext CRC mismatch"):
-            await reader.decode_raw_chunk(0, pool_chunk_addr(0), raw_by_chunk[0])
-
-    async def test_a_reader_opened_without_it_skips_a_check_already_done_separately(self, tmp_path: Path) -> None:
-        """A reader opened without ``verify_ciphertext_crc`` decodes a chunk
-        whose CRC mismatch a separate ``verify_raw_chunk_ciphertext_crc``
-        call already reported, without re-running that check."""
-        write_bucket(
-            tmp_path / "Pool" / "5" / "0.buk",
-            PLAINTEXTS,
-            stream_id=5,
-            bucket_id=0,
-            chunk_crc_store=True,
-            corrupt_chunk_crc_idx=0,
-        )
-        reader = await pool_at(tmp_path).bucket(StreamId(5), BucketId(0))
-        raw_by_chunk = await reader.read_raw_chunks([0])
-
-        with pytest.raises(DataCorruptError, match="chunk ciphertext CRC mismatch"):
-            await reader.verify_raw_chunk_ciphertext_crc(0, raw_by_chunk[0])
-        decoded = await reader.decode_raw_chunk(0, pool_chunk_addr(0), raw_by_chunk[0])
-        assert decoded == PLAINTEXTS[0]
-
-
 class TestCompacted:
     async def test_compacted_chunk_raises(self, tmp_path: Path) -> None:
         path = tmp_path / "Pool" / "5" / "0.buk"
@@ -162,7 +106,7 @@ class TestCompacted:
         store = LocalFsStore(tmp_path)
         pool = Pool(store, "Pool", DirCache(store))
         with pytest.raises(ChunkCompactedError, match="is COMPACTED — reclaimed, cannot be recovered"):
-            await pool.read_chunk(pool_chunk_addr(0))
+            await read_chunk(pool, pool_chunk_addr(0))
 
     async def test_a_corrupt_chunk_is_reported_before_a_missing_key(self, tmp_path: Path) -> None:
         """With ciphertext-CRC checks on, a corrupt chunk is
@@ -179,66 +123,22 @@ class TestCompacted:
         reader = await BucketReader.open(LocalFsStore(tmp_path), "Pool/5/0.buk", verify_ciphertext_crc=True)
 
         with pytest.raises(DataCorruptError, match="chunk ciphertext CRC mismatch"):
-            await reader.read_chunks(StreamId(5), BucketId(0), [(0, 2)])
-
-    async def test_compacted_chunk_raises_before_any_read(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """``read_chunk`` raises on a COMPACTED slot before any data read: the
-        slot's offset/length aren't meaningful to read."""
-        path = tmp_path / "Pool" / "5" / "0.buk"
-        path.parent.mkdir(parents=True)
-        entries = [(CompressType.COMPACTED.value, 0)]
-        tight = encode_size_store(entries)
-        chunk_size_crc = zlib.crc32(tight) & 0xFFFFFFFF
-        header = bytearray(64)
-        header[0:4] = b"bFiL"
-        header[4:6] = (3).to_bytes(2, "big")
-        header[8:12] = struct.pack(">I", MODE_COMPRESS | MODE_CHUNK_CRC)
-        header[12:16] = struct.pack(">I", 1)
-        header[16:20] = struct.pack(">I", chunk_size_crc)
-        header[60:64] = (zlib.crc32(bytes(header[:60])) & 0xFFFFFFFF).to_bytes(4, "big")
-        sizestore_region = sizestore_region_pad(tight)
-        path.write_bytes(bytes(header) + sizestore_region)
-
-        store = LocalFsStore(tmp_path)
-
-        read_calls = []
-        original_read = store.read
-
-        async def counting_read(read_path: str, offset: int = 0, length: int | None = None) -> bytes:
-            if read_path == "Pool/5/0.buk" and offset >= 16384:  # past header/SizeStore, BucketReader.open()'s own read
-                read_calls.append((offset, length))
-            return await original_read(read_path, offset, length)
-
-        monkeypatch.setattr(store, "read", counting_read)
-        pool = Pool(store, "Pool", DirCache(store))
-        reader = await pool.bucket(StreamId(5), BucketId(0))
-
-        with pytest.raises(ChunkCompactedError, match="is COMPACTED — reclaimed, cannot be recovered"):
-            await reader.read_chunk(ChunkIdx(0), pool_chunk_addr(0))
-        assert read_calls == []
+            await decode_chunks(reader, StreamId(5), BucketId(0), [(0, 2)])
 
 
 class TestChunkIndexPastTheBucket:
     """A chunk index past the bucket's chunks (a corrupt chunk-map record)
     is repository corruption on every read path."""
 
-    async def test_read_chunk(self, plaintext_pool: Pool) -> None:
-        reader = await plaintext_pool.bucket(StreamId(5), BucketId(0))
-        idx = ChunkIdx(len(PLAINTEXTS))
-        with pytest.raises(DataCorruptError, match="is outside"):
-            await reader.read_chunk(idx, pool_chunk_addr(idx))
-
     async def test_read_raw_chunks(self, plaintext_pool: Pool) -> None:
         reader = await plaintext_pool.bucket(StreamId(5), BucketId(0))
         with pytest.raises(DataCorruptError, match="is outside"):
             await reader.read_raw_chunks([len(PLAINTEXTS)])
 
-    async def test_read_chunks(self, plaintext_pool: Pool) -> None:
+    async def test_read_chunk_blocks(self, plaintext_pool: Pool) -> None:
         reader = await plaintext_pool.bucket(StreamId(5), BucketId(0))
         with pytest.raises(DataCorruptError, match="are outside"):
-            await reader.read_chunks(StreamId(5), BucketId(0), [(0, len(PLAINTEXTS) + 1)])
+            await decode_chunks(reader, StreamId(5), BucketId(0), [(0, len(PLAINTEXTS) + 1)])
 
 
 def _reference_runs(located: list[tuple[int, int, int]]) -> list[list[tuple[int, int, int]]]:
@@ -396,31 +296,31 @@ class TestPlanRunsEdgeCases:
 
 
 class TestReadChunksBatch:
-    """``BucketReader.read_chunks``/``Pool`` end-to-end via real
+    """``BucketReader.read_chunk_blocks``/``Pool`` end-to-end via real
     ``.buk`` files (the merged multi-chunk pread)."""
 
     async def test_empty_requests_returns_empty_dict(self, plaintext_pool: Pool) -> None:
         reader = await plaintext_pool.bucket(StreamId(5), BucketId(0))
-        assert await reader.read_chunks(StreamId(5), BucketId(0), []) == {}
+        assert await decode_chunks(reader, StreamId(5), BucketId(0), []) == {}
 
     async def test_matches_read_chunk_for_every_chunk_plaintext(self, plaintext_pool: Pool) -> None:
         reader = await plaintext_pool.bucket(StreamId(5), BucketId(0))
         requests = [(0, len(PLAINTEXTS))]
-        result = await reader.read_chunks(StreamId(5), BucketId(0), requests)
+        result = await decode_chunks(reader, StreamId(5), BucketId(0), requests)
         assert result == dict(enumerate(PLAINTEXTS))
 
     async def test_matches_read_chunk_for_a_subset_skipping_the_middle_one(self, plaintext_pool: Pool) -> None:
         # Chunks 0 and 2 share one merged run across unrequested chunk 1's
         # bytes, a gap well within _GAP_TOLERANCE.
         reader = await plaintext_pool.bucket(StreamId(5), BucketId(0))
-        result = await reader.read_chunks(StreamId(5), BucketId(0), [(0, 1), (2, 1)])
+        result = await decode_chunks(reader, StreamId(5), BucketId(0), [(0, 1), (2, 1)])
         assert result == {0: PLAINTEXTS[0], 2: PLAINTEXTS[2]}
 
     async def test_matches_read_chunk_for_every_chunk_encrypted(self, encrypted_pool: tuple[Pool, bytes]) -> None:
         pool, _vault_key = encrypted_pool
         reader = await pool.bucket(StreamId(5), BucketId(0))
         requests = [(0, len(PLAINTEXTS))]
-        result = await reader.read_chunks(StreamId(5), BucketId(0), requests)
+        result = await decode_chunks(reader, StreamId(5), BucketId(0), requests)
         assert result == dict(enumerate(PLAINTEXTS))
 
     async def test_missing_vault_key_raises_key_required(self, tmp_path: Path) -> None:
@@ -438,12 +338,12 @@ class TestReadChunksBatch:
         reader = await pool.bucket(StreamId(5), BucketId(0))
 
         with pytest.raises(KeyRequiredError, match="is encrypted but no vault key was provided"):
-            await reader.read_chunks(StreamId(5), BucketId(0), [(0, 1)])
+            await decode_chunks(reader, StreamId(5), BucketId(0), [(0, 1)])
 
     async def test_compacted_chunk_raises_before_any_read(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        # read_chunks() checks every request for COMPACTED before planning
+        # read_chunk_blocks() checks every request for COMPACTED before planning
         # or issuing any read.
         path = tmp_path / "Pool" / "5" / "0.buk"
         path.parent.mkdir(parents=True)
@@ -466,7 +366,9 @@ class TestReadChunksBatch:
         read_calls = []
         original_read = store.read
 
-        async def counting_read(read_path: str, offset: int = 0, length: int | None = None) -> bytes:
+        async def counting_read(
+            read_path: str, offset: int = 0, length: int | None = None, *, admit: Admit = Admit.CACHE
+        ) -> bytes:
             if (
                 read_path == "Pool/5/0.buk" and offset >= 16384
             ):  # past the header/SizeStore region BucketReader.open() itself reads
@@ -478,13 +380,13 @@ class TestReadChunksBatch:
         reader = await pool.bucket(StreamId(5), BucketId(0))
 
         with pytest.raises(ChunkCompactedError, match="is COMPACTED — reclaimed, cannot be recovered"):
-            await reader.read_chunks(StreamId(5), BucketId(0), [(0, 2)])
+            await decode_chunks(reader, StreamId(5), BucketId(0), [(0, 2)])
         assert read_calls == []
 
 
 class TestReadChunkBlocks:
-    """``BucketReader.read_chunk_blocks``: ``read_chunks``' merged reads,
-    handed over one aligned decode block at a time."""
+    """``BucketReader.read_chunk_blocks``: merged reads, handed over one
+    aligned decode block at a time."""
 
     @staticmethod
     async def _blocks(
@@ -508,7 +410,9 @@ class TestReadChunkBlocks:
         reads: list[tuple[int, int | None]] = []
         original_read_sync = store.read_sync
 
-        def counting_read_sync(path: str, offset: int = 0, length: int | None = None) -> bytes:
+        def counting_read_sync(
+            path: str, offset: int = 0, length: int | None = None, *, admit: Admit = Admit.CACHE
+        ) -> bytes:
             reads.append((offset, length))
             return original_read_sync(path, offset, length)
 
@@ -526,15 +430,12 @@ class TestReadChunkBlocks:
             assert sorted(chunks) == [idx for start, end in block_ranges for idx in range(start, end)]
             assert all(data == plaintexts[idx] for idx, data in chunks.items())
 
-    async def test_encrypted_blocks_hold_the_same_chunks_read_chunks_returns(
-        self, encrypted_pool: tuple[Pool, bytes]
-    ) -> None:
+    async def test_encrypted_blocks_hold_the_plaintext(self, encrypted_pool: tuple[Pool, bytes]) -> None:
         pool, _vault_key = encrypted_pool
         reader = await pool.bucket(StreamId(5), BucketId(0))
-        requests = [(0, 1), (2, 1)]
-        blocks = await self._blocks(reader, requests)
+        blocks = await self._blocks(reader, [(0, 1), (2, 1)])
         merged = {idx: data for _, chunks in blocks for idx, data in chunks.items()}
-        assert merged == await reader.read_chunks(StreamId(5), BucketId(0), requests)
+        assert merged == {0: PLAINTEXTS[0], 2: PLAINTEXTS[2]}
 
     def test_ranges_are_split_at_block_boundaries(self) -> None:
         block = DECODE_BLOCK_CHUNKS
@@ -561,7 +462,7 @@ class TestReadChunksThreadHops:
 
         monkeypatch.setattr(store, "read", no_async_reads)
 
-        result = await reader.read_chunks(StreamId(5), BucketId(0), [(0, len(PLAINTEXTS))])
+        result = await decode_chunks(reader, StreamId(5), BucketId(0), [(0, len(PLAINTEXTS))])
         assert result == dict(enumerate(PLAINTEXTS))
 
     async def test_a_traced_store_still_sees_every_data_read(self, tmp_path: Path) -> None:
@@ -571,7 +472,7 @@ class TestReadChunksThreadHops:
         reader = await Pool(store, "Pool", DirCache(store)).bucket(StreamId(5), BucketId(0))
         events.clear()
 
-        result = await reader.read_chunks(StreamId(5), BucketId(0), [(0, len(PLAINTEXTS))])
+        result = await decode_chunks(reader, StreamId(5), BucketId(0), [(0, len(PLAINTEXTS))])
 
         assert result == dict(enumerate(PLAINTEXTS))
         assert [event.method for event in events] == ["read"]
@@ -594,8 +495,10 @@ class TestReadChunksMerging:
         data_reads = []
         original_read_sync = store.read_sync
 
-        def counting_read_sync(path: str, offset: int = 0, length: int | None = None) -> bytes:
-            # read_chunks reads a LocalFsStore through read_sync (one thread hop per run).
+        def counting_read_sync(
+            path: str, offset: int = 0, length: int | None = None, *, admit: Admit = Admit.CACHE
+        ) -> bytes:
+            # read_chunk_blocks reads a LocalFsStore through read_sync (one thread hop per run).
             if offset >= 16384:  # past the header/SizeStore region
                 data_reads.append((offset, length))
             return original_read_sync(path, offset, length)
@@ -603,32 +506,10 @@ class TestReadChunksMerging:
         monkeypatch.setattr(store, "read_sync", counting_read_sync)
 
         requests = [(0, len(PLAINTEXTS))]
-        result = await reader.read_chunks(StreamId(5), BucketId(0), requests)
+        result = await decode_chunks(reader, StreamId(5), BucketId(0), requests)
 
         assert result == dict(enumerate(PLAINTEXTS))
         assert len(data_reads) == 1  # 3 chunks, adjacent in the file -> one merged read, not three
-
-    async def test_read_chunk_one_at_a_time_would_have_issued_three_reads(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        write_bucket(tmp_path / "Pool" / "5" / "0.buk", PLAINTEXTS, stream_id=5, bucket_id=0, chunk_crc_store=False)
-        store = LocalFsStore(tmp_path)
-        pool = Pool(store, "Pool", DirCache(store))
-
-        data_reads = []
-        original_read = store.read
-
-        async def counting_read(path: str, offset: int = 0, length: int | None = None) -> bytes:
-            if offset >= 16384:
-                data_reads.append((offset, length))
-            return await original_read(path, offset, length)
-
-        monkeypatch.setattr(store, "read", counting_read)
-
-        for i in range(len(PLAINTEXTS)):
-            await pool.read_chunk(pool_chunk_addr(i))
-
-        assert len(data_reads) == len(PLAINTEXTS)
 
 
 class TestReadRawChunksBatch:
@@ -676,7 +557,9 @@ class TestReadRawChunksBatch:
         read_calls = []
         original_read = store.read
 
-        async def counting_read(read_path: str, offset: int = 0, length: int | None = None) -> bytes:
+        async def counting_read(
+            read_path: str, offset: int = 0, length: int | None = None, *, admit: Admit = Admit.CACHE
+        ) -> bytes:
             if read_path == "Pool/5/0.buk" and offset >= 16384:
                 read_calls.append((offset, length))
             return await original_read(read_path, offset, length)
@@ -704,10 +587,12 @@ class TestReadRawChunksMerging:
         data_reads = []
         original_read = store.read
 
-        async def counting_read(path: str, offset: int = 0, length: int | None = None) -> bytes:
+        async def counting_read(
+            path: str, offset: int = 0, length: int | None = None, *, admit: Admit = Admit.CACHE
+        ) -> bytes:
             if offset >= 16384:
                 data_reads.append((offset, length))
-            return await original_read(path, offset, length)
+            return await original_read(path, offset, length, admit=admit)
 
         monkeypatch.setattr(store, "read", counting_read)
 
@@ -727,10 +612,12 @@ class TestReadRawChunksMerging:
         data_reads = []
         original_read = store.read
 
-        async def counting_read(path: str, offset: int = 0, length: int | None = None) -> bytes:
+        async def counting_read(
+            path: str, offset: int = 0, length: int | None = None, *, admit: Admit = Admit.CACHE
+        ) -> bytes:
             if offset >= 16384:
                 data_reads.append((offset, length))
-            return await original_read(path, offset, length)
+            return await original_read(path, offset, length, admit=admit)
 
         monkeypatch.setattr(store, "read", counting_read)
 
@@ -741,9 +628,9 @@ class TestReadRawChunksMerging:
 
 
 class TestReadChunksMixedCompressType:
-    """``read_chunks`` decodes a merged run through ``decompress_many``, which
+    """``read_chunk_blocks`` decodes a merged run through ``decompress_many``, which
     groups by ``CompressType``: a run mixing NONE/LZ4/ZSTD chunks must keep
-    each ``chunk_idx`` paired with its plaintext (oracle: ``Pool.read_chunk``)."""
+    each ``chunk_idx`` paired with its plaintext (oracle: ``Pool.place_chunks``)."""
 
     _MIXED_TYPES: ClassVar[list[CompressType]] = [
         CompressType.NONE,
@@ -770,11 +657,11 @@ class TestReadChunksMixedCompressType:
         reader = await pool.bucket(StreamId(5), BucketId(0))
 
         requests = [(0, len(self._MIXED_PLAINTEXTS))]
-        batched = await reader.read_chunks(StreamId(5), BucketId(0), requests)
+        batched = await decode_chunks(reader, StreamId(5), BucketId(0), requests)
 
         for i, expected in enumerate(self._MIXED_PLAINTEXTS):
             assert batched[i] == expected
-            assert await pool.read_chunk(pool_chunk_addr(i)) == expected
+            assert await read_chunk(pool, pool_chunk_addr(i)) == expected
 
     async def test_matches_read_chunk_oracle_encrypted(self, tmp_path: Path) -> None:
         vault_key = os.urandom(32)
@@ -792,11 +679,11 @@ class TestReadChunksMixedCompressType:
         reader = await pool.bucket(StreamId(5), BucketId(0))
 
         requests = [(0, len(self._MIXED_PLAINTEXTS))]
-        batched = await reader.read_chunks(StreamId(5), BucketId(0), requests)
+        batched = await decode_chunks(reader, StreamId(5), BucketId(0), requests)
 
         for i, expected in enumerate(self._MIXED_PLAINTEXTS):
             assert batched[i] == expected
-            assert await pool.read_chunk(pool_chunk_addr(i)) == expected
+            assert await read_chunk(pool, pool_chunk_addr(i)) == expected
 
     async def test_large_all_zstd_batch_crosses_the_multithreaded_threshold(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -821,7 +708,7 @@ class TestReadChunksMixedCompressType:
         reader = await pool.bucket(StreamId(5), BucketId(0))
 
         requests = [(0, n)]
-        batched = await reader.read_chunks(StreamId(5), BucketId(0), requests)
+        batched = await decode_chunks(reader, StreamId(5), BucketId(0), requests)
 
         assert batched == dict(enumerate(plaintexts))
         assert threads_requested and min(threads_requested) > 1
@@ -847,20 +734,20 @@ class _ParkFirstDataReadStore(WrappingStore):
     def _unblock(self) -> None:
         self._release.set()
 
-    async def read(self, path: str, offset: int = 0, length: int | None = None) -> bytes:
+    async def read(self, path: str, offset: int = 0, length: int | None = None, *, admit: Admit = Admit.CACHE) -> bytes:
         if offset >= 16384:
             self.data_read_offsets.append(offset)
             if not self._parked_once:
                 self._parked_once = True
                 self.parked.set()
                 await self._release.wait()
-                data = await self._backing.read(path, offset, length)
+                data = await self._backing.read(path, offset, length, admit=admit)
                 self._first_returned = True
                 return data
             if len(self.data_read_offsets) == 2:
                 self.second_started_after_first_returned = self._first_returned
                 self.second_read_started.set()
-        return await self._backing.read(path, offset, length)
+        return await self._backing.read(path, offset, length, admit=admit)
 
 
 async def _read_blocks_merged(
@@ -878,7 +765,7 @@ async def _read_blocks_merged(
 
 class TestReadChunkBlocksConcurrentReads:
     """``read_chunk_blocks``' ``semaphore``: concurrency across one bucket's
-    merged runs, and ``read_chunks``' strictly serial runs. With
+    merged runs, and its strictly serial runs without one. With
     ``_GAP_TOLERANCE`` patched to 0, skipping chunk 1 splits the request into
     two runs. The fresh semaphores here always have spare permits;
     ``test_dedup_chunk_walk.py`` covers a call whose permits are all taken."""
@@ -925,8 +812,10 @@ class TestReadChunkBlocksConcurrentReads:
 
         assert result == {0: PLAINTEXTS[0], 2: PLAINTEXTS[2]}
 
-    async def test_read_chunks_is_strictly_serial(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """``read_chunks``' second run's read waits for the first."""
+    async def test_without_a_semaphore_runs_are_strictly_serial(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Without a ``semaphore``, the second run's read waits for the first."""
         write_bucket(tmp_path / "Pool" / "5" / "0.buk", PLAINTEXTS, stream_id=5, bucket_id=0, chunk_crc_store=False)
         backing = LocalFsStore(tmp_path)
         pool = Pool(backing, "Pool", DirCache(backing))
@@ -937,7 +826,7 @@ class TestReadChunkBlocksConcurrentReads:
         reader._store = parking_store
 
         requests = [(0, 1), (2, 1)]
-        task = asyncio.create_task(reader.read_chunks(StreamId(5), BucketId(0), requests))
+        task = asyncio.create_task(decode_chunks(reader, StreamId(5), BucketId(0), requests))
         await parking_store.parked.wait()
         parking_store._unblock()
         result = await task

@@ -31,21 +31,28 @@ class TestAsListPrefix:
 
 
 class TestSortedRelativeEntries:
-    def test_trims_the_prefix_and_any_trailing_slash_then_sorts_keeping_each_size(self) -> None:
-        raw = [("dir/b/", None), ("dir/a.txt", 5), ("dir/c/", None)]
-        assert sorted_relative_entries(raw, "dir/") == [Entry("a.txt", 5), Entry("b", None), Entry("c", None)]
+    def test_trims_the_prefix_and_any_trailing_slash_then_sorts_keeping_each_size_and_version(self) -> None:
+        raw = [("dir/b/", None, None), ("dir/a.txt", 5, '"e1"'), ("dir/c/", None, None)]
+        assert sorted_relative_entries(raw, "dir/") == [
+            Entry("a.txt", 5, version='"e1"'),
+            Entry("b", None, is_dir=True),
+            Entry("c", None, is_dir=True),
+        ]
 
     def test_the_prefix_marker_itself_trims_to_empty_and_is_dropped(self) -> None:
         # A "directory placeholder" object (a zero-byte key literally named "dir/")
         # trims to "": listdir() lists child names only.
-        raw = [("dir/", 0), ("dir/a.txt", 3)]
+        raw = [("dir/", 0, None), ("dir/a.txt", 3, None)]
         assert sorted_relative_entries(raw, "dir/") == [Entry("a.txt", 3)]
 
     def test_empty_input_returns_empty_list(self) -> None:
         assert sorted_relative_entries([], "dir/") == []
 
     def test_root_listing_uses_an_empty_prefix(self) -> None:
-        assert sorted_relative_entries([("a.txt", 1), ("b/", None)], "") == [Entry("a.txt", 1), Entry("b", None)]
+        assert sorted_relative_entries([("a.txt", 1, None), ("b/", None, None)], "") == [
+            Entry("a.txt", 1),
+            Entry("b", None, is_dir=True),
+        ]
 
 
 class _NotFoundError(Exception):

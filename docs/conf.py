@@ -70,6 +70,9 @@ nitpick_ignore = [
     ("py:class", "synology_apm_repo.sdk.units.saas.tree_strategy._base.TreeStrategy"),
 ]
 
+# fs_inspect ships no inventory.
+nitpick_ignore_regex = [("py:class", "fs_inspect[.].*")]
+
 html_theme = "furo"
 html_title = "Synology APM Repository SDK"
 html_show_sphinx = False

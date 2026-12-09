@@ -7,7 +7,8 @@
   (``_WINDOWS_VM_WORKLOAD_ID``) disk image and ``.delta`` sidecar.
 - ``device_vm_vault_encrypted.json.gz`` — recorded against
   ``vault-encrypted/@ActiveProtectVault``: that sample's Windows VM
-  disk image through an ``aHlT``-encrypted ``target.db``.
+  disk image through an ``aHlT``-encrypted ``target.db``, and its
+  ``aHlT``-encrypted ``.delta`` sidecar.
 - ``device_vm_repo_root_vault_plain.json.gz`` — recorded against ``vault-plain``
   itself (a non-empty ``repo_root`` from ``iter_repository_layouts``): the
   newest of the same VM's three versions.
@@ -53,10 +54,10 @@ async def test_replayed_plaintext_vm_disk_image_and_delta_sidecar(
         version = next(v for v in await versions(repo, vm) if v.version_uid == "887c024b-30c4-4c62-8df8-1fa0f8cebd1c")
 
         async with await DeviceProvider.create(repo, version) as provider:
-            devices = await provider.children(provider.root())
+            devices = (await provider.children(provider.root())).nodes
             assert len(devices) == 1
 
-            objects = await provider.children(devices[0])
+            objects = (await provider.children(devices[0])).nodes
             disk = next(o for o in objects if o.kind is UnitKind.DISK_IMAGE)
             delta = next(o for o in objects if o.kind is UnitKind.FILE)
 
@@ -85,14 +86,21 @@ async def test_replayed_encrypted_vm_target_db_and_disk_image(
         version = next(v for v in await versions(repo, vm) if v.version_uid == "c9dfeb94-7037-41a2-acde-91dd456e259e")
 
         async with await DeviceProvider.create(repo, version) as provider:
-            devices = await provider.children(provider.root())
-            objects = await provider.children(devices[0])
+            devices = (await provider.children(provider.root())).nodes
+            objects = (await provider.children(devices[0])).nodes
             disk = next(o for o in objects if o.kind is UnitKind.DISK_IMAGE)
 
             content = (await provider.unit(disk)).content
             header = await content.read(0, 520)
             assert header[510:512] == _MBR_BOOT_SIG
             assert header[512:520] == _GPT_SIG
+
+            # The aHlT-enveloped .delta sidecar serves its plaintext: file_size
+            # (64) is the plaintext length, and the CbTT magic is plaintext.
+            delta = next(o for o in objects if o.kind is UnitKind.FILE)
+            assert delta.size == 64
+            delta_content = (await provider.unit(delta)).content
+            assert await delta_content.read(0, 4) == b"CbTT"
 
 
 async def test_replayed_vm_devices_listed_when_repo_root_is_non_empty(
@@ -119,10 +127,10 @@ async def test_replayed_vm_devices_listed_when_repo_root_is_non_empty(
         version = next(v for v in await versions(repo, vm) if v.version_uid == VAULT_PLAIN_VM_VERSION_UID)
 
         async with await DeviceProvider.create(repo, version) as provider:
-            devices = await provider.children(provider.root())
+            devices = (await provider.children(provider.root())).nodes
             assert len(devices) == 1
 
-            objects = await provider.children(devices[0])
+            objects = (await provider.children(devices[0])).nodes
             disk = next(o for o in objects if o.kind is UnitKind.DISK_IMAGE)
             content = (await provider.unit(disk)).content
             header = await content.read(0, 520)

@@ -1,8 +1,11 @@
-"""Shared plumbing of the hypervisor restore scripts: the repository side (resolve a ref, list its disks, detect
-their firmware), the options every script takes, and how a run reports and undoes its steps.
+"""Shared plumbing of the hypervisor restore scripts: the repository side (resolve a ref, list its disks, read
+the guest OS and firmware they hold), the options every script takes, and how a run reports and undoes its steps.
 
 Every script reads the backup through this SDK and writes each disk into the hypervisor's own storage (a full
-restore); the backup is never written.
+restore); the backup is never written. By default (``--unused omit``) a disk's blocks that no guest file system uses
+are not restored: the guest's deleted files and the page file, hibernation file and shadow-copy area read as zeros
+in the new VM, left unwritten where the target reads them as zeros (``--holes leave``) or written as zeros
+(``--holes zero``). ``--unused keep`` restores every block.
 """
 
 from __future__ import annotations
@@ -14,7 +17,6 @@ import functools
 import getpass
 import signal
 import ssl
-import struct
 import sys
 import time
 import uuid
@@ -25,24 +27,32 @@ from typing import Any, TextIO
 
 from synology_apm_repo.sdk import (
     ApmRepoError,
+    BackupView,
+    BrowseView,
+    DiskReadOptions,
+    Elsewhere,
+    Firmware,
+    GuestInfo,
+    GuestOs,
+    Located,
+    Missing,
     Node,
-    NodeFrame,
     NodeRef,
     RefKind,
     Repository,
-    RestorableUnit,
     Session,
     UnitKind,
     UnitProvider,
+    Unused,
+    VersionFrame,
 )
-from synology_apm_repo.sdk.export import ExportResult, ExportSink, ExportTuning, run_export
+from synology_apm_repo.sdk.export import ExportOptions, ExportResult, ExportSink, ExportTuning, Holes, export_item
 from synology_apm_repo.sdk.presentation import Progress, ProgressMeter, format_bytes
+from synology_apm_repo.sdk.presentation.wording import other_view_message
 from synology_apm_repo.sdk.profiles import store_from_profile
 
 GIB = 1 << 30
 BLOCK_SIZES = (512, 4096)
-_GPT_MAX_TABLE_BYTES = 1 << 20
-_ESP_TYPE_GUID = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
 
 
 class RestoreError(Exception):
@@ -76,7 +86,8 @@ def add_common_args(parser: argparse.ArgumentParser, *, disk_bus: bool = True) -
         "--firmware",
         choices=("auto", "uefi", "bios"),
         default="auto",
-        help="boot firmware of the new VM; auto picks UEFI for a GPT disk with an EFI System Partition (default)",
+        help="boot firmware of the new VM; auto takes the one the disks boot under: UEFI when a disk holds an EFI "
+        "system partition, else BIOS (default)",
     )
     if disk_bus:
         parser.add_argument(
@@ -86,6 +97,21 @@ def add_common_args(parser: argparse.ArgumentParser, *, disk_bus: bool = True) -
             help="bus of the new VM's disks (default: sata, which a guest backed up from another hypervisor is most "
             "likely to have a driver for)",
         )
+    parser.add_argument(
+        "--holes",
+        choices=[h.value for h in Holes],
+        default=Holes.LEAVE.value,
+        help="how the ranges holding no data are written: leave leaves them unwritten where the target reads them as "
+        "zeros, else writes zeros (default); zero writes zeros there",
+    )
+    parser.add_argument(
+        "--unused",
+        choices=[u.value for u in Unused],
+        default=Unused.OMIT.value,
+        help="the blocks no guest file system uses (deleted files' old contents, the page file, hibernation file and "
+        "shadow-copy area): omit does not restore them, writing them as --holes says (default); keep restores them "
+        "as backed up",
+    )
     parser.add_argument("--insecure", action="store_true", help="do not verify the hypervisor's TLS certificate")
 
 
@@ -110,7 +136,7 @@ def resolve_password(
 
 def parse_ref(value: str) -> NodeRef:
     """A bare path is accepted as a human ref with no segments (and then fails in ``resolve_start``)."""
-    return NodeRef.parse(value) if "#" in value else NodeRef.human(value)
+    return NodeRef.parse(value, view=BrowseView()) if "#" in value else NodeRef.human(value, view=BrowseView())
 
 
 def restore_name(prefix: str, vm_name: str) -> str:
@@ -126,83 +152,91 @@ def restore_name(prefix: str, vm_name: str) -> str:
 
 @dataclass(frozen=True)
 class SourceDisk:
+    """A disk image to restore: ``node`` of ``provider``, read as ``unused`` says, what holds no data written as
+    ``holes`` says."""
+
     label: str
-    unit: RestorableUnit
+    node: Node
     size: int
+    provider: UnitProvider
+    holes: Holes = Holes.LEAVE
+    unused: Unused = Unused.OMIT
 
 
-async def resolve_start(repo: Repository, ref: NodeRef) -> tuple[UnitProvider, Node]:
-    """The provider and node a ``<path>#<source>/<workload>/<version>[/...]`` ref names."""
+async def resolve_start(repo: Repository, ref: NodeRef) -> Located:
+    """The node a ``<path>#<source>/<workload>/<version>[/...]`` ref names among the version's backup items
+    (``BackupView``), where its disk images are, and the version's views it is read through."""
     if ref.kind is RefKind.RAW:
         raise SystemExit("raw refs are not supported")
-    frame = await repo.locate(ref)
-    if not isinstance(frame, NodeFrame):
+    frame = await repo.locate(ref.in_view(BackupView()))
+    if not isinstance(frame, VersionFrame):
         raise SystemExit("REF must reach a backup version: <path>#<source>/<workload>/<version>")
-    return frame.provider, frame.node
+    match frame.location:
+        case Located() as located:
+            return located
+        case Elsewhere(match=match):
+            raise SystemExit(other_view_message(match))
+        case Missing(error=error):
+            raise error
 
 
-async def collect_disks(provider: UnitProvider, start: Node) -> list[SourceDisk]:
-    """Every disk image at or below ``start``: a VM's devices, a PC/PS version's disks, or one disk itself."""
+async def disk_images(start: Located) -> list[tuple[str, Node]]:
+    """Every disk image at or below ``start``, with its path below it (its own name for ``start`` itself), in the
+    tree's order: each folder's entries in turn, a subfolder's disks before those of the entries after it. The
+    folders are listed by one walk of the subtree (``UnitProvider.walk``)."""
+    if start.node.is_leaf:
+        return [(start.node.name, start.node)] if start.node.kind == UnitKind.DISK_IMAGE else []
+    entries: dict[NodeRef, list[Node]] = {}
+    async with contextlib.aclosing(start.provider.walk(start.node)) as walk:
+        async for batch in walk:
+            if batch.failed is not None:
+                raise batch.failed
+            entries[batch.dir.ref] = batch.entries
     found: list[tuple[str, Node]] = []
 
-    async def visit(node: Node, path: tuple[str, ...]) -> None:
-        if node.is_leaf:
-            if node.kind == UnitKind.DISK_IMAGE:
-                found.append(("/".join(path) or node.name, node))
-            return
-        for child in await provider.children(node):
-            # A disk's "(filesystem)" browse container holds files, not disks; walking it reads the whole tree.
-            if child.kind != UnitKind.DISK_FILESYSTEM:
-                await visit(child, (*path, child.name) if node is not start else (child.name,))
+    def visit(folder: Node, path: tuple[str, ...]) -> None:
+        for child in entries.get(folder.ref, []):
+            below = (*path, child.name)
+            if not child.is_leaf:
+                visit(child, below)
+            elif child.kind == UnitKind.DISK_IMAGE:
+                found.append(("/".join(below), child))
 
-    await visit(start, ())
+    visit(start.node, ())
+    return found
+
+
+async def collect_disks(
+    start: Located, *, holes: Holes = Holes.LEAVE, unused: Unused = Unused.OMIT
+) -> list[SourceDisk]:
+    """Every disk image at or below ``start``: a VM's devices, a PC/PS version's disks, or one disk itself, each to
+    be read as ``unused`` says and written as ``holes`` says (``export_disk``)."""
     disks = []
-    for label, node in found:
+    for label, node in await disk_images(start):
         if node.size is None:
             raise SystemExit(f"disk {label!r} has no known size")
-        disks.append(SourceDisk(label, await provider.unit(node), node.size))
+        disks.append(SourceDisk(label, node, node.size, start.provider, holes, unused))
     if not disks:
         raise SystemExit("REF contains no restorable disk images")
     return disks
 
 
-async def detect_firmware(disk: SourceDisk) -> str:
-    """``"uefi"`` when the disk carries a GPT with an EFI System Partition, else ``"bios"``: a disk boots only
-    under the firmware it was installed for. A GPT header with an implausible table geometry counts as corrupt:
-    ``"bios"``, with a warning, and none of its sizes is trusted (``--firmware`` overrides)."""
-    content = disk.unit.content
-    head = await content.read(0, 1 << 20)
-    sector = next((size for size in BLOCK_SIZES if head[size : size + 8] == b"EFI PART"), None)
-    if sector is None:
+def firmware_of(guest: GuestInfo | None) -> str:
+    """``"uefi"`` or ``"bios"``: the firmware the disks boot under (``GuestInfo.firmware``), as a disk boots only
+    under the firmware it was installed for; ``"bios"``, with a warning, when it is not known (``--firmware``
+    overrides)."""
+    if guest is None or guest.firmware is None:
+        warn("the firmware the disks boot under is not known (no partition table read); assuming legacy BIOS")
         return "bios"
-    entries_lba, count, entry_size = struct.unpack("<QII", head[sector + 72 : sector + 88])
-    table_bytes = count * entry_size
-    if not (
-        entries_lba >= 2
-        and count > 0
-        and 128 <= entry_size <= 4096
-        and entry_size % 8 == 0
-        and table_bytes <= _GPT_MAX_TABLE_BYTES
-        and entries_lba * sector + table_bytes <= disk.size
-    ):
-        warn(
-            f"the GPT header of {disk.label!r} looks corrupt (entries at LBA {entries_lba}, "
-            f"{count} x {entry_size} B); assuming legacy BIOS"
-        )
-        return "bios"
-    table = head[entries_lba * sector : entries_lba * sector + table_bytes]
-    if len(table) < table_bytes:
-        table = await content.read(entries_lba * sector, table_bytes)
-    for index in range(count):
-        if str(uuid.UUID(bytes_le=bytes(table[index * entry_size : index * entry_size + 16]))) == _ESP_TYPE_GUID:
-            return "uefi"
-    return "bios"
+    return "uefi" if guest.firmware is Firmware.UEFI else "bios"
 
 
 @dataclass(frozen=True)
 class RestorePlan:
     disks: list[SourceDisk]
     firmware: str  # "uefi" or "bios"
+    os: GuestOs | None = None  # the guest system, when the disks hold exactly one: what a script picks its OS type by
+    guest_read: bool = True  # whether the guest system was read at all (not when nothing needed it)
 
 
 async def open_repository(session: Session, ref: NodeRef, *, profile: str | None, key: str | None) -> Repository:
@@ -223,18 +257,40 @@ async def open_repository(session: Session, ref: NodeRef, *, profile: str | None
     return repo
 
 
-async def plan_restore(repo: Repository, ref: NodeRef, *, firmware: str) -> RestorePlan:
-    """The disks ``ref`` covers and the firmware to give the new VM (``"auto"`` detects it from the first disk)."""
+async def plan_restore(
+    repo: Repository,
+    ref: NodeRef,
+    *,
+    firmware: str,
+    holes: Holes = Holes.LEAVE,
+    unused: Unused = Unused.OMIT,
+    need_os: bool = False,
+) -> RestorePlan:
+    """The disks ``ref`` covers, to be read as ``unused`` and written as ``holes`` say, the firmware to give the new
+    VM (``"auto"``: the one the disks boot under) and, when ``need_os``, the guest system they hold. The guest
+    (``VersionViews.guest``, read from the disks' file systems and partition tables) is read only when the firmware
+    is ``"auto"`` or the guest system is needed."""
     async with stage("resolving ref and listing disks"):
-        provider, start = await resolve_start(repo, ref)
-        disks = await collect_disks(provider, start)
-    return RestorePlan(disks, firmware if firmware != "auto" else await detect_firmware(disks[0]))
+        start = await resolve_start(repo, ref)
+        disks = await collect_disks(start, holes=holes, unused=unused)
+    if firmware != "auto" and not need_os:
+        return RestorePlan(disks, firmware, None, guest_read=False)
+    async with stage("reading the guest system"):
+        guest = await start.views.guest()
+    systems = guest.systems if guest is not None else ()
+    if len(systems) > 1:
+        warn(f"the disks hold several guest systems ({', '.join(os.value for os in systems)}); none is picked")
+    return RestorePlan(
+        disks, firmware if firmware != "auto" else firmware_of(guest), systems[0] if len(systems) == 1 else None
+    )
 
 
 def describe_plan(plan: RestorePlan, *, requested_firmware: str) -> None:
     for index, disk in enumerate(plan.disks, 1):
         print(f"disk {index}/{len(plan.disks)}: {disk.label}  {format_bytes(disk.size)}")
-    detected = " (detected from the first disk)" if requested_firmware == "auto" else ""
+    if plan.guest_read:
+        print(f"guest OS: {plan.os.value if plan.os is not None else 'unknown'}")
+    detected = " (detected from the disks)" if requested_firmware == "auto" else ""
     print(f"firmware: {plan.firmware.upper()}{detected}")
 
 
@@ -244,8 +300,8 @@ def describe_plan(plan: RestorePlan, *, requested_firmware: str) -> None:
 
 
 class DiskProgress:
-    """Progress line for one disk, rewritten in place on a tty. It counts planned bytes, so the holes and zero
-    ranges a sparse export skips are not in it."""
+    """Progress line for one disk, rewritten in place on a tty. It counts planned bytes: holes, zero ranges and
+    blocks left out by ``--unused omit`` are not in it."""
 
     def __init__(self, prefix: str, stream: TextIO | None = None) -> None:
         self._prefix = prefix
@@ -287,11 +343,18 @@ class DiskProgress:
 async def export_disk(
     disk: SourceDisk, sink: ExportSink, label: str, *, tuning: ExportTuning | None = None
 ) -> ExportResult:
-    """``run_export`` of ``disk`` into ``sink`` (sparse), with a progress line and a closing summary."""
+    """``export_item`` of ``disk`` into ``sink``, read as ``disk.unused`` says (a disk whose file systems cannot be
+    interpreted is read whole, with a warning) and what holds no data written as ``disk.holes`` says, with a progress
+    line and a closing summary."""
     progress = DiskProgress(label)
     started = time.monotonic()
-    result = await run_export(disk.unit.content, sink, sparse=True, progress=progress.update, tuning=tuning)
+    options = ExportOptions(holes=disk.holes, progress=progress.update, tuning=tuning or ExportTuning())
+    done = await export_item(disk.provider, disk.node, sink, options, disk=DiskReadOptions(unused=disk.unused))
     progress.finish()
+    if done.opened.fallback is not None:
+        unknown = f"its file systems' used blocks unknown: {done.opened.fallback.safe_message}"
+        warn(f"every block of {disk.label!r} is restored, {unknown}")
+    result = done.result
     seconds = max(time.monotonic() - started, 1e-9)
     print(
         f"{label}: wrote {format_bytes(result.bytes_written)} of {format_bytes(result.logical_size)} in "

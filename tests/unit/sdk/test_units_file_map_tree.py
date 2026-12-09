@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from support.refs import browse_ref
 from support.repo_builders import (
     write_bucket,
     write_composition,
@@ -52,16 +53,16 @@ async def repo(tmp_path: Path) -> AsyncIterator[DedupRepo]:
 class TestTree:
     async def test_root_lists_top_level_workload_dirs(self, repo: DedupRepo) -> None:
         provider = FileMapTreeProvider(repo)
-        top = await provider.children(provider.root())
+        top = (await provider.children(provider.root())).nodes
         assert {n.name for n in top} == {"WORKLOAD-a", "WORKLOAD-b"}
         assert all(not n.is_leaf for n in top)
 
     async def test_drills_down_through_intermediate_directories(self, repo: DedupRepo) -> None:
         provider = FileMapTreeProvider(repo)
-        wl_a = next(n for n in await provider.children(provider.root()) if n.name == "WORKLOAD-a")
-        date_dir = (await provider.children(wl_a))[0]
+        wl_a = next(n for n in (await provider.children(provider.root())).nodes if n.name == "WORKLOAD-a")
+        date_dir = ((await provider.children(wl_a)).nodes)[0]
         assert date_dir.name == "2026-01-01"
-        entries = await provider.children(date_dir)
+        entries = (await provider.children(date_dir)).nodes
         assert {n.name for n in entries} == {"fileA.txt", "sub"}
         file_a = next(n for n in entries if n.name == "fileA.txt")
         sub_dir = next(n for n in entries if n.name == "sub")
@@ -71,18 +72,17 @@ class TestTree:
 
     async def test_children_of_a_leaf_is_empty(self, repo: DedupRepo) -> None:
         provider = FileMapTreeProvider(repo)
-        wl_a = next(n for n in await provider.children(provider.root()) if n.name == "WORKLOAD-a")
-        date_dir = (await provider.children(wl_a))[0]
-        file_a = next(n for n in await provider.children(date_dir) if n.name == "fileA.txt")
-        assert await provider.children(file_a) == []
+        wl_a = next(n for n in (await provider.children(provider.root())).nodes if n.name == "WORKLOAD-a")
+        date_dir = ((await provider.children(wl_a)).nodes)[0]
+        file_a = next(n for n in (await provider.children(date_dir)).nodes if n.name == "fileA.txt")
+        assert (await provider.children(file_a)).nodes == []
 
     async def test_unrecognized_node_children_is_empty(self, repo: DedupRepo) -> None:
         from synology_apm_repo.sdk.units.base import Node
-        from synology_apm_repo.sdk.units.node_ref import NodeRef
 
         provider = FileMapTreeProvider(repo)
-        mystery = Node(ref=NodeRef("repo", ("x",)), name="x", is_leaf=False)
-        assert await provider.children(mystery) == []
+        mystery = Node(ref=browse_ref("repo", "x"), name="x", is_leaf=False)
+        assert (await provider.children(mystery)).nodes == []
 
     async def test_node_with_a_prefix_not_present_in_the_index_is_empty(self, repo: DedupRepo) -> None:
         """A directory node whose prefix no ``file_map`` path produces lists
@@ -98,7 +98,7 @@ class TestTree:
             is_leaf=False,
             handle=_Prefix("no/such/prefix"),
         )
-        assert await provider.children(bogus) == []
+        assert (await provider.children(bogus)).nodes == []
 
     async def test_paths_are_scanned_once_and_cached(self, repo: DedupRepo) -> None:
         provider = FileMapTreeProvider(repo)
@@ -114,7 +114,7 @@ class TestTree:
         await provider.children(provider.root())
         first = provider._child_index
         assert first is not None
-        wl_a = next(n for n in await provider.children(provider.root()) if n.name == "WORKLOAD-a")
+        wl_a = next(n for n in (await provider.children(provider.root())).nodes if n.name == "WORKLOAD-a")
         await provider.children(wl_a)
         assert provider._child_index is first
 
@@ -140,28 +140,28 @@ class TestTree:
         layout = RepoLayout(kind=RepoKind.VAULT, repo_root="")
         async with await DedupRepo.open(store, layout) as repo:
             provider = FileMapTreeProvider(repo)
-            wl_c = next(n for n in await provider.children(provider.root()) if n.name == "WORKLOAD-c")
-            entries = await provider.children(wl_c)
+            wl_c = next(n for n in (await provider.children(provider.root())).nodes if n.name == "WORKLOAD-c")
+            entries = (await provider.children(wl_c)).nodes
             dirlike_entries = [n for n in entries if n.name == "dirlike"]
             assert len(dirlike_entries) == 2
             assert {n.is_leaf for n in dirlike_entries} == {True, False}
 
             dirlike_dir = next(n for n in dirlike_entries if n.is_leaf is False)
-            nested = await provider.children(dirlike_dir)
+            nested = (await provider.children(dirlike_dir)).nodes
             assert {n.name for n in nested} == {"nested.txt"}
 
 
 class TestContent:
     async def test_reads_the_real_dedup_content(self, repo: DedupRepo) -> None:
         provider = FileMapTreeProvider(repo)
-        wl_a = next(n for n in await provider.children(provider.root()) if n.name == "WORKLOAD-a")
-        date_dir = (await provider.children(wl_a))[0]
-        file_a = next(n for n in await provider.children(date_dir) if n.name == "fileA.txt")
+        wl_a = next(n for n in (await provider.children(provider.root())).nodes if n.name == "WORKLOAD-a")
+        date_dir = ((await provider.children(wl_a)).nodes)[0]
+        file_a = next(n for n in (await provider.children(date_dir)).nodes if n.name == "fileA.txt")
         content = (await provider.unit(file_a)).content
         assert await content.read(0, 4096) == _PLAINTEXT
 
     async def test_unit_on_a_directory_node_raises(self, repo: DedupRepo) -> None:
         provider = FileMapTreeProvider(repo)
-        wl_a = next(n for n in await provider.children(provider.root()) if n.name == "WORKLOAD-a")
+        wl_a = next(n for n in (await provider.children(provider.root())).nodes if n.name == "WORKLOAD-a")
         with pytest.raises(NotRestorableError, match="not a restorable unit"):
             await provider.unit(wl_a)

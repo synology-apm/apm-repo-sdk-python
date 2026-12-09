@@ -21,7 +21,7 @@ from inline_snapshot import snapshot
 import synology_apm_repo.cli.commands.profile as profile_cmd
 import synology_apm_repo.sdk.profiles as sdk_profiles
 from support.cli import invoke
-from synology_apm_repo.sdk.errors import ApmRepoError
+from synology_apm_repo.sdk.errors import StorageBackendError
 from synology_apm_repo.sdk.profiles import BackendKind
 from synology_apm_repo.sdk.storage.azure import AzureStore
 from synology_apm_repo.sdk.storage.s3 import S3Store
@@ -339,7 +339,7 @@ def test_add_no_input_blank_lines_mean_ambient_credential_chain(fake_keyring: No
 def test_add_connectivity_check_raising_apm_repo_error_fails_cleanly(
     monkeypatch: pytest.MonkeyPatch, fake_keyring: None
 ) -> None:
-    install_fake_session(monkeypatch, open_error=ApmRepoError("connection refused"))
+    install_fake_session(monkeypatch, open_error=StorageBackendError("connection refused"))
     monkeypatch.setattr(profile_cmd, "store_from_fields", _fake_store_from_fields)
 
     result = invoke(["profile", "add", "demo", "--backend", "s3", "--bucket", "my-bucket"], input="\n\n", exit_code=1)

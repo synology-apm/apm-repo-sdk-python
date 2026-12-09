@@ -49,7 +49,7 @@ def test_message_includes_ref() -> None:
 
 
 def test_message_without_ref_is_just_the_message() -> None:
-    exc = errors.ApmRepoError("plain message")
+    exc = errors.StorageBackendError("plain message")
     assert str(exc) == "plain message"
     assert exc.ref is None
 
@@ -68,13 +68,13 @@ def test_profile_config_corrupt_is_not_repository_data_corruption() -> None:
     assert "profiles.json" in str(exc)
 
 
-def test_content_unavailable_is_not_a_not_found_error() -> None:
-    exc = errors.ContentUnavailableError("cloud-sync placeholder", ref="disk/Users/j/file.pdf")
+def test_data_missing_is_not_a_not_found_error() -> None:
+    exc = errors.DataMissingError("chunk 7 is not in this copy", ref="Pool/0/7.buk")
     assert isinstance(exc, errors.ApmRepoError)
     # SDK call sites catch NotFoundError to skip an absent optional item;
     # this one must propagate past them.
     assert not isinstance(exc, errors.NotFoundError)
-    assert not issubclass(errors.ContentUnavailableError, errors.NotFoundError)
+    assert not issubclass(errors.DataMissingError, errors.NotFoundError)
 
 
 def test_profile_secret_backend_unavailable_is_not_key_material_error() -> None:
@@ -91,8 +91,31 @@ def _all_error_classes() -> list[type[errors.ApmRepoError]]:
         obj
         for module in (errors, profile_errors)
         for obj in vars(module).values()
-        if isinstance(obj, type) and issubclass(obj, errors.ApmRepoError) and obj.__module__ == module.__name__
+        if isinstance(obj, type)
+        and issubclass(obj, errors.ApmRepoError)
+        and obj is not errors.ApmRepoError
+        and obj.__module__ == module.__name__
     ]
+
+
+@pytest.mark.parametrize("cls", _all_error_classes(), ids=lambda cls: cls.__name__)
+def test_every_error_states_a_nature(cls: type[errors.ApmRepoError]) -> None:
+    assert isinstance(cls("x").nature, errors.Nature)
+
+
+def test_only_the_data_s_own_facts_are_definite() -> None:
+    assert {n for n in errors.Nature if n.definite} == {
+        errors.Nature.CORRUPT,
+        errors.Nature.DATA_MISSING,
+        errors.Nature.UNSUPPORTED,
+    }
+
+
+def test_the_base_is_never_raised_and_a_subclass_needs_a_nature() -> None:
+    with pytest.raises(TypeError, match="raise a subclass"):
+        errors.ApmRepoError("no nature")
+    with pytest.raises(TypeError, match="states no nature"):
+        type("Bare", (errors.ApmRepoError,), {})
 
 
 @pytest.mark.parametrize("cls", _all_error_classes(), ids=lambda cls: cls.__name__)

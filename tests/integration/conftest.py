@@ -55,22 +55,14 @@ def _guarded_content(inner: ContentSource) -> ContentSource:
     return guarded
 
 
-#: The real ``RestorableUnit.of``, captured before any test can patch it.
-_real_restorable_unit_of = RestorableUnit.of.__func__  # type: ignore[attr-defined]
+#: The real ``RestorableUnit.from_node``, captured before any test can patch it.
+_real_restorable_unit_of = RestorableUnit.from_node.__func__  # type: ignore[attr-defined]
 
 
 def _guarded_restorable_unit_of(
     cls: type[RestorableUnit], /, node: Node, content: ContentSource, **changes: Any
 ) -> RestorableUnit:
     return _real_restorable_unit_of(cls, node, _guarded_content(content), **changes)  # type: ignore[no-any-return]
-
-
-async def _guarded_bucket_read_chunk(self: object, *args: object, **kwargs: object) -> bytes:
-    raise ContentRecordingBlocked(_BLOCKED_MESSAGE)
-
-
-async def _guarded_bucket_read_chunks(self: object, *args: object, **kwargs: object) -> dict[int, bytes]:
-    raise ContentRecordingBlocked(_BLOCKED_MESSAGE)
 
 
 async def _guarded_bucket_read_chunk_blocks(self: object, *args: object, **kwargs: object) -> None:
@@ -83,18 +75,15 @@ def _install_content_guard(request: pytest.FixtureRequest) -> None:
     same way whether or not the fixture happens to cover it (a background
     preview).
     Two choke points cover the two layers that read real content:
-    ``RestorableUnit.of()`` (every unit a provider builds) and
-    ``BucketReader.read_chunk``/``read_chunks``/``read_chunk_blocks`` (the
-    dedup layer, e.g. a ``DedupFile`` from ``DedupRepo.open_file()``). A raw
-    ``ObjectStore.read()`` stays unguarded: it can't be told apart from a
-    catalog-metadata read."""
+    ``RestorableUnit.from_node()`` (every unit a provider builds) and
+    ``BucketReader.read_chunk_blocks`` (the dedup layer, e.g. a ``DedupFile``
+    from ``DedupRepo.open_file()``). A raw ``ObjectStore.read()`` stays
+    unguarded: it can't be told apart from a catalog-metadata read."""
     if request.node.stash.get(_CONTENT_GUARD_INSTALLED, False):
         return
     request.node.stash[_CONTENT_GUARD_INSTALLED] = True
     for patcher in (
-        patch.object(RestorableUnit, "of", classmethod(_guarded_restorable_unit_of)),
-        patch.object(BucketReader, "read_chunk", _guarded_bucket_read_chunk),
-        patch.object(BucketReader, "read_chunks", _guarded_bucket_read_chunks),
+        patch.object(RestorableUnit, "from_node", classmethod(_guarded_restorable_unit_of)),
         patch.object(BucketReader, "read_chunk_blocks", _guarded_bucket_read_chunk_blocks),
     ):
         patcher.start()

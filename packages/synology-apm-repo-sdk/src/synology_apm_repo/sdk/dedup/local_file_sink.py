@@ -4,23 +4,28 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
+import enum
+import functools
+import itertools
 import os
 import queue
 import threading
 from pathlib import Path
-from typing import override
+from typing import Protocol, override
 
 from ..positional_io import pwrite
 from ..presentation.export_target import part_path_for
 from .export_sink import (
     AbortOutcome,
+    Holes,
     RandomAccessExportSink,
     SinkCaps,
     WorkerTarget,
     WorkerWriter,
 )
-from .local_file_io import create_presized, open_destination, preallocate, write_zeros_at
+from .local_file_io import create_presized, open_destination, preallocate, rename_noreplace, write_zeros_at
 
 _WRITER_QUEUE_SIZE = 8
 """Backpressure cap for ``LocalFileSink``'s writer thread, bounding memory
@@ -138,32 +143,102 @@ class _WriterThread:
         await asyncio.to_thread(self._thread.join)
 
 
+class RenameTaken(Protocol):
+    """Where a ``LocalFileSink``'s file goes when its destination's name is taken."""
+
+    def __call__(self, taken: Path) -> Path:
+        """The path to try instead of ``taken``, a destination whose name another file has."""
+        ...
+
+
+class _Staging(enum.Enum):
+    PART = "part"
+    IN_PLACE = "in_place"
+    IN_STAGED_FOLDER = "in_staged_folder"
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class Destination:
+    """How a ``LocalFileSink`` writes its destination ``dst``: where the bytes go until
+    the export ends, what meets a file already there, and what a failure leaves. Build
+    one with ``new_file``, ``replace``, ``in_place`` or ``in_staged_folder``."""
+
+    _staging: _Staging
+    _replaces: bool = False
+    _keep_partial: bool = False
+    _rename: RenameTaken | None = None
+
+    @classmethod
+    def new_file(cls, *, rename: RenameTaken | None = None, keep_partial: bool = False) -> Destination:
+        """Written to ``<dst>.part`` (or, where another file has that name, the first free
+        ``<dst>.<n>.part``) and moved to ``dst`` on commit, never over another file: where
+        ``dst``'s name is taken, the file goes under the names ``rename`` gives, tried in
+        turn, or without it the export fails with ``FileExistsError``. A failure removes
+        the part file unless ``keep_partial``."""
+        return cls(_Staging.PART, _keep_partial=keep_partial, _rename=rename)
+
+    @classmethod
+    def replace(cls, *, keep_partial: bool = False) -> Destination:
+        """As ``new_file``, but a file at ``dst`` is replaced on commit. The sink cannot
+        tell a file under ``dst``'s own name from one that only answers to it (a case
+        variant, a Windows short name), so ask for this only where the file was found
+        under its own name."""
+        return cls(_Staging.PART, _replaces=True, _keep_partial=keep_partial)
+
+    @classmethod
+    def in_place(cls) -> Destination:
+        """Written to ``dst`` itself, truncating a file there; a failure keeps it once
+        anything was written."""
+        return cls(_Staging.IN_PLACE, _replaces=True)
+
+    @classmethod
+    def in_staged_folder(cls, *, rename: RenameTaken | None = None, keep_partial: bool = False) -> Destination:
+        """Written to ``dst`` itself, inside a folder export staged as a whole (renamed
+        once when it ends). ``dst``'s name is claimed as the file is made, taking the
+        names ``rename`` gives where it is taken (as ``new_file``). A failure removes the
+        file, or with ``keep_partial`` keeps it as ``<dst>.part``."""
+        return cls(_Staging.IN_STAGED_FOLDER, _keep_partial=keep_partial, _rename=rename)
+
+    def _settings(self) -> tuple[_Staging, bool, bool, RenameTaken | None]:
+        return self._staging, self._replaces, self._keep_partial, self._rename
+
+
+def _numbered_part(dst: Path, n: int) -> Path:
+    """``<dst>.<n>.part``: the part file when ``<dst>.part`` is taken."""
+    return dst.with_name(f"{dst.name}.{n}.part")
+
+
 class LocalFileSink(RandomAccessExportSink):
     """Writes to a local file through one dedicated writer thread, so writes
     overlap decode and may land at any offset in any order.
 
     ``open`` creates the file at its full size (creating missing parent
-    directories), so unwritten ranges of a sparse export read back as zero.
-    A dense export (``sparse=False``) also reserves the whole file's space
-    there where the filesystem can (``preallocated``), failing in ``open`` if
-    there isn't room; the export then has no zero-fill to write
-    (``needs_zero_fill``).
+    directories), so unwritten ranges read back as zero (``Holes.LEAVE``
+    leaves them as holes). An export with ``Holes.ZERO`` also reserves the
+    whole file's space there where the filesystem can (``preallocated``),
+    failing in ``open`` if there isn't room; the export then has no zero-fill
+    to write (``needs_zero_fill``).
 
-    With ``staged=True`` bytes go to ``<dst>.part`` (the ``path`` property)
-    and ``commit`` renames it to ``dst``; with ``staged=False`` they go to
-    ``dst`` directly. ``abort`` deletes a file nothing was written to; a
-    file with data in it is kept when unstaged, and when staged only with
-    ``keep_partial``. A sink never opened, whose ``open`` failed before
-    creating the file, or already committed, leaves the path untouched.
+    ``how`` says how the file reaches its destination ``dst`` (``Destination``).
+    Unless it replaces, the sink claims the destination's name in one system call as
+    the file takes it (a no-replace rename, or a create-new open), so nothing is
+    written through a name another file answers to. A sink never opened, whose
+    ``open`` failed before creating the file, or already committed, leaves the disk
+    untouched on ``abort``.
+
+    ``path`` is where bytes are written (``<dst>.part``, or a numbered one, for
+    ``Destination.new_file`` and ``replace``; else the destination); ``destination``
+    is where the file goes, and once it is written, where it went (another name than
+    asked for if that was taken).
     """
 
     caps = SinkCaps(supports_sparse=True)
 
-    def __init__(self, dst: Path, *, staged: bool, keep_partial: bool = False) -> None:
+    def __init__(self, dst: Path, how: Destination | None = None) -> None:
         self._dst = Path(dst)
-        self._staged = staged
-        self._keep_partial = keep_partial
-        self._path = part_path_for(self._dst) if staged else self._dst
+        how = how if how is not None else Destination.new_file()
+        self._staging, self._replaces, self._keep_partial, self._rename = how._settings()  # noqa: SLF001
+        self._path = part_path_for(self._dst) if self._staging is _Staging.PART else self._dst
         self._writer: _WriterThread | None = None
         self._opening: asyncio.Future[None] | None = None
         self._created = False
@@ -175,17 +250,50 @@ class LocalFileSink(RandomAccessExportSink):
     def path(self) -> Path:
         return self._path
 
+    @property
+    def destination(self) -> Path:
+        return self._dst
+
     @override
     @property
     def preallocated(self) -> bool:
         return self._preallocated
 
-    def _mark_created(self) -> None:
-        self._created = True
+    def _taken(self, taken: Path, exc: FileExistsError) -> Path:
+        """The path to try after ``taken``, if ``rename`` names one."""
+        if self._rename is None:
+            raise exc
+        return self._rename(taken)
 
-    def _create(self, logical_size: int, sparse: bool) -> int:
+    def _created_at(self, path: Path) -> None:
+        """Records that the file the bytes go to was created at ``path``."""
+        self._created = True
+        self._path = path
+        if self._staging is not _Staging.PART:
+            self._dst = path
+
+    def _create_file(self, logical_size: int, sparse: bool) -> None:
+        """Creates the file bytes are written to. In place: ``dst``, truncated. Otherwise
+        a file made new: the part file or the first free ``<dst>.<n>.part``, else ``dst``
+        or the names ``rename`` gives."""
+        path = self._path
+        if self._staging is _Staging.IN_PLACE:
+            create_presized(path, logical_size, sparse=sparse, on_open=functools.partial(self._created_at, path))
+            return
+        for n in itertools.count(2):
+            try:
+                create_presized(
+                    path, logical_size, sparse=sparse, exclusive=True, on_open=functools.partial(self._created_at, path)
+                )
+            except FileExistsError as exc:
+                path = _numbered_part(self._dst, n) if self._staging is _Staging.PART else self._taken(path, exc)
+            else:
+                return
+
+    def _create(self, logical_size: int, holes: Holes) -> int:
+        sparse = holes is Holes.LEAVE
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        create_presized(self._path, logical_size, sparse=sparse, on_open=self._mark_created)
+        self._create_file(logical_size, sparse)
         fd = open_destination(self._path)
         if not sparse:
             try:
@@ -195,13 +303,27 @@ class LocalFileSink(RandomAccessExportSink):
                 raise
         return fd
 
-    def _create_and_start(self, logical_size: int, sparse: bool) -> None:
+    def _claim(self) -> None:
+        """Moves the part file to its destination: over a file there when replacing,
+        else to the first free name."""
+        if self._replaces:
+            self._path.replace(self._dst)
+            return
+        while True:
+            try:
+                rename_noreplace(self._path, self._dst)
+            except FileExistsError as exc:
+                self._dst = self._taken(self._dst, exc)
+            else:
+                return
+
+    def _create_and_start(self, logical_size: int, holes: Holes) -> None:
         # The thread owns the fd from the moment it is opened, so a cancelled open leaks none.
-        self._writer = _WriterThread(self._create(logical_size, sparse))
+        self._writer = _WriterThread(self._create(logical_size, holes))
 
     @override
-    async def open(self, logical_size: int, *, sparse: bool) -> None:
-        opening = asyncio.ensure_future(asyncio.to_thread(self._create_and_start, logical_size, sparse))
+    async def open(self, logical_size: int, *, holes: Holes) -> None:
+        opening = asyncio.ensure_future(asyncio.to_thread(self._create_and_start, logical_size, holes))
         opening.add_done_callback(lambda f: f.cancelled() or f.exception())  # mark the error as retrieved
         self._opening = opening
         await asyncio.shield(opening)  # a cancel here leaves ``opening`` for ``abort`` to wait out
@@ -247,8 +369,8 @@ class LocalFileSink(RandomAccessExportSink):
         error = await self._close_writer()
         if error is not None:
             raise error
-        if self._staged:
-            await asyncio.to_thread(self._path.replace, self._dst)
+        if self._staging is _Staging.PART:
+            await asyncio.to_thread(self._claim)
         self._committed = True
 
     @override
@@ -268,7 +390,13 @@ class LocalFileSink(RandomAccessExportSink):
     def _discard_unless_kept(self) -> AbortOutcome:
         if not self._created:
             return AbortOutcome(kept=False, ever_written=False)  # open failed before touching the path
-        keep = self._committed or (self._ever_written and (self._keep_partial or not self._staged))
+        in_place = self._staging is _Staging.IN_PLACE
+        keep = self._committed or (self._ever_written and (self._keep_partial or in_place))
         if not keep:
             self._path.unlink(missing_ok=True)
+        elif not self._committed and self._staging is _Staging.IN_STAGED_FOLDER:
+            part = part_path_for(self._path)
+            with contextlib.suppress(OSError):
+                self._path.rename(part)
+                self._path = part
         return AbortOutcome(kept=keep, ever_written=self._ever_written)

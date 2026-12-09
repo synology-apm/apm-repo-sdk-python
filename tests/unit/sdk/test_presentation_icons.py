@@ -2,21 +2,11 @@
 
 from __future__ import annotations
 
-from synology_apm_repo.sdk.presentation.icons import FILE_STATE_ICON, file_state_suffix
-from synology_apm_repo.sdk.units.base import FileState
+from synology_apm_repo.sdk.presentation.icons import LACK_ICON
+from synology_apm_repo.sdk.units.base import Lack
 
 
-def test_file_state_icon_has_an_entry_for_every_file_state_member() -> None:
-    """``file_state_suffix``'s ``.get(value, "")`` would silently render no
-    icon for a ``FileState`` member added without one."""
-    assert set(FILE_STATE_ICON) == {state.value for state in FileState}
-
-
-def test_file_state_suffix_is_empty_for_normal_and_unrecognized_values() -> None:
-    assert file_state_suffix(FileState.NORMAL.value) == ""
-    assert file_state_suffix("not-a-real-file-state") == ""
-
-
-def test_file_state_suffix_prefixes_a_leading_space() -> None:
-    assert file_state_suffix(FileState.CLOUD_ONLY.value) == " ☁"
-    assert file_state_suffix(FileState.ENCRYPTED.value) == " 🔒"
+def test_lack_icon_keys_are_lack_values() -> None:
+    assert set(LACK_ICON) <= {lack.value for lack in Lack}
+    assert LACK_ICON[Lack.CLOUD_ONLY.value] == "☁"
+    assert LACK_ICON[Lack.ENCRYPTED.value] == "🔒"

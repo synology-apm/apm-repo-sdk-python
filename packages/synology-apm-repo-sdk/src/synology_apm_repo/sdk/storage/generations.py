@@ -1,13 +1,14 @@
-"""S3/Azure ``db/<name>.<N>`` generation selection (FORMAT-SPEC.md:
-Generation selection). The single place this rule lives;
-``dedup/repository.py`` uses it for ``db/<name>`` and ``repo_info``.
+"""``db/<name>`` and ``repo_info`` generation selection: ``Generations``, which
+``dedup/repository.py`` holds one of per opened repository. A vault takes the
+largest sequence suffix (``resolve_seq_path``); S3/Azure takes the rule below
+(FORMAT-SPEC.md: Generation selection), which lives only here.
 
 The naive "largest ``.<N>`` suffix" rule (``resolve_seq_file``) is not enough
 here: a ``db/<name>`` generation can be written to S3/Azure before its
 transaction commits, so the largest suffix can be uncommitted or superseded.
 The answer needs the transaction log:
 
-1. **``latest_txn``** (``latest_transaction_id``): the largest
+1. **``latest_txn``** (``Generations.latest_transaction_id``): the largest
    ``repo_transactions/repo_transaction.<N>`` filename, opened and
    parsed — the answer is that file's *embedded* ``transaction_id``,
    never the filename's own ``<N>`` (the two are not the same number).
@@ -26,12 +27,13 @@ A logical name with no ``.<N>`` variant falls back to the bare name.
 
 from __future__ import annotations
 
-import functools
-from collections.abc import Awaitable, Callable
-
+from ..asynccache import AsyncKeyedCache
 from ..errors import NotFoundError
 from ..format.repo_transaction import parse_repo_transaction
-from .base import ObjectStore, join_path, list_names
+from .base import ObjectStore, join_path
+from .dircache import DirCache
+from .layout import RepoKind, RepoLayout
+from .seqid import resolve_seq_path
 
 #: The supplemental tables, resolved by the ``suppl_transaction_ids/`` marker
 #: rule, not the transaction-log rule (FORMAT-SPEC.md: Generation
@@ -56,9 +58,6 @@ SUPPLEMENTAL_TABLES = frozenset(
 #: ``DedupRepo.db`` applies it before generation resolution, on both layouts.
 PHYSICAL_NAME_ALIASES: dict[str, str] = {"copy_target_file": "copy_target_version"}
 
-Listdir = Callable[[str], Awaitable[list[str]]]
-"""A function returning a directory's entry names, such as ``DirCache.listdir``."""
-
 REPO_TRANSACTIONS_DIR = "repo_transactions"
 SUPPL_TRANSACTION_IDS_DIR = "suppl_transaction_ids"
 
@@ -76,89 +75,95 @@ def _numeric_suffixes(names: list[str], base: str) -> list[int]:
     return result
 
 
-async def latest_transaction_id(store: ObjectStore, transactions_dir: str, *, listdir: Listdir | None = None) -> int:
-    """The latest *committed* transaction id, per FORMAT-SPEC.md:
-    Generation selection: the ``transaction_id`` embedded in the
-    highest-numbered ``repo_transaction.<N>`` file.
+class Generations:
+    """The generation each logical name of one opened repository resolves to
+    (``repo_info``, ``db/<name>``): on a ``RepoKind.OBJECT_STORE`` layout by
+    FORMAT-SPEC.md: Generation selection, on a ``VAULT`` by the
+    sequence-suffix rule (``resolve_seq_path``).
+
+    Every name is chosen against one committed transaction: the latest
+    transaction id is read once and kept until ``invalidate``, as
+    ``dir_cache`` keeps the listings it is chosen from.
 
     Args:
         store: The repository's store.
-        transactions_dir: The ``repo_transactions`` directory.
-        listdir: How to list ``transactions_dir``; defaults to listing
-            ``store`` directly (pass a ``DirCache.listdir`` to share the
-            listing).
-
-    Raises:
-        NotFoundError: ``transactions_dir`` holds no ``repo_transaction.<N>``.
-        DataCorruptError: That file is corrupt (see ``parse_repo_transaction``).
+        layout: The repository's layout; its ``repo_root`` holds
+            ``repo_transactions`` and ``suppl_transaction_ids``.
+        dir_cache: Lists every directory a resolution reads.
     """
-    names = await listdir(transactions_dir) if listdir is not None else await list_names(store, transactions_dir)
-    suffixes = _numeric_suffixes(names, "repo_transaction")
-    if not suffixes:
-        raise NotFoundError("no repo_transaction.<N> files found", ref=transactions_dir)
-    latest_filename_n = max(suffixes)
-    path = join_path(transactions_dir, f"repo_transaction.{latest_filename_n}")
-    txn = parse_repo_transaction(await store.read(path))
-    return txn.transaction_id
 
+    def __init__(self, store: ObjectStore, layout: RepoLayout, dir_cache: DirCache) -> None:
+        self._store = store
+        self._layout = layout
+        self._dir_cache = dir_cache
+        self._transactions_dir = join_path(layout.repo_root, REPO_TRANSACTIONS_DIR)
+        self._suppl_dir = join_path(layout.repo_root, SUPPL_TRANSACTION_IDS_DIR)
+        self._latest: AsyncKeyedCache[None, int] = AsyncKeyedCache(self._read_latest, maxsize=1)
 
-async def resolve_generation(
-    store: ObjectStore,
-    db_dir: str,
-    name: str,
-    *,
-    transactions_dir: str,
-    suppl_dir: str,
-    listdir: Listdir | None = None,
-) -> str:
-    """The correct ``db/<name>[.<N>]`` logical path for ``name`` on an
-    ``OBJECT_STORE`` layout: the largest ``.<N>`` strictly less than the
-    latest *committed* transaction for most tables, or the largest ``.<N>``
-    with a matching ``suppl_transaction_ids`` marker for the 9 supplemental
-    tables (FORMAT-SPEC.md: Generation selection). A name with no
-    ``.<N>`` variant resolves to the bare name.
+    @property
+    def dir_cache(self) -> DirCache:
+        """The listings resolutions are chosen from."""
+        return self._dir_cache
 
-    Args:
-        store: The repository's store.
-        db_dir: The ``db`` directory, joined with ``layout.repo_root``.
-        name: Logical ``db/<name>``.
-        transactions_dir: ``repo_transactions`` directory, likewise joined.
-        suppl_dir: ``suppl_transaction_ids`` directory, likewise joined.
-        listdir: How to list the three directories; defaults to listing
-            ``store`` directly (pass a ``DirCache.listdir`` to share listings
-            across the several ``db/<name>`` resolutions one repository does).
+    def invalidate(self) -> None:
+        """Forget the transaction id and the listings; the next resolution
+        reads them again."""
+        self._latest.invalidate()
+        self._dir_cache.invalidate()
 
-    Returns:
-        The store-relative path of the chosen generation.
+    async def latest_transaction_id(self) -> int:
+        """The latest *committed* transaction id: the ``transaction_id``
+        embedded in the highest-numbered ``repo_transaction.<N>`` file.
 
-    Raises:
-        NotFoundError: ``.<N>`` variants exist but none is valid under the
-            applicable rule (an inconsistent or partial repository copy), or
-            ``transactions_dir`` holds no ``repo_transaction.<N>``.
-        DataCorruptError: The latest ``repo_transaction.<N>`` is corrupt.
-    """
-    list_dir: Listdir = listdir if listdir is not None else functools.partial(list_names, store)
-    entries = await list_dir(db_dir)
-    suffixes = _numeric_suffixes(entries, name)
-    if not suffixes:
-        return join_path(db_dir, name)
+        Raises:
+            NotFoundError: ``repo_transactions`` holds no ``repo_transaction.<N>``.
+            DataCorruptError: That file is corrupt (see ``parse_repo_transaction``).
+        """
+        return await self._latest.resolve(None)
 
-    if name in SUPPLEMENTAL_TABLES:
-        suppl_ids = {int(n) for n in await list_dir(suppl_dir) if n.isascii() and n.isdigit()}
-        valid = [s for s in suffixes if s in suppl_ids]
-        if not valid:
-            raise NotFoundError(
-                f"no {name!r} generation has a matching supplemental marker",
-                ref=f"{db_dir}: candidates={sorted(suffixes)} markers={sorted(suppl_ids)} suppl_dir={suppl_dir!r}",
-            )
-        chosen = max(valid)
-    else:
-        latest_txn = await latest_transaction_id(store, transactions_dir, listdir=list_dir)
-        valid = [s for s in suffixes if s < latest_txn]
-        if not valid:
-            raise NotFoundError(
-                f"no {name!r} generation is committed",
-                ref=f"{db_dir}: candidates={sorted(suffixes)} latest_txn={latest_txn}",
-            )
-        chosen = max(valid)
-    return join_path(db_dir, f"{name}.{chosen}")
+    async def _read_latest(self, _: None) -> int:
+        names = await self._dir_cache.listdir(self._transactions_dir)
+        suffixes = _numeric_suffixes(names, "repo_transaction")
+        if not suffixes:
+            raise NotFoundError("no repo_transaction.<N> files found", ref=self._transactions_dir)
+        path = join_path(self._transactions_dir, f"repo_transaction.{max(suffixes)}")
+        return parse_repo_transaction(await self._store.read(path)).transaction_id
+
+    async def resolve(self, dir_path: str, name: str) -> str:
+        """The store path of logical ``name`` in ``dir_path``. On object
+        storage: the largest ``.<N>`` strictly less than the latest committed
+        transaction for most tables, the largest ``.<N>`` with a matching
+        ``suppl_transaction_ids`` marker for the supplemental tables, and the
+        bare name when no ``.<N>`` variant exists.
+
+        Raises:
+            NotFoundError: No file matches ``name``, or ``.<N>`` variants
+                exist but none is valid under the applicable rule (an
+                inconsistent or partial repository copy), or
+                ``repo_transactions`` holds no ``repo_transaction.<N>``.
+            DataCorruptError: The latest ``repo_transaction.<N>`` is corrupt.
+        """
+        if self._layout.kind is not RepoKind.OBJECT_STORE:
+            return await resolve_seq_path(self._dir_cache, dir_path, name)
+        suffixes = _numeric_suffixes(await self._dir_cache.listdir(dir_path), name)
+        if not suffixes:
+            return join_path(dir_path, name)
+        if name in SUPPLEMENTAL_TABLES:
+            markers = await self._dir_cache.listdir(self._suppl_dir)
+            suppl_ids = {int(n) for n in markers if n.isascii() and n.isdigit()}
+            valid = [s for s in suffixes if s in suppl_ids]
+            if not valid:
+                raise NotFoundError(
+                    f"no {name!r} generation has a matching supplemental marker",
+                    ref=f"{dir_path}: candidates={sorted(suffixes)} markers={sorted(suppl_ids)} "
+                    f"suppl_dir={self._suppl_dir!r}",
+                )
+        else:
+            latest_txn = await self.latest_transaction_id()
+            valid = [s for s in suffixes if s < latest_txn]
+            if not valid:
+                raise NotFoundError(
+                    f"no {name!r} generation is committed",
+                    ref=f"{dir_path}: candidates={sorted(suffixes)} latest_txn={latest_txn}",
+                )
+        return join_path(dir_path, f"{name}.{max(valid)}")

@@ -9,10 +9,10 @@ included, is keyed by ``NodeRef``.
 **File-table columns** (``ColumnSpec``): the selected folder's
 ``Node.leaf_kind`` picks one column set per folder.
 
-**Preview dispatch** (``preview_renderer_for``/``is_content_only_preview``/
-``prefers_recent_content``): ``Node.kind`` picks a leaf's
-``content_preview`` renderer, whether the detail pane's generic header is
-shown, and which end of long content is read."""
+**Preview dispatch** (``preview_plan``/``is_content_only_preview``): a leaf's
+metadata alone decides whether it has a preview (its ``content_preview``
+renderer and which end of long content is read) and whether the detail
+pane's generic header is shown."""
 
 from __future__ import annotations
 
@@ -32,21 +32,37 @@ from synology_apm_repo.browser.content_preview import (
 )
 from synology_apm_repo.browser.core.text_filter import matches_filter
 from synology_apm_repo.browser.core.unit.model import FilterState, UnitModel
+from synology_apm_repo.browser.strings import (
+    UNIT_PAGE_EMPTY_LABEL,
+    UNIT_PAGE_LABEL,
+    UNIT_PAGE_NEXT_HINT,
+    UNIT_PAGE_PREVIOUS_HINT,
+    UNIT_VIEW_BACKUP_LABEL,
+    UNIT_VIEW_BROWSE_LABEL,
+)
 from synology_apm_repo.browser.view.reconcile import NodeSpec
 from synology_apm_repo.sdk import (
+    BackupView,
+    FolderNote,
+    GuestMount,
+    Lack,
     Node,
     NodeRef,
     NodeRole,
+    Unavailable,
     UnitKind,
+    View,
+    VolumeFacts,
 )
 from synology_apm_repo.sdk.presentation import (
-    FILE_STATE_ICON,
-    diagnostic_suffix,
-    file_state_suffix,
+    LACK_ICON,
+    NOTE_ICON,
     format_bytes,
     format_timestamp,
     safe,
+    visible,
 )
+from synology_apm_repo.sdk.presentation.wording import access_suffix, note_text, unavailable_text
 
 #: A file-table cell: a ``str``, which ``DataTable`` parses as Rich markup,
 #: or a ``Text`` for formatting ``add_column`` can't express (the
@@ -55,9 +71,24 @@ CellValue = str | Text
 
 
 def node_label(node: Node) -> str:
-    """This node's tree/table-row label: its escaped name plus the
-    file-state and diagnostic glyphs, shown outside verbose mode too."""
-    return f"{safe(node.name)}{file_state_suffix(node.file_state.value)}{diagnostic_suffix(node.is_diagnostic)}"
+    """This node's tree/table-row label: its name, made ``visible`` and escaped, plus the
+    icon of what its content lacks (``access_suffix``), shown outside verbose mode too."""
+    return f"{_bare_name(node)}{access_suffix(node.access)}"
+
+
+def volume_mount(model: UnitModel, node: Node) -> GuestMount | None:
+    """Where the guest systems mount volume ``node``, when read and it has a mount."""
+    if model.guest is None or not isinstance(node.of, VolumeFacts):
+        return None
+    return model.guest.mounts.get(node.of.key)
+
+
+def _tree_label(model: UnitModel, node: Node) -> str:
+    """``node_label``, a volume's mount point dimmed after it: shown only, never part of
+    its name or ref."""
+    mount = volume_mount(model, node)
+    label = node_label(node)
+    return label if mount is None else f"{label}  [dim]{safe(visible(mount.at))}[/dim]"
 
 
 def _is_container(node: Node) -> bool:
@@ -103,7 +134,9 @@ def _folder_node_spec(model: UnitModel, node: Node) -> NodeSpec[NodeRef]:
                     allow_expand=False,
                 )
                 children = (error_spec,)
-    return NodeSpec(key=node.ref, label=node_label(node), payload=node, allow_expand=is_container, children=children)
+    return NodeSpec(
+        key=node.ref, label=_tree_label(model, node), payload=node, allow_expand=is_container, children=children
+    )
 
 
 def folder_tree_spec(model: UnitModel) -> NodeSpec[NodeRef] | None:
@@ -172,16 +205,23 @@ class ColumnSpec:
 
 
 def _bare_name(node: Node) -> str:
-    """``node_label()`` without the file-state glyph, which
+    """``node_label()`` without the glyph of what its content lacks, which
     ``_DEFAULT_COLUMN_SPEC`` shows in its own column."""
-    return f"{safe(node.name)}{diagnostic_suffix(node.is_diagnostic)}"
+    return safe(visible(node.name))
+
+
+def _lack_icon(node: Node) -> str:
+    access = node.access
+    return (
+        LACK_ICON.get(access.reason, "") if isinstance(access, Unavailable) and isinstance(access.reason, Lack) else ""
+    )
 
 
 def _default_cells(node: Node) -> tuple[CellValue, ...]:
     size_text = format_bytes(node.size) if node.size is not None else ""
     return (
         _bare_name(node),
-        FILE_STATE_ICON[node.file_state.value],
+        _lack_icon(node),
         Text(size_text, justify="right"),
         _modified_text(node),
     )
@@ -194,8 +234,8 @@ def _default_cells(node: Node) -> tuple[CellValue, ...]:
 _SIZE_COLUMN_WIDTH = len(" 999.9 MiB")
 _TIMESTAMP_COLUMN_WIDTH = len(" 2024-05-30 12:06:31")
 
-#: The widest file-state glyph.
-_FILE_STATE_COLUMN_WIDTH = max(cell_len(icon) for icon in FILE_STATE_ICON.values())
+#: The widest glyph of what a file's content lacks.
+_FILE_STATE_COLUMN_WIDTH = max(cell_len(icon) for icon in LACK_ICON.values())
 
 #: Every recurrence label is shorter than the header.
 _RECURRENCE_COLUMN_WIDTH = cell_len("Recurrence")
@@ -206,8 +246,8 @@ _CONTACT_FULL_NAME_COLUMN_WIDTH = 30
 
 #: Every disk/device kind, Drive/OneDrive and Document Library items, and
 #: the fallback for any other kind. The untitled second column holds the
-#: file-state glyph, so it lines up; only disk filesystems produce a
-#: non-normal ``file_state``, so the other specs keep it inline.
+#: glyph of what a file's content lacks, so it lines up; only guest file systems
+#: produce one, so the other specs keep it inline.
 _DEFAULT_COLUMN_SPEC = ColumnSpec(
     headers=("Name", "", "Size", "Modified"),
     cells=_default_cells,
@@ -286,8 +326,8 @@ def column_widths_for(model: UnitModel, ref: NodeRef | None) -> tuple[ColumnWidt
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class FileRow:
-    """One file-table row; ``node`` is ``None`` only for the error row.
-    ``cells`` match ``column_headers_for``."""
+    """One file-table row; ``node`` is ``None`` for the error row and a folder's note
+    rows. ``cells`` match ``column_headers_for``."""
 
     node: Node | None
     cells: tuple[CellValue, ...]
@@ -299,9 +339,19 @@ def _error_row(message: str, num_columns: int) -> FileRow:
     return FileRow(node=None, cells=cells)
 
 
+def note_row(note: FolderNote, num_columns: int) -> FileRow:
+    """A folder's note (``Page.notes``) as a row after its children: the icon and the
+    note's text in the first of ``num_columns`` cells."""
+    cells: tuple[CellValue, ...] = (
+        f"[yellow]{NOTE_ICON} {safe(note_text(note))}[/yellow]",
+        *([""] * max(num_columns - 1, 0)),
+    )
+    return FileRow(node=None, cells=cells)
+
+
 def file_table_rows(model: UnitModel, ref: NodeRef | None) -> tuple[FileRow, ...]:
     """The file table's rows for ``ref``'s children, files and subfolders
-    (files only under a ``leaves_only`` spec). Empty for a
+    (files only under a ``leaves_only`` spec), then the folder's notes. Empty for a
     ``LIST_OVERVIEW`` node, whose items show in the detail pane."""
     if ref is None:
         return ()
@@ -323,11 +373,29 @@ def file_table_rows(model: UnitModel, ref: NodeRef | None) -> tuple[FileRow, ...
         if not matches_filter(needle, child.name):
             continue
         rows.append(FileRow(node=child, cells=spec.cells(child)))
+    rows.extend(note_row(note, len(spec.headers)) for note in level.notes)
     return tuple(rows)
 
 
-#: ``preview_renderer_for``'s per-kind dispatch; any other kind gets
-#: ``render_html_preview``.
+def page_label(model: UnitModel, ref: NodeRef | None) -> str:
+    """Which page of ``ref``'s children the file table shows, and which way it
+    turns; empty when they all fit on the one shown."""
+    page = model.loaded.get(ref) if ref is not None else None
+    if page is None or page.whole:
+        return ""
+    hints = ", ".join(
+        hint
+        for hint, offset in ((UNIT_PAGE_PREVIOUS_HINT, page.previous_offset), (UNIT_PAGE_NEXT_HINT, page.next_offset))
+        if offset is not None
+    )
+    first = page.offset + 1
+    if not page.children:
+        # The listing shrank since the page before this one was read.
+        return UNIT_PAGE_EMPTY_LABEL.format(first=first, hints=hints)
+    return UNIT_PAGE_LABEL.format(first=first, last=page.offset + len(page.children), hints=hints)
+
+
+#: ``preview_plan``'s per-kind renderers.
 _PREVIEW_RENDERERS: dict[UnitKind, Callable[[bytes], str | None]] = {
     UnitKind.MAIL: render_mail_preview,
     UnitKind.CALENDAR_EVENT: render_calendar_event_preview,
@@ -345,17 +413,48 @@ def is_content_only_preview(node: Node) -> bool:
     return node.kind in _CONTENT_ONLY_KINDS
 
 
-def preview_renderer_for(node: Node) -> Callable[[bytes], str | None]:
-    """Which ``content_preview`` renderer applies to ``node``'s content bytes."""
+#: Kinds whose content may be an HTML document (a SharePoint page), sniffed from its bytes.
+_HTML_KINDS = frozenset({UnitKind.SITE_ITEM})
+
+#: File names whose content is an HTML document, sniffed from its bytes.
+_HTML_NAME_SUFFIXES = (".htm", ".html", ".xhtml", ".mht", ".mhtml", ".aspx")
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class PreviewPlan:
+    """How a leaf's detail preview is read and rendered.
+
+    Attributes:
+        render: The ``content_preview`` renderer for its content bytes.
+        from_end: Read the content's end rather than its start when it exceeds the
+            read cap: a Teams/Chat transcript, whose newest messages come last.
+    """
+
+    render: Callable[[bytes], str | None]
+    from_end: bool = False
+
+
+def unavailable_warning(node: Node) -> str | None:
+    """The plain-text warning shown instead of opening or exporting ``node`` when its
+    content is not in the backup (``Unavailable``), else ``None``."""
+    if isinstance(access := node.access, Unavailable):
+        return f"{visible(node.name)}: {unavailable_text(access)}"
+    return None
+
+
+def preview_plan(node: Node) -> PreviewPlan | None:
+    """How ``node``'s detail preview is read, or ``None`` when it has none: decided
+    from its metadata alone, so a leaf with nothing to preview reads nothing. ``None``
+    for a container, a leaf whose content cannot be read (``access``), and a
+    leaf no renderer applies to."""
+    if not node.is_leaf or isinstance(node.access, Unavailable):
+        return None
     kind = node.kind
-    return _PREVIEW_RENDERERS.get(kind, render_html_preview) if kind is not None else render_html_preview
-
-
-def prefers_recent_content(node: Node) -> bool:
-    """Whether ``load_preview`` reads the end of ``node``'s content rather
-    than the start when it exceeds the read cap: true for a Teams/Chat
-    transcript, whose newest messages come last."""
-    return node.kind is UnitKind.TEAMS_CHAT_MESSAGE
+    if kind is not None and (render := _PREVIEW_RENDERERS.get(kind)) is not None:
+        return PreviewPlan(render, from_end=kind is UnitKind.TEAMS_CHAT_MESSAGE)
+    if kind in _HTML_KINDS or (node.file_name or node.name).casefold().endswith(_HTML_NAME_SUFFIXES):
+        return PreviewPlan(render_html_preview)
+    return None
 
 
 def find_node_in_model(model: UnitModel, ref: NodeRef) -> Node | None:
@@ -364,3 +463,8 @@ def find_node_in_model(model: UnitModel, ref: NodeRef) -> Node | None:
     if model.root is not None and model.root.ref == ref:
         return model.root
     return model.node_index.get(ref)
+
+
+def view_label(view: View) -> str:
+    """What a version of disks shows in ``view``, for the breadcrumb and toasts."""
+    return UNIT_VIEW_BACKUP_LABEL if isinstance(view, BackupView) else UNIT_VIEW_BROWSE_LABEL

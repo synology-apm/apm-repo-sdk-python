@@ -4,15 +4,15 @@ a fake target, ``RestoreSettings``, ``VolumeGroupInfo``, ``export_to_lun`` and `
 from __future__ import annotations
 
 import re
-from types import ModuleType, SimpleNamespace
-from typing import Any, ClassVar
+from types import ModuleType
+from typing import Any, ClassVar, Self
 
 import pytest
 
 from support.fakes import faithful_to, unchecked_fake
-from synology_apm_repo.sdk.export import ExportResult, ExportTuning
+from synology_apm_repo.sdk.export import ExportContext, ExportResult, ExportTuning
 from synology_apm_repo.sdk.units.base import ContentSource
-from unit.examples.hypervisor_restore_fakes import GIB, MIB, FakeRepo, make_plan, patch_session, vm_tree
+from unit.examples.hypervisor_restore_fakes import GIB, MIB, FakeRepo, make_plan, patch_session, source_disk, vm_tree
 
 # The index each Volume Group disk reports, by position: neither sequential nor in order, so that anything
 # using the position instead of the index would pick the wrong LUN.
@@ -341,14 +341,14 @@ class _ExportingContent:
     async def planned_bytes(self, start: int, end: int) -> int:
         return 8192  # the one DATA block export_range writes
 
-    async def export_range(
-        self, sink: Any, start: int, end: int, *, sparse: bool = True, progress: Any = None, tuning: object = None
-    ) -> ExportResult:
-        self.tuning = tuning
+    async def export_range(self, sink: Any, start: int, end: int, ctx: ExportContext, /) -> ExportResult:
+        self.tuning = ctx.options.tuning
         await sink.write_at(0, b"A" * 8192)
-        if progress is not None:
-            await progress(8192)
+        await ctx.wrote(8192)
         return ExportResult(bytes_written=8192, logical_size=self.size, holes=0, zeros=0)
+
+    def once(self) -> Self:
+        return self
 
 
 async def test_export_to_lun_exports_through_a_block_sink_and_reports(
@@ -357,7 +357,7 @@ async def test_export_to_lun_exports_through_a_block_sink_and_reports(
     _LunWriter.instances.clear()
     monkeypatch.setattr(ex, "LibiscsiWriter", _LunWriter)
     content = _ExportingContent()
-    disk = ex.SourceDisk("disk", SimpleNamespace(content=content), 2 * MIB)
+    disk = source_disk(ex, "disk", content, size=2 * MIB)
 
     await ex.export_to_lun(disk, "iscsi://h/iqn/1", 0, 2, 4 * MIB, initiator_iqn="iqn.me")
 
@@ -377,8 +377,7 @@ async def test_export_to_lun_refuses_a_lun_that_does_not_report_its_volume_group
 ) -> None:
     _LunWriter.instances.clear()
     monkeypatch.setattr(ex, "LibiscsiWriter", _LunWriter)  # reports 4 MiB
-    unit = SimpleNamespace(content=_ExportingContent())
-    disk = ex.SourceDisk("disk", unit, 2 * MIB)
+    disk = source_disk(ex, "disk", _ExportingContent(), size=2 * MIB)
 
     with pytest.raises(ValueError, match="not the LUN of that disk"):
         await ex.export_to_lun(disk, "iscsi://h/iqn/1", 0, 1, 2 * MIB, initiator_iqn="iqn.me")
@@ -401,7 +400,7 @@ async def test_restore_dry_run_lists_the_plan_and_never_touches_nutanix(
 
     out = capsys.readouterr().out
     assert "disk 1/1: host-1/disk.img  30.0 GiB" in out
-    assert "firmware: BIOS (detected from the first disk)" in out
+    assert "firmware: BIOS (detected from the disks)" in out
 
 
 async def test_restore_builds_the_target_and_runs_the_plan(

@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import assert_never
 
-from synology_apm_repo.browser.core.app.cmd import AppCmd, CancelGroup, Notify, RunExport
+from synology_apm_repo.browser.core.app.cmd import AppCmd, CancelGroup, HoldViews, Notify, ReleaseViews, RunExport
 from synology_apm_repo.browser.core.app.model import (
     AppModel,
     FinishedJob,
@@ -32,6 +32,7 @@ from synology_apm_repo.browser.strings import (
     EXPORT_NOTIFY_TITLE,
     EXPORT_QUEUED_MESSAGE,
 )
+from synology_apm_repo.sdk.presentation import visible
 
 _Result = tuple[AppModel, tuple[AppCmd, ...]]
 """What ``update`` and each ``_on_*`` handler return: the next model and the commands to run."""
@@ -54,7 +55,14 @@ def _notify_outcome(outcome: JobOutcome) -> Notify:
 
 def _run_cmd(job_id: JobId, group: str, request: QueuedExport) -> RunExport:
     """The command that runs ``request`` as job ``job_id``, started at once or from the queue."""
-    return RunExport(job_id=job_id, group=group, target=request.target, dst=request.dst, sparse=request.sparse)
+    return RunExport(
+        job_id=job_id,
+        group=group,
+        target=request.target,
+        dst=request.dst,
+        holes=request.holes,
+        unused=request.unused,
+    )
 
 
 def _promote_next_queued(model: AppModel) -> tuple[AppModel, RunExport | None]:
@@ -77,20 +85,22 @@ def _on_start_export(model: AppModel, msg: StartExport) -> _Result:
         return model, (Notify(message=EXPORT_NO_DESTINATION_WARNING, severity="warning"),)
     job_id = model.next_job_id
     group = f"job-{job_id}"
-    request = QueuedExport(target=msg.target, dst=Path(msg.dst_text), sparse=msg.sparse)
+    request = QueuedExport(target=msg.target, dst=Path(msg.dst_text), holes=msg.holes, unused=msg.unused)
+    hold = HoldViews(views=msg.target.views)
     blocked = model.export_occupied or model.verify_full_running
+    label = f"export {visible(msg.target.name)}"
     if blocked:
-        new_job = Job(id=job_id, label=f"export {msg.target.name}", group=group, status=JobStatus.QUEUED)
+        new_job = Job(id=job_id, label=label, group=group, status=JobStatus.QUEUED)
         new_model = dataclasses.replace(
             model,
             jobs={**model.jobs, job_id: new_job},
             queued_requests={**model.queued_requests, job_id: request},
             next_job_id=JobId(job_id + 1),
         )
-        return new_model, (Notify(message=EXPORT_QUEUED_MESSAGE, severity="information"),)
-    new_job = Job(id=job_id, label=f"export {msg.target.name}", group=group)
+        return new_model, (hold, Notify(message=EXPORT_QUEUED_MESSAGE, severity="information"))
+    new_job = Job(id=job_id, label=label, group=group)
     new_model = dataclasses.replace(model, jobs={**model.jobs, job_id: new_job}, next_job_id=JobId(job_id + 1))
-    return new_model, (_run_cmd(job_id, group, request),)
+    return new_model, (hold, _run_cmd(job_id, group, request))
 
 
 def _on_export_progressed(model: AppModel, msg: ExportProgressed) -> _Result:
@@ -140,7 +150,8 @@ def _on_cancel_job_requested(model: AppModel, msg: CancelJobRequested) -> _Resul
             jobs=_without(new_model.jobs, msg.job_id),
             queued_requests=_without(new_model.queued_requests, msg.job_id),
         )
-        return new_model, (_notify_outcome(outcome),)
+        target = model.queued_requests[msg.job_id].target
+        return new_model, (ReleaseViews(views=target.views), _notify_outcome(outcome))
     new_job = dataclasses.replace(job, status=JobStatus.CANCELLING)
     new_model = dataclasses.replace(model, jobs={**model.jobs, msg.job_id: new_job})
     return new_model, (CancelGroup(group=job.group),)

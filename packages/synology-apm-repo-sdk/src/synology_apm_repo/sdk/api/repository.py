@@ -1,4 +1,4 @@
-"""``Repository``: one opened repository's catalog/provider facade, and
+"""``Repository``: one opened repository's catalog/version facade, and
 ``locate()``/``resolve()``'s ref dispatch across its catalogs."""
 
 from __future__ import annotations
@@ -17,20 +17,36 @@ from ..dedup.keys import KeyMaterial, KeyVerification
 from ..dedup.repository import DedupRepo
 from ..dedup.verify_bucket_check import shared_verify_executor
 from ..errors import InvalidArgumentError, NotFoundError
-from ..findings import Finding, VerifyLevel, VerifyTuning
+from ..findings import Finding, VerifyLevel, VerifyOptions, VerifyScope
 from ..identifiers import CatalogId
 from ..presentation.format import pluralize
 from ..presentation.progress import ProgressCallback
+from ..presentation.wording import other_view_message
 from ..storage.base import ObjectStore
 from ..storage.layout import RepositoryLayout, catalog_repo_layouts
-from ..units.base import ClosableUnitProvider, Node, UnitProvider
+from ..units.base import Node
 from ..units.dispatch import is_supported as _workload_is_supported
 from ..units.file_map_tree import FileMapTreeProvider
 from ..units.node_ref import NodeRef, RefKind, catalog_pairs
-from ..units.resolve import find_node
+from ..units.resolve import deepest, find_node, not_in_folder
 from ..units.saas.stream import SaasStreamCache
+from ..units.unit_provider import ClosableUnitProvider, UnitProvider
+from ..units.verify_guest import verify_guests
 from ..units.verify_reachable import verify_reachable
-from .catalog import Catalog, CatalogFrame, Frame, NodeFrame, RawView, RootFrame, VersionLocation, match_or_raise
+from ..units.version_views import Elsewhere, Located, Missing, VersionViews
+from ..units.views import ObjectIndexView
+from .catalog import (
+    Catalog,
+    CatalogFrame,
+    Frame,
+    RawFrame,
+    Reached,
+    RootFrame,
+    VersionFrame,
+    VersionLocation,
+    frame_in_version,
+    match_or_raise,
+)
 from .key_manager import KeyManager
 from .key_manager import KeyStatus as KeyStatus
 from .provider_registry import ProviderRegistry
@@ -328,8 +344,8 @@ class Repository:
         unknown = [name for name in names if name not in known]
         if unknown:
             raise KeyError(f"unknown cache name(s): {', '.join(unknown)}")
-        opened_catalogs, errors = await self._open_catalogs.settle_all()
-        for index, opened in opened_catalogs.items():
+        errors: list[Exception] = []
+        for index, opened in (await self._open_catalogs.settle_all()).items():
             try:
                 if names:
                     await opened.dedup_repo.caches.invalidate(*names)
@@ -343,147 +359,163 @@ class Repository:
         if errors:
             raise ExceptionGroup("Repository.invalidate_caches() failed for one or more resources", errors)
 
-    async def release_provider(self, provider: ClosableUnitProvider) -> None:
-        """Close ``provider`` and stop tracking it, so the repository doesn't
-        keep it (and what it references) alive until its own close.
+    async def release(self, owner: ClosableUnitProvider | VersionViews) -> None:
+        """Close ``owner`` (a ``VersionFrame``'s ``VersionViews``, or a ``RawFrame``'s
+        ``file_map_tree`` provider) and stop tracking it, so the repository doesn't keep
+        it (and what it references) alive until its own close.
 
         The close runs to completion even if this call is cancelled, and the
         repository's close waits for it.
         """
-        await self._providers.release(provider)
+        await self._providers.release(owner)
 
-    async def locate(self, ref: str | NodeRef, *, raw: RawView | None = None) -> Frame:
-        """Where ``ref`` lands. A human ref walks display names (with
-        ``disambiguate()`` suffixes) catalog -> workload -> version -> item
-        as far as its segments go, so it may stop above a node; a canonical
-        or raw ref always names a node. ``ref.repo_path`` is ignored.
-
-        A ``NodeFrame``'s ``provider`` is tracked until the repository
-        closes; a caller done with it earlier passes it to
-        ``release_provider``.
+    async def open_version(self, ref: NodeRef) -> VersionViews:
+        """Every view of the version ``ref`` goes into (``Catalog.open_version``), tracked
+        until ``release`` or the repository's close.
 
         Args:
-            ref: A ``NodeRef`` or its string form.
-            raw: Forwarded to ``Catalog.provider``.
+            ref: A canonical ref, or a human ref of at least a catalog, workload and
+                version segment.
+
+        Raises:
+            NotFoundError: The ref names no such catalog, workload or version.
+            InvalidArgumentError: The ref is raw, a human ref stops above a version, a
+                canonical ref is malformed, or a name matches ambiguously.
+            KeyRequiredError: The repository is encrypted and no key was supplied.
+            KeyMismatchError: The last key supplied was rejected.
+        """
+        location = await self._version_location(ref)
+        return await location.catalog.open_version(location.version)
+
+    async def _version_location(self, ref: NodeRef) -> VersionLocation:
+        """The version a canonical or human ref goes into."""
+        if ref.kind is RefKind.CANONICAL:
+            return await _locate_canonical_ref(self, ref)
+        if ref.kind is RefKind.RAW or len(ref.segments) < 3:
+            raise InvalidArgumentError("the ref names no version", ref=str(ref))
+        catalog = await self._catalog_named(ref.segments[0])
+        workload, version = await catalog.walk_version(ref.segments[1:3])
+        assert version is not None
+        return VersionLocation(catalog, workload, version)
+
+    async def locate(self, ref: NodeRef) -> Frame:
+        """Where ``ref`` lands. A human ref walks display names (with ``disambiguate()``
+        suffixes) catalog -> workload -> version as far as its segments go, so it may stop
+        above a version; one that goes into a version, as a canonical ref does, lands
+        where ``VersionViews.locate`` reads it in ``ref.view``, through views opened for
+        it (``VersionFrame``); a raw ref names a node of the ``file_map`` tree
+        (``RawFrame``). ``ref.repo_path`` is used only in messages.
+
+        A frame's ``views`` (or a ``RawFrame``'s ``provider``) is tracked until the
+        repository closes; a caller done with it earlier passes it to ``release``.
 
         Returns:
             The frame the ref reached.
 
         Raises:
-            NotFoundError: A segment matches nothing, or no node matches a
-                canonical/raw ref.
-            InvalidArgumentError: A segment matches ambiguously, or a
-                canonical ref is malformed.
+            NotFoundError: A catalog, workload or version segment matches nothing, or no
+                node matches a raw ref.
+            InvalidArgumentError: A segment matches ambiguously, a canonical ref is
+                malformed, or ``ref.view`` is an ``ObjectIndexView`` and the ref is
+                a raw one or its version not a SaaS version's.
             KeyRequiredError: The ref goes below a catalog of an encrypted
                 repository and no key was supplied.
             KeyMismatchError: As above, but the last key supplied was rejected.
-            ValueError: The string is not a parseable ref.
         """
-        node_ref = NodeRef.coerce(ref)
         # Tree nodes carry layout.repo_root; a user-typed ref may not.
-        node_ref = dataclasses.replace(node_ref, repo_path=self.layout.repo_root)
+        node_ref = dataclasses.replace(ref, repo_path=self.layout.repo_root)
         kind = node_ref.kind
         if kind is RefKind.RAW:
+            if isinstance(node_ref.view, ObjectIndexView):
+                raise InvalidArgumentError("a raw ref is read as it is, never as an object index", ref=str(ref))
             provider = await self.file_map_tree()
-            return NodeFrame(provider, await self._find_or_release(provider, node_ref))
+            return RawFrame(provider, await self._find_or_release(provider, node_ref, ref))
         if kind is RefKind.CANONICAL:
             location = await _locate_canonical_ref(self, node_ref)
-            provider = await location.catalog.provider(location.version, raw=raw)
-            node = await self._find_or_release(provider, node_ref)
-            return NodeFrame(
-                provider, node, catalog=location.catalog, workload=location.workload, version=location.version
+            return await frame_in_version(
+                location.catalog, location.workload, location.version, node_ref, providers=self._providers
             )
         segments = node_ref.segments
         if not segments:
             return RootFrame()
-        catalogs_list = await self.catalogs()
-        try:
-            catalog = match_or_raise(segments[0], catalog_pairs(catalogs_list), catalogs_list, kind="backup source")
-        except NotFoundError as exc:
-            if hint := _sigil_hint(segments[0]):
-                raise NotFoundError(f"{exc.safe_message}{hint}", ref=exc.ref) from exc
-            raise
+        catalog = await self._catalog_named(segments[0])
         if len(segments) == 1:
             return CatalogFrame(catalog)
-        return await catalog.locate(segments[1:], raw=raw)
+        return await catalog.locate(ref)
 
-    async def _find_or_release(self, provider: ClosableUnitProvider, node_ref: NodeRef) -> Node:
+    async def _catalog_named(self, name: str) -> Catalog:
+        catalogs_list = await self.catalogs()
+        try:
+            return match_or_raise(name, catalog_pairs(catalogs_list), catalogs_list, kind="backup source")
+        except NotFoundError as exc:
+            if hint := _sigil_hint(name):
+                raise NotFoundError(f"{exc.safe_message}{hint}", ref=exc.ref) from exc
+            raise
+
+    async def _find_or_release(self, provider: ClosableUnitProvider, node_ref: NodeRef, given: NodeRef) -> Node:
         """``_find_or_raise``, releasing ``provider`` on failure: the caller
         never sees it, so it can't release it."""
         try:
-            return await _find_or_raise(provider, node_ref)
+            return await _find_or_raise(provider, node_ref, given)
         except BaseException as exc:
             await self._providers.release_after(exc, provider)
             raise
 
-    async def resolve(self, ref: str | NodeRef, *, raw: RawView | None = None) -> NodeFrame:
+    async def resolve(self, ref: NodeRef) -> Reached:
         """``locate``, but ``ref`` must reach a node: a human ref names at
-        least a catalog, workload and version. ``NodeFrame.unit()`` turns a
-        leaf into its ``RestorableUnit``.
-
-        Args:
-            ref: A ``NodeRef`` or its string form.
-            raw: Forwarded to ``Catalog.provider``.
+        least a catalog, workload and version. ``unit()`` turns a leaf into its
+        ``RestorableUnit``.
 
         Returns:
-            The ``NodeFrame`` the ref reached.
+            The node the ref reached, and what reads it.
 
         Raises:
-            NotFoundError: No node matches the ref.
-            InvalidArgumentError: A human ref stops above a version, a
-                canonical ref is malformed, or a segment matches ambiguously.
+            NotFoundError: No node matches the ref; when it names something in its
+                version's other view, the message says what
+                (``presentation.wording.other_view_message``).
+            InvalidArgumentError: A human ref stops above a version, a canonical ref is
+                malformed, a segment matches ambiguously, or ``ref.view`` does not
+                apply to it (as for ``locate``).
             KeyRequiredError: The ref goes below a catalog of an encrypted
                 repository and no key was supplied.
             KeyMismatchError: As above, but the last key supplied was rejected.
-            ValueError: The string is not a parseable ref.
         """
-        node_ref = NodeRef.coerce(ref)
-        if node_ref.kind is RefKind.HUMAN and len(node_ref.segments) < 3:
-            hint = _sigil_hint(node_ref.segments[0]) if node_ref.segments else ""
+        if ref.kind is RefKind.HUMAN and len(ref.segments) < 3:
+            hint = _sigil_hint(ref.segments[0]) if ref.segments else ""
             raise InvalidArgumentError(
                 "human ref must name at least a catalog, workload, and version "
-                f"(got {len(node_ref.segments)} {pluralize(len(node_ref.segments), 'segment')}): {node_ref}{hint}",
-                ref=str(node_ref),
+                f"(got {len(ref.segments)} {pluralize(len(ref.segments), 'segment')}): {ref}{hint}",
+                ref=str(ref),
             )
-        frame = await self.locate(node_ref, raw=raw)
-        assert isinstance(frame, NodeFrame)  # three human segments always reach a version's root
-        return frame
-
-    async def version_for_ref(self, ref: str | NodeRef) -> VersionLocation:
-        """Resolve a canonical ref's catalog/workload/version prefix, for a
-        caller that wants the version's provider rather than one node in it.
-
-        Args:
-            ref: A canonical ``NodeRef`` or its string form.
-
-        Returns:
-            Where the version is; its ``catalog``'s ``provider()`` opens it.
-
-        Raises:
-            NotFoundError: The ref names no such catalog or version.
-            InvalidArgumentError: The ref is malformed.
-            ValueError: The string is not a parseable ref.
-            KeyRequiredError: The ref goes below a catalog of an encrypted
-                repository and no key was supplied.
-            KeyMismatchError: As above, but the last key supplied was rejected.
-        """
-        return await _locate_canonical_ref(self, NodeRef.coerce(ref))
+        frame = await self.locate(ref)
+        match frame:
+            case RawFrame():
+                return frame
+            case VersionFrame(location=Located() as located):
+                return located
+            case VersionFrame(views=views, location=Elsewhere(match=match)):
+                error = NotFoundError(other_view_message(match), ref=str(match.found))
+            case VersionFrame(views=views, location=Missing(error=error)):
+                pass
+            case _:  # pragma: no cover - three human segments always reach a version
+                raise AssertionError(frame)
+        await self._providers.release_after(error, views)
+        raise error
 
     async def verify(
-        self,
-        level: VerifyLevel = VerifyLevel.QUICK,
-        *,
-        progress: ProgressCallback | None = None,
-        tuning: VerifyTuning | None = None,
+        self, options: VerifyOptions | None = None, *, progress: ProgressCallback | None = None
     ) -> list[Finding]:
         """Integrity check over every catalog, each distinct ``DedupRepo``
         once (a vault's catalogs share one). Opens every catalog first; at
         ``FULL`` level, catalogs over the same pool share one worker pool.
 
         Args:
-            level: How deep to check.
+            options: What to check and how (default ``VerifyOptions()``: the
+                repository's own data at ``QUICK`` level). The repository's
+                data is checked only when its ``scope`` has ``REPOSITORY``,
+                the guest file systems inside its disk versions only when it
+                has ``GUEST``.
             progress: Receives a ``Progress`` snapshot as checking advances.
-            tuning: How the check spreads its reads (default ``VerifyTuning()``).
 
         Returns:
             Every ``Finding`` from every catalog.
@@ -495,18 +527,27 @@ class Repository:
             KeyMismatchError: The last key supplied was rejected.
             StorageBackendError: A store call failed mid-check.
         """
+        options = options if options is not None else VerifyOptions()
+        level, scope, tuning = options.level, options.scope, options.tuning
         self._key_manager.require_verified()
         dedup_repos = [opened.dedup_repo for opened in await self._open_all_catalogs()]
         findings: list[Finding] = []
-        executor = shared_verify_executor(dedup_repos) if level is VerifyLevel.FULL and len(dedup_repos) > 1 else None
-        try:
+        if VerifyScope.REPOSITORY in scope:
+            shared = level is VerifyLevel.FULL and len(dedup_repos) > 1
+            executor = shared_verify_executor(dedup_repos) if shared else None
+            try:
+                for dedup_repo in dedup_repos:
+                    findings.extend(
+                        await verify_reachable(dedup_repo, level, progress=progress, executor=executor, tuning=tuning)
+                    )
+            finally:
+                if executor is not None:
+                    await executor.close()
+        if VerifyScope.GUEST in scope:
             for dedup_repo in dedup_repos:
                 findings.extend(
-                    await verify_reachable(dedup_repo, level, progress=progress, executor=executor, tuning=tuning)
+                    await verify_guests(dedup_repo, data=VerifyScope.GUEST_DATA in scope, progress=progress)
                 )
-        finally:
-            if executor is not None:
-                await executor.close()
         return findings
 
     async def _close(self) -> None:
@@ -526,8 +567,7 @@ class Repository:
         self._closed = True
         errors = await self._providers.close()
         # Settle in-flight fetches so none lands after the close loop.
-        opened_catalogs, resolve_errors = await self._open_catalogs.settle_all()
-        errors.extend(resolve_errors)
+        opened_catalogs = await self._open_catalogs.settle_all()
         errors.extend(await _close_opened_catalogs(opened_catalogs.values()))
         # Drop the closed DedupRepos from the cache.
         self._open_catalogs.invalidate()
@@ -535,10 +575,18 @@ class Repository:
             raise ExceptionGroup("closing the repository failed to close every tracked resource", errors)
 
 
-async def _find_or_raise(provider: UnitProvider, node_ref: NodeRef) -> Node:
+async def _find_or_raise(provider: UnitProvider, node_ref: NodeRef, given: NodeRef) -> Node:
+    """The node canonical or raw ``node_ref`` names; ``given`` is the ref as the caller
+    gave it, for the message.
+
+    Raises:
+        NotFoundError: It names none: the name the walk stops at, in the folder before it.
+    """
     node = await find_node(provider, node_ref)
     if node is None:
-        raise NotFoundError(f"no node in provider tree matches ref: {node_ref}", ref=str(node_ref))
+        extra = node_ref.extra_segments
+        _, depth = await deepest(provider, extra, human=False)
+        raise not_in_folder(given, len(node_ref.segments) - len(extra) + min(depth, len(extra) - 1))
     return node
 
 

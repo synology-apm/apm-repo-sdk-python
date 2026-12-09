@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from support.fakes import faithful_to
+from synology_apm_repo.sdk import Admit
 from synology_apm_repo.sdk.errors import NotFoundError
 from synology_apm_repo.sdk.storage.base import Entry, ObjectStore
 from synology_apm_repo.sdk.storage.dircache import DirCache
@@ -22,7 +23,7 @@ class _FakeStore:
     def __init__(self, entries: dict[str, list[str]]) -> None:
         self._entries = entries
 
-    async def read(self, path: str, offset: int = 0, length: int | None = None) -> bytes:
+    async def read(self, path: str, offset: int = 0, length: int | None = None, *, admit: Admit = Admit.CACHE) -> bytes:
         raise NotImplementedError
 
     async def size(self, path: str) -> int:

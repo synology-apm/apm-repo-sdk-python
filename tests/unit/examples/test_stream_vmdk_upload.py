@@ -7,12 +7,12 @@ import http.server
 import threading
 from collections.abc import Iterator
 from dataclasses import dataclass, field
-from types import ModuleType, SimpleNamespace
+from types import ModuleType
 from typing import Any
 
 import pytest
 
-from unit.examples.hypervisor_restore_fakes import ExtentContent
+from unit.examples.hypervisor_restore_fakes import ExtentContent, source_disk
 
 
 @dataclass
@@ -141,7 +141,7 @@ async def test_abort_before_any_write_does_nothing(ex: ModuleType) -> None:
 
 def _disk(ex: ModuleType) -> Any:
     content = ExtentContent(1 << 20, {4096: b"data" * 1000})
-    return ex.SourceDisk("d", SimpleNamespace(content=content), content.size)
+    return source_disk(ex, "d", content)
 
 
 @pytest.mark.parametrize("two_pass", [False, True])

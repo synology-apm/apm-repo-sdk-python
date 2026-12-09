@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from ..errors import ApmRepoError, NotFoundError
+from ..errors import ApmRepoError, Nature, NotFoundError
 
 
 class ProfileNotFoundError(NotFoundError):
@@ -15,6 +15,8 @@ class ProfileConfigCorruptError(ApmRepoError):
     ``schema_version``, unknown ``kind``, missing/malformed field). Not a
     ``DataCorruptError``: the file is local configuration, not repository
     data."""
+
+    nature = Nature.CORRUPT
 
 
 class ProfileFieldError(ValueError):
@@ -35,3 +37,5 @@ class ProfileSecretBackendUnavailableError(ApmRepoError):
     """No usable OS keyring backend can store or retrieve a profile's
     secret fields: ``keyring`` failed to import or resolved no real
     backend (e.g. headless Linux without Secret Service)."""
+
+    nature = Nature.IO

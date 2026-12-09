@@ -14,9 +14,11 @@ from pathlib import Path
 
 import pytest_asyncio
 
+from synology_apm_repo.sdk import BackupView
 from synology_apm_repo.sdk.api import Session
 from synology_apm_repo.sdk.dedup.export_sink import OffsetWriter
-from synology_apm_repo.sdk.dedup.local_file_sink import LocalFileSink
+from synology_apm_repo.sdk.dedup.local_file_sink import Destination, LocalFileSink
+from synology_apm_repo.sdk.export import ExportContext, ExportOptions, Holes
 from synology_apm_repo.sdk.storage.base import ObjectStore
 from synology_apm_repo.sdk.units.content.pcps_disk import VirtualDiskContentSource
 
@@ -57,8 +59,8 @@ async def _open_testuser_disk_0(
                 break
         assert catalog is not None and ps is not None
         [version] = (await catalog.versions(ps))[:1]
-        provider = await catalog.provider(version)
-        disks = await provider.children(provider.root())
+        provider = await (await catalog.open_version(version)).provider(BackupView())
+        disks = (await provider.children(provider.root())).nodes
         disk = next(d for d in disks if d.details.get("disk_uuid") == _DISK_UUID)
         unit = await provider.unit(disk)
         opened = unit.content
@@ -121,13 +123,14 @@ async def test_replayed_export_to_mechanism_lands_the_later_fragments_data_in_th
     frag_late = next(f for f in disk_0.fragments if f.start == 16384)
     span = 24576  # covers frag_early's own whole real extent, [0, 20480)
     dst = tmp_path / "overlap.bin"
-    sink = LocalFileSink(dst, staged=False)
-    await sink.open(span, sparse=False)
+    sink = LocalFileSink(dst, Destination.in_place())
+    await sink.open(span, holes=Holes.ZERO)
 
     early_view = frag_early.dedup_file.view(0, span)
-    await early_view.export_range(OffsetWriter(sink, 0), 0, early_view.size, sparse=False)
     late_view = frag_late.dedup_file.view(16384, 4096)
-    await late_view.export_range(OffsetWriter(sink, 16384), 0, late_view.size, sparse=False)
+    async with ExportContext(ExportOptions(holes=Holes.ZERO)) as ctx:
+        await early_view.export_range(OffsetWriter(sink, 0), 0, early_view.size, ctx)
+        await late_view.export_range(OffsetWriter(sink, 16384), 0, late_view.size, ctx)
     await sink.commit()
 
     result = dst.read_bytes()

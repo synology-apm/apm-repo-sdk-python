@@ -121,7 +121,7 @@ class SaasStream(AsyncClosing):
         """Close every SQLite connection this instance opened, including
         one still being opened when this is called; open none afterwards."""
         self._closed = True
-        sources, _errors = await self._sources.settle_all()
+        sources = await self._sources.settle_all()
         # No await before the clears (settle_all's contract).
         self._table_cache.invalidate()
         self._sources.invalidate()
@@ -208,9 +208,9 @@ class SaasStream(AsyncClosing):
 
     async def _fetch_candidate_middles(self, _key: None) -> list[str]:
         """The middle segments this stream's ``saas_obj`` ``file_map`` path
-        might use: the Copy form (the registered ``connection_id``) first,
-        then the Tiering form (the numeric ``connection_config_id``). Only
-        one resolves for a given stream, but which isn't known up front."""
+        might use: the registered ``connection_id`` first, then the numeric
+        ``connection_config_id``. Only one resolves for a given stream, but
+        which is not known up front."""
         conn_table = await Table.create(
             await self._repo.db("connection_config"), "connection_config", [Column("connection_id")]
         )

@@ -1,6 +1,7 @@
 """Session-wide setup for every test: a fixed local timezone, a Rich that
-sees no terminal and 80 columns, the hypothesis settings profiles, and the
-``pilot`` marker on every Textual ``Pilot`` test. Narrower fixtures live in
+sees no terminal and 80 columns, the SDK's disk cache in a temporary
+directory, the hypothesis settings profiles, and the ``pilot`` marker on
+every Textual ``Pilot`` test. Narrower fixtures live in
 the ``conftest.py`` of the directory that uses them."""
 
 from __future__ import annotations
@@ -44,6 +45,16 @@ class _FixedLocalDatetime(datetime):
         if tz is None:
             return super().fromtimestamp(t, _FIXED_TZ_OFFSET).replace(tzinfo=None)
         return super().fromtimestamp(t, tz)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _disk_cache_in_tmp(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
+    """Points the SDK's default disk cache directory at a temporary one for
+    the whole run, so a command opening a profile's store never writes into
+    the user's cache folder."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("SYNOLOGY_APM_REPO_DISK_CACHE_DIR", str(tmp_path_factory.mktemp("disk-cache")))
+        yield
 
 
 @pytest.fixture(scope="session", autouse=True)

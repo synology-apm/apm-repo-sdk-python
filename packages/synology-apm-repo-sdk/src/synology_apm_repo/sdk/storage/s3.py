@@ -19,6 +19,7 @@ from contextlib import AsyncExitStack, contextmanager
 from typing import TYPE_CHECKING, Any, override
 
 from .._util.closing import AsyncClosing
+from ..asynccache import Admit
 from ..errors import NotFoundError, PermissionDeniedError, StorageBackendError
 from .base import NETWORK_CONNECT_TIMEOUT, NETWORK_READ_TIMEOUT, Entry
 from .base import backend_key as _key
@@ -106,6 +107,11 @@ class S3StoreDescriptor:
         # client_kwargs carries the access keys.
         return f"S3StoreDescriptor(bucket={self.bucket!r}, client_kwargs=<redacted>)"
 
+    @property
+    def cache_identity(self) -> str:
+        """Its endpoint and bucket, which name its data in a ``DiskCache``."""
+        return f"s3 {self.client_kwargs.get('endpoint_url') or ''} {self.bucket}"
+
     def build(self) -> S3Store:
         return S3Store(self.bucket, **self.client_kwargs)
 
@@ -175,7 +181,7 @@ class S3Store(AsyncClosing):
             self._client = None
             await stack.aclose()
 
-    async def read(self, path: str, offset: int = 0, length: int | None = None) -> bytes:
+    async def read(self, path: str, offset: int = 0, length: int | None = None, *, admit: Admit = Admit.CACHE) -> bytes:
         from botocore.exceptions import ClientError
 
         if length is not None and length <= 0:
@@ -234,18 +240,22 @@ class S3Store(AsyncClosing):
 
     async def listdir(self, path: str) -> list[Entry]:
         """Immediate entries under ``path``, each object with its ``Size``
-        from the list responses; a common prefix has no size. An absent
+        and ``ETag`` from the list responses; a common prefix has no size. An absent
         prefix and an empty one are indistinguishable, so both return ``[]``
         rather than raising ``NotFoundError``."""
         client = await self._get_client()
         prefix = _key(path)
         list_prefix = as_list_prefix(prefix)
-        raw_entries: list[tuple[str, int | None]] = []
+        raw_entries: list[tuple[str, int | None, str | None]] = []
         paginator = client.get_paginator("list_objects_v2")
         with _mapped_errors(prefix):
             async for page in paginator.paginate(Bucket=self._bucket, Prefix=list_prefix, Delimiter="/"):
-                raw_entries.extend((common_prefix["Prefix"], None) for common_prefix in page.get("CommonPrefixes", []))
-                raw_entries.extend((obj["Key"], int(obj["Size"])) for obj in page.get("Contents", []))
+                raw_entries.extend(
+                    (common_prefix["Prefix"], None, None) for common_prefix in page.get("CommonPrefixes", [])
+                )
+                raw_entries.extend(
+                    (obj["Key"], int(obj["Size"]), obj.get("ETag") or None) for obj in page.get("Contents", [])
+                )
         return sorted_relative_entries(raw_entries, list_prefix)
 
 

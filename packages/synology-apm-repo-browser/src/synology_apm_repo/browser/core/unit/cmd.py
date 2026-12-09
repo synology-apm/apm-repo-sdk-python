@@ -5,45 +5,66 @@ from __future__ import annotations
 
 import dataclasses
 
-from synology_apm_repo.browser.core.keys import Epoch, ProviderHandle, RequestId
+from synology_apm_repo.browser.core.keys import Epoch, RequestId, ViewsHandle
 from synology_apm_repo.browser.core.notify import Notify as Notify
 from synology_apm_repo.browser.core.unit.model import UnitPurpose
-from synology_apm_repo.sdk import Node, NodeRef, RestorableUnit
+from synology_apm_repo.browser.core.unit.select import PreviewPlan
+from synology_apm_repo.sdk import Node, NodeRef, RestorableUnit, View
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class LoadRoot:
+    """The version's views (``VersionViews``) opened afresh, and its root in ``view``;
+    the views are held for the switches of view that follow."""
+
     epoch: Epoch
     request: RequestId
     invalidate: bool
-    force_raw: bool
+    view: View
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
-class CloseProvider:
-    """Releases a superseded or discarded provider, on an App-hosted
+class SwitchView:
+    """The root of ``view`` of the ``VersionViews`` held as ``views``, which reads nothing
+    again; with ``place``, landing where that node is in ``view``
+    (``ViewSwitch.counterpart``)."""
+
+    epoch: Epoch
+    request: RequestId
+    views: ViewsHandle
+    view: View
+    place: Node | None = None
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class CloseViews:
+    """Releases a superseded or discarded ``VersionViews``, on an App-hosted
     worker: a screen-hosted one would be cancelled mid-close when the
     screen unmounts."""
 
-    provider: ProviderHandle
+    views: ViewsHandle
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
-class LoadChildren:
+class LoadPage:
+    """The ``size`` page of ``node``'s children from ``offset`` (``sdk.children_page``),
+    read by what read ``node`` (``VersionViews.provider_for``)."""
+
     epoch: Epoch
     request: RequestId
-    provider: ProviderHandle
+    views: ViewsHandle
     node: Node
     offset: int
-    limit: int
+    size: int
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class LoadPreview:
     epoch: Epoch
     request: RequestId
-    provider: ProviderHandle
+    views: ViewsHandle
     node: Node
+    plan: PreviewPlan
     read_limit: int
 
 
@@ -51,7 +72,7 @@ class LoadPreview:
 class LoadListOverview:
     epoch: Epoch
     request: RequestId
-    provider: ProviderHandle
+    views: ViewsHandle
     node: Node
     item_cap: int
     read_limit: int
@@ -60,20 +81,30 @@ class LoadListOverview:
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class ResolveGoto:
-    """Finds ``target``'s chain from the root, with every step's complete
-    child list but the target's own."""
+    """Finds ``target``'s chain from the root of its view, with the ``page_size`` page of
+    each ancestor's children that holds the next step (``sdk.find_path_with_pages``)."""
 
     epoch: Epoch
     request: RequestId
-    provider: ProviderHandle
+    views: ViewsHandle
     target: NodeRef
+    page_size: int
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class LoadGuest:
+    """Where the guest systems mount the volumes of ``views`` (``VersionViews.guest``)."""
+
+    epoch: Epoch
+    request: RequestId
+    views: ViewsHandle
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class OpenUnit:
     epoch: Epoch
     request: RequestId
-    provider: ProviderHandle
+    views: ViewsHandle
     node: Node
     purpose: UnitPurpose
 
@@ -87,6 +118,24 @@ class ShowUnit:
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
+class OpenExport:
+    """Pushes the export dialog for ``node``, read through ``views``."""
+
+    views: ViewsHandle
+    node: Node
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class SizeFolder:
+    """Sums up what folder ``node`` holds below it (``sdk.du``)."""
+
+    epoch: Epoch
+    request: RequestId
+    views: ViewsHandle
+    node: Node
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
 class CancelDetailFetch:
     """Stops the detail pane's in-flight fetch, for a selection that starts
     none of its own (one that does supersedes it by running exclusively)."""
@@ -94,13 +143,17 @@ class CancelDetailFetch:
 
 UnitCmd = (
     LoadRoot
-    | CloseProvider
-    | LoadChildren
+    | SwitchView
+    | CloseViews
+    | LoadPage
     | LoadPreview
     | LoadListOverview
     | ResolveGoto
+    | LoadGuest
     | OpenUnit
     | ShowUnit
+    | OpenExport
+    | SizeFolder
     | CancelDetailFetch
     | Notify
 )

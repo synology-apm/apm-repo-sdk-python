@@ -7,125 +7,89 @@
 [![PyPI - synology-apm-repo-browser](https://img.shields.io/pypi/v/synology-apm-repo-browser?label=synology-apm-repo-browser)](https://pypi.org/project/synology-apm-repo-browser/)
 
 An offline, read-only reader for Synology ActiveProtect's dedup backup
-repository format (APV/Object-Storage) — it never talks to a running
-ActiveProtect service, only decodes the on-disk bytes of a copied-out
-repository. See [`ARCHITECTURE.md`](ARCHITECTURE.md) for the full picture.
+repository format (APV/Object-Storage). It never talks to a running
+ActiveProtect service; it decodes the on-disk bytes of a copied-out
+repository. Use it to browse a repository, verify it, or extract files, mail
+items and disk images from it. See [`ARCHITECTURE.md`](ARCHITECTURE.md) for
+the design.
 
-## Prerequisites
+| Distribution | What it is |
+|---|---|
+| `synology-apm-repo-cli` | A command-line browser, exporter and verifier. |
+| `synology-apm-repo-browser` | An interactive terminal UI (Textual) for the same tasks. |
+| `synology-apm-repo-sdk` | The async, fully typed Python library both are built on. |
 
-Pick whichever matches the install method you use below — you don't need both:
+## Requirements
 
-- `uv` — provisions Python automatically and powers the `uvx`/`uv tool`/`uv add` commands below; see the [installation instructions](https://docs.astral.sh/uv/getting-started/installation/) for macOS, Windows, and Linux
-- `pip` — usually bundled with your Python installation; see the [installation instructions](https://pip.pypa.io/en/stable/installation/) if you need to install it separately
-- Python 3.12 or later (provisioned automatically when using `uv`/`uvx`; required on your own interpreter for a plain `pip install`)
-
----
-
-## Browser (TUI)
-
-`synology-apm-repo-browser` is a Textual TUI for the same repositories —
-useful when you want to browse interactively instead of scripting against
-the CLI.
-
-### Install the Browser
-
-Run directly without installing:
-
-```bash
-uvx synology-apm-repo-browser --help
-```
-
-Or install with pip:
-
-```bash
-pip install synology-apm-repo-browser
-```
-
-### Browser Quick Start
-
-```bash
-synology-apm-repo-browser
-```
-
-Launches straight into a connect dialog — point it at a local repository
-path or a remote S3/Azure/SMB store, enter a decryption key if the repository
-is encrypted, then browse connections → workloads → versions → files. Press
-`c` to reconnect, `d` to toggle verbose mode, `?` for a full list of
-keys, `q` to quit.
-
-See [`packages/synology-apm-repo-browser/README.md`](packages/synology-apm-repo-browser/README.md)
-for the full flag list.
-
----
+- Python 3.12 or later. `uv` and `uvx` provision it for you; a plain
+  `pip install` needs it on your own interpreter.
+- One installer: [`uv`](https://docs.astral.sh/uv/getting-started/installation/)
+  (for `uvx`, `uv tool` and `uv add`) or
+  [`pip`](https://pip.pypa.io/en/stable/installation/) (usually bundled with
+  Python).
 
 ## CLI
 
-`synology-apm-repo-cli` browses and exports a repository from your terminal —
-`ls`/`tree`/`cat`/`export` against a `<path>#<segment>/<segment>/...` ref,
-plus `doctor`, `key`, `verify`, `dump`, and `profile`.
-
-### Install the CLI
-
-Run directly without installing:
+Run it without installing, or install it with pip:
 
 ```bash
 uvx synology-apm-repo-cli --help
-```
-
-Or install with pip:
-
-```bash
 pip install synology-apm-repo-cli
 ```
 
-### CLI Quick Start
+List a backup version:
 
 ```bash
 synology-apm-repo-cli ls "/path/to/repository#Test-Workload-01/my-vm/2026-08-07 09:00"
 ```
 
-### Full CLI Command Reference
+A VM, PC or PS version opens on the files in its volumes; add `--no-browse`
+to see its disk images instead. The commands are `ls`, `tree`, `find`, `du`,
+`cat`, `export`, `doctor`, `key`, `verify`, `dump` and `profile`.
+[`packages/synology-apm-repo-cli/README.md`](packages/synology-apm-repo-cli/README.md)
+has examples, the ref syntax and the exit status.
 
-See [`packages/synology-apm-repo-cli/README.md`](packages/synology-apm-repo-cli/README.md)
-for `tree`/`cat`/`export`/`verify` examples, the full command list, and each
-command's own `--help` options.
+## Browser (TUI)
 
----
+Run it without installing, or install it with pip:
 
-## Accessing repository data
+```bash
+uvx synology-apm-repo-browser
+pip install synology-apm-repo-browser
+```
 
-Point the CLI/browser at a local path to a copied-out repository — a
-directory containing `@ActiveProtectVault`. If that repository lives on a
-Synology NAS, you can hit a permissions error reading its files over SMB
-(mounted or connected to directly) even though the share itself is
-accessible — the ACL on `@ActiveProtectVault` itself is what's denying
-access.
+It opens a connect dialog. Point it at a local repository path or a remote
+S3/Azure/SMB store, and enter a decryption key if the repository is
+encrypted. Then browse connections → workloads → versions → files. Press `?`
+for every key, `q` to quit.
+[`packages/synology-apm-repo-browser/README.md`](packages/synology-apm-repo-browser/README.md)
+lists its keys and flags.
 
-**Fix**: enable "include inherited permissions" on `@ActiveProtectVault`
-itself, applied to the folder, its sub-folders, and its files.
-
----
-
-## Developer Guide
-
-Building your own automation on top of the SDK, or contributing to this repository? Start here.
-
-### SDK
-
-`synology-apm-repo-sdk` is the async-native, fully typed Python interface
-that both the CLI and browser are built on.
-
-#### Install the SDK
+## SDK
 
 ```bash
 uv add synology-apm-repo-sdk        # inside a uv project
 pip install synology-apm-repo-sdk   # any other environment
 ```
 
-See [`packages/synology-apm-repo-sdk/README.md`](packages/synology-apm-repo-sdk/README.md)
-for a full usage example.
+[`packages/synology-apm-repo-sdk/README.md`](packages/synology-apm-repo-sdk/README.md)
+has a usage example. The full API reference is generated from the source with
+Sphinx and published at
+**https://synology-apm.github.io/apm-repo-sdk-python/**. To preview it
+locally, run `make docs` and open `docs/_build/html/index.html`.
 
-### Install From Source (Contributing)
+## Accessing repository data
+
+Point the CLI or browser at a copied-out repository: a directory containing
+`@ActiveProtectVault`.
+
+If that repository is on a Synology NAS, reading its files over SMB (mounted,
+or connected to directly) can fail with a permissions error even though the
+share itself is accessible. The ACL on `@ActiveProtectVault` denies the
+access. To fix it, enable "include inherited permissions" on
+`@ActiveProtectVault`, applied to the folder, its sub-folders and its files.
+
+## Building from source
 
 ```bash
 git clone https://github.com/synology-apm/apm-repo-sdk-python.git
@@ -139,40 +103,25 @@ uv run synology-apm-repo-cli --help
 uv run synology-apm-repo-browser
 ```
 
-See [`CLAUDE.md`](CLAUDE.md) for the development guide and
-[`CONTRIBUTING.md`](CONTRIBUTING.md) for the full pre-commit gate and
-sample-data conventions; see [`tests/CLAUDE.md`](tests/CLAUDE.md) for how
-the test suite is organized and how it replays its recorded fixtures.
+[`CONTRIBUTING.md`](CONTRIBUTING.md) covers the pre-commit gate, CI and the
+commit convention.
 
-### API Reference
+## Documentation index
 
-The full SDK API reference (every public class, method, and type signature)
-is generated from source with Sphinx and published at:
-
-**https://synology-apm.github.io/apm-repo-sdk-python/**
-
-To build it locally instead (e.g. to preview docstring changes):
-
-```bash
-make docs
-```
-
-Then open `docs/_build/html/index.html` in your browser.
-
----
-
-## Documentation Index
-
-| Document | Description |
-|----------|-------------|
-| [`ARCHITECTURE.md`](ARCHITECTURE.md) | The layering contract (Codec/Storage/Dedup/Catalog/Content/Unit/Repository), packaging/distribution shape, async-native design, presentation principles |
-| [`FORMAT-SPEC.md`](FORMAT-SPEC.md) | The on-disk format specification this project decodes |
-| [`CONTRIBUTING.md`](CONTRIBUTING.md) | Commit message convention, sample-data handling, debugging a backend's logging, the pre-commit gate and CI, the release/publish channel |
+| Document | Covers |
+|----------|--------|
+| [`ARCHITECTURE.md`](ARCHITECTURE.md) | The design: layers (Codec/Storage/Dedup/Catalog/Content/Unit/Repository), packaging, async model, presentation rules, limits |
+| [`FORMAT-SPEC.md`](FORMAT-SPEC.md) | The on-disk repository format this project decodes |
+| [`CONTRIBUTING.md`](CONTRIBUTING.md) | Commit convention, sample data, debugging a backend's logging, the pre-commit gate and CI, releases |
+| [`CLAUDE.md`](CLAUDE.md) | Development guide: code conventions, the post-change checklist, and the map of developer documents |
+| [`tests/CLAUDE.md`](tests/CLAUDE.md) | Testing conventions: synthetic vs replayed tests, fixture recording and replay |
 | [`packages/synology-apm-repo-sdk/README.md`](packages/synology-apm-repo-sdk/README.md) | SDK install and usage example |
-| [`packages/synology-apm-repo-cli/README.md`](packages/synology-apm-repo-cli/README.md) | CLI install and full command list |
-| [`packages/synology-apm-repo-browser/README.md`](packages/synology-apm-repo-browser/README.md) | Browser (TUI) install, usage, and flags |
-| [`examples/hypervisor-restore/`](examples/hypervisor-restore/README.md) | Examples: restore the disks of a VM, PC or PS version into a new VMware vSphere, Proxmox VE, Nutanix AHV or QEMU VM, through a `BufferedExportSink` that uploads a streamOptimized VMDK as it exports (vSphere, Proxmox VE) or a custom `RandomAccessExportSink` over iSCSI (AHV) |
-| [`examples/export_disk_to_zip.py`](examples/export_disk_to_zip.py) | Example: export the disks of a VM, PC or PS version into one zip file, compressed on the fly, through a `BufferedExportSink` (a destination that takes bytes in order only) |
-| [API Reference](https://synology-apm.github.io/apm-repo-sdk-python/) | Full SDK API reference — every public class, method, and type signature (Sphinx, hosted on GitHub Pages) |
-| [`tests/CLAUDE.md`](tests/CLAUDE.md) | Testing conventions: synthetic vs real-data-replay tests, fixture recording/replay mechanisms |
-| [`CLAUDE.md`](CLAUDE.md) | Development guide — code conventions and the Post-change Checklist |
+| [`packages/synology-apm-repo-cli/README.md`](packages/synology-apm-repo-cli/README.md) | CLI install, commands and exit status |
+| [`packages/synology-apm-repo-browser/README.md`](packages/synology-apm-repo-browser/README.md) | Browser (TUI) install, keys and flags |
+| [API Reference](https://synology-apm.github.io/apm-repo-sdk-python/) | Every public SDK class, method and type (Sphinx, on GitHub Pages) |
+| [`examples/hypervisor-restore/`](examples/hypervisor-restore/README.md) | Restoring a VM, PC or PS version's disks into a new VMware vSphere, Proxmox VE, Nutanix AHV or QEMU VM |
+| [`examples/export_disk_to_zip.py`](examples/export_disk_to_zip.py) | Exporting a VM, PC or PS version's disks into one zip file, compressed on the fly, through a `BufferedExportSink` |
+
+## License
+
+Apache License 2.0; see [`LICENSE`](LICENSE).

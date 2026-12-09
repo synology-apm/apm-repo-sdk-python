@@ -10,13 +10,11 @@ from ..dedup.dedup_file import DedupFile
 from ..dedup.repository import DedupRepo
 from ..dedup.verify_checks import STALE_ROTATED_SUFFIX
 from ..dedup.verify_walk import CompositionExtent
-from ..errors import ApmRepoError, NotFoundError, StorageBackendError, UnsupportedDataFormatError
+from ..errors import ApmRepoError, DataMissingError, NotFoundError, StorageBackendError, UnsupportedDataFormatError
 from ..findings import Finding, Stage, Symptom
-from .base import UnitKind
 from .content.pcps_disk import VirtualDiskContentSource
 from .device import DeviceProvider
 from .fs import FsProvider
-from .resolve import all_children
 from .saas.stream import ResolvedSaasObj, SaasStreamCache
 
 
@@ -56,10 +54,11 @@ def unresolvable_finding(
 ) -> Finding:
     """A ``Stage.VERSION`` ``Finding`` for a catalog/workload/version that
     couldn't be enumerated or resolved, or a single disk/fragment's own
-    resolution failure. ``NotFoundError`` is ``Symptom.DATA_MISSING``,
-    explained by ``missing_suffix`` (by default, "possibly a stale/rotated
-    reference"); any other ``ApmRepoError`` is ``Symptom.CORRUPTION``."""
-    if isinstance(exc, NotFoundError):
+    resolution failure. ``NotFoundError`` and ``DataMissingError`` are
+    ``Symptom.DATA_MISSING``, explained by ``missing_suffix`` (by default,
+    "possibly a stale/rotated reference"); any other ``ApmRepoError`` is
+    ``Symptom.CORRUPTION``."""
+    if isinstance(exc, NotFoundError | DataMissingError):
         return Finding(Stage.VERSION, Symptom.DATA_MISSING, label, f"{exc} — {missing_suffix}", ref=ref)
     return Finding(Stage.VERSION, Symptom.CORRUPTION, label, str(exc), ref=ref)
 
@@ -68,24 +67,22 @@ async def _vm_extents(repo: DedupRepo, version: Version) -> tuple[list[Compositi
     extents: list[CompositionExtent] = []
     findings: list[Finding] = []
     async with await DeviceProvider.create(repo, version) as provider:
-        for device_node in await all_children(provider, provider.root()):
-            for object_node in await all_children(provider, device_node):
-                if object_node.kind is not UnitKind.DISK_IMAGE:
-                    continue  # a plain sidecar file, or a disk-fs "(filesystem)" sibling: no new dedup content
-                label = f"VM disk {object_node.name!r}"
-                try:
-                    unit = await provider.unit(object_node)
-                except UnsupportedDataFormatError:
-                    continue  # a data_format this SDK can't read yet (CBT chains): nothing to check
-                except StorageBackendError:
-                    raise
-                except ApmRepoError as exc:
-                    findings.append(unresolvable_finding(label, exc))
-                    continue
-                content = unit.content
-                if not isinstance(content, DedupFile) or content.size is None:
-                    continue
-                extents.append(CompositionExtent(content, 0, content.size, label))
+        # Its disk images; a plain sidecar file adds no dedup content.
+        for slot in await provider.disks():
+            label = f"VM disk {slot.node.name!r}"
+            try:
+                unit = await provider.unit(slot.node)
+            except UnsupportedDataFormatError:
+                continue  # a data_format this SDK does not read (CBT chains): nothing to check
+            except StorageBackendError:
+                raise
+            except ApmRepoError as exc:
+                findings.append(unresolvable_finding(label, exc))
+                continue
+            content = unit.content
+            if not isinstance(content, DedupFile) or content.size is None:
+                continue
+            extents.append(CompositionExtent(content, 0, content.size, label))
     return extents, findings
 
 
@@ -93,11 +90,10 @@ async def _pcps_extents(repo: DedupRepo, version: Version) -> tuple[list[Composi
     extents: list[CompositionExtent] = []
     findings: list[Finding] = []
     async with await DeviceProvider.create(repo, version) as provider:
-        for disk_node in await all_children(provider, provider.root()):
-            if disk_node.kind is not UnitKind.DISK_IMAGE:
-                continue  # a disk-fs sibling, or the never-resolved-fragments placeholder
+        for slot in await provider.disks():
+            disk_node = slot.node
             try:
-                unit = await provider.unit(disk_node)  # may raise NotFoundError -- every fragment unresolvable
+                unit = await provider.unit(disk_node)  # may raise DataMissingError -- every fragment unresolvable
             except StorageBackendError:
                 raise
             except ApmRepoError as exc:

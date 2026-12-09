@@ -15,7 +15,7 @@ from support.fakes import faithful_to
 from support.pilot import SDK_TIMEOUT, focus_widget, settle, step_until_pruned, wait_for_workers, wait_until
 from synology_apm_repo.browser.screens.key_dialog import KeyDialog
 from synology_apm_repo.sdk.api import KeyVerification, SetKeyResult
-from synology_apm_repo.sdk.errors import ApmRepoError
+from synology_apm_repo.sdk.errors import ApmRepoError, StorageBackendError
 
 
 @faithful_to(_sdk_api.Repository)
@@ -114,7 +114,7 @@ async def test_on_input_submitted_via_a_real_enter_keypress_verifies() -> None:
 
 async def test_partial_reopen_failure_notifies_but_still_dismisses_with_true(monkeypatch: pytest.MonkeyPatch) -> None:
     good_verification = KeyVerification(gcm_ok=True, vault_key=b"vault")
-    repo = _FakeRepo(SetKeyResult(good_verification, (ApmRepoError("boom"),)))
+    repo = _FakeRepo(SetKeyResult(good_verification, (StorageBackendError("boom"),)))
     app = _FakeApp(repo)
     notifications: list[tuple[str, str]] = []
     async with app.run_test() as pilot:
@@ -139,7 +139,7 @@ async def test_partial_reopen_failure_notifies_but_still_dismisses_with_true(mon
 
 
 async def test_set_key_error_shows_in_the_status_line() -> None:
-    repo = _FakeRepo(ApmRepoError("vault key not found"))
+    repo = _FakeRepo(StorageBackendError("vault key not found"))
     app = _FakeApp(repo)
     async with app.run_test() as pilot:
         screen = app.screen

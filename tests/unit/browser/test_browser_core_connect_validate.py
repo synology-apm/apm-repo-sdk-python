@@ -8,14 +8,18 @@ from pathlib import Path
 
 import pytest
 
-from synology_apm_repo.browser.core.connect.validate import ConnectValidationError, remote_config, validate_local
+from synology_apm_repo.browser.core.connect.validate import (
+    ConnectValidationError,
+    local_path,
+    remote_config,
+    validate_local,
+)
 from synology_apm_repo.browser.strings import (
     CONNECT_NO_BUCKET_WARNING,
     CONNECT_NO_CONTAINER_WARNING,
     CONNECT_NO_PATH_WARNING,
     CONNECT_NO_SERVER_WARNING,
     CONNECT_NO_SHARE_WARNING,
-    CONNECT_PATH_NOT_A_DIRECTORY_WARNING,
     CONNECT_SMB_INVALID_PORT_WARNING,
 )
 from synology_apm_repo.sdk.profiles import (
@@ -27,29 +31,27 @@ from synology_apm_repo.sdk.profiles import (
 )
 
 
-def test_validate_local_rejects_an_empty_path() -> None:
+@pytest.mark.parametrize("blank", ["", "   "])
+def test_validate_local_rejects_blank_text(blank: str) -> None:
     with pytest.raises(ConnectValidationError, match=CONNECT_NO_PATH_WARNING):
-        validate_local("")
+        validate_local(blank)
 
 
-def test_validate_local_rejects_a_path_that_is_not_a_directory(tmp_path: Path) -> None:
-    file_path = tmp_path / "not-a-dir.txt"
-    file_path.write_text("x")
-    with pytest.raises(ConnectValidationError, match=CONNECT_PATH_NOT_A_DIRECTORY_WARNING):
-        validate_local(str(file_path))
+def test_local_path_is_absolute_and_stripped(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.chdir(tmp_path)
+    assert local_path("  sub  ") == str(tmp_path / "sub")
+    assert local_path(" ") is None
 
 
-def test_validate_local_accepts_a_real_directory(tmp_path: Path) -> None:
-    assert validate_local(str(tmp_path)) == tmp_path
-
-
-def test_validate_local_expands_a_user_relative_path(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_local_path_expands_the_home_folder(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     # expanduser() reads HOME on POSIX and USERPROFILE on Windows.
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
-    home_child = tmp_path / "sub"
-    home_child.mkdir()
-    assert validate_local("~/sub") == home_child
+    assert validate_local("~/sub") == str(tmp_path / "sub")
+
+
+def test_local_path_does_not_check_that_the_folder_exists(tmp_path: Path) -> None:
+    assert local_path(str(tmp_path / "missing")) == str(tmp_path / "missing")
 
 
 @pytest.mark.parametrize(

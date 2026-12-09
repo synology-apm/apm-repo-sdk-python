@@ -54,7 +54,7 @@ class TestCompositionHeader:
             parse_composition_header(bytes(data))
 
     def test_unsupported_major_raises(self) -> None:
-        data = composition_header_bytes(major=0)  # major=0 is an obsolete, no-longer-supported composition format
+        data = composition_header_bytes(major=0)  # major 0 is not supported
         with pytest.raises(UnsupportedVersionError, match="composition major"):
             parse_composition_header(data)
 

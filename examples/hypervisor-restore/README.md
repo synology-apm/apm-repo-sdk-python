@@ -2,8 +2,15 @@
 
 Python scripts that restore the disks of one VM, PC or PS backup version
 into a new VM. Each reads the backup with the SDK and writes the disks into
-the hypervisor's storage itself (a full restore); a disk's unused blocks
-are never sent.
+the hypervisor's storage itself (a full restore). By default
+(`--unused omit`) only the blocks the guest's file systems use are read and
+sent: the guest's deleted files, and the page file, hibernation file and
+shadow-copy area, are not restored and read as zeros in the new VM.
+`--unused keep` restores every block as backed up. A disk whose file systems
+cannot be interpreted is restored whole, with a warning. `--holes` says how
+what holds no data is written: `leave` (the default) leaves it unwritten
+where the target reads it as zeros, `zero` writes zeros there; on a target
+that already reads as zeros (a preallocated disk) the two write the same.
 
 | Script | Hypervisor | How a disk gets there |
 |---|---|---|
@@ -13,8 +20,11 @@ are never sent.
 | `restore_to_qemu.py` | QEMU on this host | exported into a sparse raw file, or converted to qcow2 |
 
 Each script's docstring lists its steps, caveats, requirements and an
-example; `--help` lists its options, and `--dry-run` lists the disks and
-the firmware without touching a hypervisor. The password comes from
+example; `--help` lists its options, and `--dry-run` lists the disks, the
+guest OS and the firmware without touching a hypervisor. The guest OS and
+the firmware come from the disks (the SDK's `VersionViews.guest()`): the
+firmware they boot under (UEFI when a disk holds an EFI system partition),
+and, for vSphere and Proxmox VE, the VM's OS type; `--firmware`, `--guest-id` and `--ostype` override them. The password comes from
 `VSPHERE_PASSWORD`, `PVE_PASSWORD` or `NTNX_PASSWORD`, else a prompt. A
 failed or interrupted run (Ctrl-C, SIGTERM) removes what it created.
 

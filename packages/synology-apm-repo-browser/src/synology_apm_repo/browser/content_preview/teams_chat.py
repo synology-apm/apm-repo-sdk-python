@@ -208,7 +208,7 @@ def _join_keeping_the_newest(blocks: list[str]) -> tuple[str, bool]:
 def render_teams_chat_preview(data: bytes) -> str:
     """A Teams/Chat channel or chat's exported HTML page as transcript
     text. Truncation drops the oldest blocks, matching
-    ``prefers_recent_content``'s read from the end."""
+    its ``PreviewPlan``'s read from the end."""
     trimmed, dropped_label = _drop_trailing_unterminated_tag(data)
     parser = _ChannelTranscriptParser()
     parser.feed(trimmed.decode("utf-8", errors="replace"))

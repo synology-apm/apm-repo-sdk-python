@@ -39,6 +39,7 @@ $RECYCLE.BIN/
 
 # This repository
 /build/
+/packages/*/build/
 /dist/
 .hypothesis/
 .coverage

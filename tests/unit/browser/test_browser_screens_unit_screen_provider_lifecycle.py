@@ -1,13 +1,10 @@
-"""Unit tests for ``UnitScreen`` closing the provider it discards: on
-``on_unmount`` (navigating away) and on a ``RootRequested`` reset
-(refresh/verbose toggle). An unclosed provider leaks its
-``SqliteSource``/``aiosqlite`` connection and background thread for the
-rest of the session.
+"""Unit tests for ``UnitScreen`` closing the version views it discards
+(``CloseViews``): on ``on_unmount`` (navigating away) and on a
+``RootRequested`` reset (refresh/verbose toggle).
 
 Also covers ``core/unit/update.py``'s ``RootLoaded`` stale-epoch check: a
-fetch superseded by a reset while in flight closes its provider instead of
-publishing it, since cancellation only lands at the worker's next
-``await``.
+fetch superseded by a reset while in flight closes its views instead of
+publishing them.
 """
 
 from __future__ import annotations
@@ -25,31 +22,34 @@ import synology_apm_repo.sdk.api as _sdk_api
 from support.fakes import faithful_to
 from support.model_factories import make_version
 from support.pilot import SDK_TIMEOUT, step_until_pruned, wait_for_workers, wait_until
+from support.refs import browse_ref
 from synology_apm_repo.browser.core.unit.msg import RootRequested
 from synology_apm_repo.browser.screens.unit_screen import UnitScreen
-from synology_apm_repo.sdk.api import Catalog, RawView, Session, Version
+from synology_apm_repo.sdk import BrowseView, Page, VersionViews
+from synology_apm_repo.sdk.api import Catalog, Session, Version
 from synology_apm_repo.sdk.identifiers import (
     CatalogId,
 )
-from synology_apm_repo.sdk.units.base import ClosableUnitProvider, Node, UnitProvider
-from synology_apm_repo.sdk.units.node_ref import NodeRef
+from synology_apm_repo.sdk.units.base import Node
+from synology_apm_repo.sdk.units.unit_provider import ClosableUnitProvider, UnitProvider
 from unit.browser.screen_host_fakes import ScreenHostApp
+from unit.browser.unit_screen_fakes import FakeVersionViews
 
 
 @faithful_to(ClosableUnitProvider)
-class _ClosableProvider:
+class _ClosableProvider(ClosableUnitProvider):
     def __init__(self, name: str) -> None:
         self.name = name
         self.close_calls = 0
-        self._root = Node(ref=NodeRef("repo", ("root", name)), name=name, is_leaf=True)
+        self._root = Node(ref=browse_ref("repo", "root", name), name=name, is_leaf=True)
 
     def root(self) -> Node:
         return self._root
 
-    async def children(self, node: Node, offset: int = 0, limit: int | None = None) -> list[Node]:
-        return []
+    async def children(self, node: Node, offset: int = 0, limit: int | None = None) -> Page:
+        return Page([])
 
-    async def unit(self, node: Node) -> Any:  # pragma: no cover - never exercised here
+    async def _open(self, node: Node) -> Any:  # pragma: no cover - never exercised here
         raise NotImplementedError
 
     async def close(self) -> None:
@@ -65,7 +65,7 @@ class _ClosableProvider:
 @faithful_to(_sdk_api.Catalog)
 class _FakeCatalog:
     """Stands in for ``api.Catalog``, returning a fresh ``_ClosableProvider``
-    per ``provider()`` call (``unit_screen_fakes.py``'s reuses one) so each
+    per ``open_version()`` call (``unit_screen_fakes.py``'s reuses one) so each
     can be checked for its own close."""
 
     def __init__(self) -> None:
@@ -75,10 +75,10 @@ class _FakeCatalog:
     def catalog_id(self) -> CatalogId:
         return CatalogId("catalog-1")
 
-    async def provider(self, version: Version, *, raw: RawView | None = None) -> _ClosableProvider:
+    async def open_version(self, version: Version) -> VersionViews:
         provider = _ClosableProvider(f"provider-{len(self.provided)}")
         self.provided.append(provider)
-        return provider
+        return FakeVersionViews(provider)
 
 
 @faithful_to(ClosableUnitProvider)
@@ -110,15 +110,15 @@ class _ThreadedCatalog:
     def catalog_id(self) -> CatalogId:
         return CatalogId("catalog-1")
 
-    async def provider(self, version: Version, *, raw: RawView | None = None) -> _ThreadedProvider:
+    async def open_version(self, version: Version) -> VersionViews:
         provider = _ThreadedProvider(f"provider-{len(self.provided)}")
         self.provided.append(provider)
-        return provider
+        return FakeVersionViews(provider)
 
 
 @faithful_to(Catalog)
 class _GatedCatalog:
-    """``_FakeCatalog`` whose first ``provider()`` call blocks on ``gate``, so
+    """``_FakeCatalog`` whose first ``open_version()`` call blocks on ``gate``, so
     a test can reset (``RootRequested``) while that fetch is in flight."""
 
     def __init__(self) -> None:
@@ -130,13 +130,13 @@ class _GatedCatalog:
     def catalog_id(self) -> CatalogId:
         return CatalogId("catalog-1")
 
-    async def provider(self, version: Version, *, raw: RawView | None = None) -> _ClosableProvider:
+    async def open_version(self, version: Version) -> VersionViews:
         if not self.gated_once:
             self.gated_once = True
             await self.gate.wait()
         provider = _ClosableProvider(f"provider-{len(self.provided)}")
         self.provided.append(provider)
-        return provider
+        return FakeVersionViews(provider)
 
 
 @faithful_to(_sdk_api.Repository)
@@ -147,9 +147,8 @@ class _FakeRepo:
     async def invalidate_caches(self, *names: str) -> None:
         pass
 
-    async def release_provider(self, provider: object) -> None:
-        if isinstance(provider, ClosableUnitProvider):
-            await provider.close()
+    async def release(self, owner: ClosableUnitProvider | VersionViews) -> None:
+        await owner.close()
 
 
 class _FakeApp(ScreenHostApp):
@@ -238,14 +237,14 @@ async def test_a_superseded_in_flight_load_root_closes_its_own_provider_instead_
     async with app.run_test() as pilot:
         screen = app.screen
         assert isinstance(screen, UnitScreen)
-        # The mount's root fetch is now blocked inside catalog.provider().
+        # The mount's root fetch is now blocked inside catalog.open_version().
         await wait_until(pilot, lambda: catalog.gated_once)
 
         # A reset while that fetch is in flight bumps the epoch; its own
         # (ungated) fetch resolves immediately.
-        screen.store.dispatch(RootRequested(invalidate=False, force_raw=False))
+        screen.store.dispatch(RootRequested(invalidate=False))
         await wait_until(pilot, lambda: len(catalog.provided) == 1)
-        assert screen.store.model.provider is not None  # the reset's provider is published
+        assert screen.store.model.views is not None  # the reset's views are published
 
         # Release the original, now-superseded fetch.
         catalog.gate.set()
@@ -254,9 +253,11 @@ async def test_a_superseded_in_flight_load_root_closes_its_own_provider_instead_
         await wait_until(pilot, lambda: stale_provider.close_calls > 0)
 
         assert stale_provider.close_calls == 1
-        current = screen.store.model.provider
+        current = screen.store.model.views
         assert current is not None
-        assert screen.app_state.resources.provider(current) is catalog.provided[0]
+        views = screen.app_state.resources.views(current)
+        assert views is not None
+        assert await views.provider(BrowseView()) is catalog.provided[0]
 
 
 async def test_repeated_refreshes_never_accumulate_live_provider_threads() -> None:
@@ -290,7 +291,7 @@ def _non_executor_thread_count() -> int:
 
 
 @faithful_to(UnitProvider)
-class _SlowToCancelChildrenProvider:
+class _SlowToCancelChildrenProvider(UnitProvider):
     """A provider whose ``children()`` blocks on ``children_gate`` and, once
     cancelled, blocks again in ``finally`` on ``cleanup_gate``. A plain
     gated ``await`` finishes the instant it's cancelled, which would make
@@ -298,7 +299,7 @@ class _SlowToCancelChildrenProvider:
     ``cleanup_started`` makes the in-between state observable."""
 
     def __init__(self) -> None:
-        self._root = Node(ref=NodeRef("repo", ("root",)), name="root", is_leaf=False)
+        self._root = Node(ref=browse_ref("repo", "root"), name="root", is_leaf=False)
         self.children_gate = asyncio.Event()
         self.cleanup_started = asyncio.Event()
         self.cleanup_gate = asyncio.Event()
@@ -307,32 +308,32 @@ class _SlowToCancelChildrenProvider:
     def root(self) -> Node:
         return self._root
 
-    async def children(self, node: Node, offset: int = 0, limit: int | None = None) -> list[Node]:
+    async def children(self, node: Node, offset: int = 0, limit: int | None = None) -> Page:
         self.children_calls += 1
         try:
             await self.children_gate.wait()
         finally:
             self.cleanup_started.set()
             await self.cleanup_gate.wait()
-        return []  # pragma: no cover - this test only ever cancels the fetch, never releases the gate
+        return Page([])  # pragma: no cover - this test only ever cancels the fetch, never releases the gate
 
-    async def unit(self, node: Node) -> Any:  # pragma: no cover - never exercised here
+    async def _open(self, node: Node) -> Any:  # pragma: no cover - never exercised here
         raise NotImplementedError
 
 
 async def test_refresh_drains_an_in_flight_children_fetch_before_dispatching_root_requested(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """``action_refresh`` drains an in-flight ``LoadChildren`` fetch before
-    dispatching ``RootRequested``, whose ``CloseProvider`` would close the
+    """``action_refresh`` drains an in-flight ``LoadPage`` fetch before
+    dispatching ``RootRequested``, whose ``CloseViews`` would close the
     provider that fetch is still reading through."""
     provider = _SlowToCancelChildrenProvider()
 
-    async def _provider(version: Version, *, raw: RawView | None = None) -> _SlowToCancelChildrenProvider:
-        return provider
+    async def _open_version(version: Version) -> VersionViews:
+        return FakeVersionViews(provider)
 
     catalog = _FakeCatalog()
-    monkeypatch.setattr(catalog, "provider", _provider)
+    monkeypatch.setattr(catalog, "open_version", _open_version)
     app = _FakeApp(make_version(), _FakeRepo(catalog))
     async with app.run_test() as pilot:
         screen = app.screen

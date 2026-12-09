@@ -40,16 +40,16 @@ repository formats.
    api/synology_apm_repo.sdk.api.provider_registry
    api/synology_apm_repo.sdk.api.catalog
    api/synology_apm_repo.sdk.api.export
+   api/synology_apm_repo.sdk.api.export_item
    api/synology_apm_repo.sdk.api.export_tree
-   api/synology_apm_repo.sdk.api.export_paths
    api/synology_apm_repo.sdk.api.session
    api/synology_apm_repo.sdk.diagnostics
    api/synology_apm_repo.sdk.catalog.connection
    api/synology_apm_repo.sdk.catalog.workload
    api/synology_apm_repo.sdk.catalog.version
-   api/synology_apm_repo.sdk.catalog.workload_config
    api/synology_apm_repo.sdk.errors
    api/synology_apm_repo.sdk.identifiers
+   api/synology_apm_repo.sdk.names
    api/synology_apm_repo.sdk.findings
    api/synology_apm_repo.sdk.asynccache
    api/synology_apm_repo.sdk.cachemanager
@@ -68,6 +68,7 @@ repository formats.
    api/synology_apm_repo.sdk.dedup.pool
    api/synology_apm_repo.sdk.dedup.pool_descriptor
    api/synology_apm_repo.sdk.dedup.export_scheduler
+   api/synology_apm_repo.sdk.dedup.range_export
    api/synology_apm_repo.sdk.dedup.export_workers
    api/synology_apm_repo.sdk.dedup.export_sink
    api/synology_apm_repo.sdk.dedup.buffered_export_sink
@@ -111,10 +112,12 @@ repository formats.
    api/synology_apm_repo.sdk.storage.layout
    api/synology_apm_repo.sdk.storage.sqlite
    api/synology_apm_repo.sdk.storage.sqlite_source
+   api/synology_apm_repo.sdk.storage.meta_file
    api/synology_apm_repo.sdk.storage.disk_space
    api/synology_apm_repo.sdk.storage.table
    api/synology_apm_repo.sdk.storage.generations
    api/synology_apm_repo.sdk.storage.recording
+   api/synology_apm_repo.sdk.storage.block_cache
    api/synology_apm_repo.sdk.storage.dircache
    api/synology_apm_repo.sdk.storage.seqid
 
@@ -123,27 +126,36 @@ repository formats.
    :caption: Restorable units
 
    api/synology_apm_repo.sdk.units.base
+   api/synology_apm_repo.sdk.units.unit_provider
    api/synology_apm_repo.sdk.units.provider_kit
    api/synology_apm_repo.sdk.units.dispatch
    api/synology_apm_repo.sdk.units.fs
    api/synology_apm_repo.sdk.units.device
    api/synology_apm_repo.sdk.units.device_pcps
-   api/synology_apm_repo.sdk.units.device_disk_fs
+   api/synology_apm_repo.sdk.units.volumes
+   api/synology_apm_repo.sdk.units.volumes_tree
+   api/synology_apm_repo.sdk.units.disk_read
+   api/synology_apm_repo.sdk.units.tree_query
    api/synology_apm_repo.sdk.units.device_handles
+   api/synology_apm_repo.sdk.units.views
+   api/synology_apm_repo.sdk.units.version_views
    api/synology_apm_repo.sdk.units.node_ref
+   api/synology_apm_repo.sdk.units.other_view
+   api/synology_apm_repo.sdk.units.pages
    api/synology_apm_repo.sdk.units.resolve
    api/synology_apm_repo.sdk.units.file_map_tree
    api/synology_apm_repo.sdk.units.verify_reachable
    api/synology_apm_repo.sdk.units.verify_extents
+   api/synology_apm_repo.sdk.units.verify_guest
 
 .. toctree::
    :maxdepth: 2
    :caption: Content Layer (units/content/)
 
-   api/synology_apm_repo.sdk.units.content.disk_fs
+   api/synology_apm_repo.sdk.units.content.guestfs
    api/synology_apm_repo.sdk.units.content.local_file
+   api/synology_apm_repo.sdk.units.content.used_ranges
    api/synology_apm_repo.sdk.units.content.pcps_disk
-   api/synology_apm_repo.sdk.units.content.readahead
    api/synology_apm_repo.sdk.units.content.saas_artifact
    api/synology_apm_repo.sdk.units.content.saas_mail
    api/synology_apm_repo.sdk.units.content.saas_calendar
@@ -188,6 +200,7 @@ repository formats.
    api/synology_apm_repo.sdk.presentation.progress
    api/synology_apm_repo.sdk.presentation.markup
    api/synology_apm_repo.sdk.presentation.icons
+   api/synology_apm_repo.sdk.presentation.wording
    api/synology_apm_repo.sdk.presentation.logging_setup
    api/synology_apm_repo.sdk.presentation.export_target
    api/synology_apm_repo.sdk.presentation.export_report

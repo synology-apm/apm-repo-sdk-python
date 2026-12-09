@@ -16,7 +16,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 import pytest
 
 from synology_apm_repo.sdk.catalog.connection import connections
-from synology_apm_repo.sdk.catalog.version import versions
+from synology_apm_repo.sdk.catalog.version import version_count, versions
 from synology_apm_repo.sdk.catalog.workload import workloads
 from synology_apm_repo.sdk.dedup.repository import DedupRepo
 from synology_apm_repo.sdk.storage.base import ObjectStore
@@ -50,8 +50,8 @@ async def test_replayed_exactly_two_top_level_connections(repo: DedupRepo) -> No
 
 async def test_replayed_total_workload_and_version_counts_match_vault_plain(repo: DedupRepo) -> None:
     conns = await connections(repo)
-    assert sum(c.workload_count for c in conns) == 25
-    assert sum(c.version_count for c in conns) == 109
+    assert sum([len(await workloads(repo, c)) for c in conns]) == 25
+    assert sum([await version_count(repo, c.connection_config_id) for c in conns]) == 109
 
 
 async def test_replayed_device_workload_types_and_subtitles(repo: DedupRepo) -> None:

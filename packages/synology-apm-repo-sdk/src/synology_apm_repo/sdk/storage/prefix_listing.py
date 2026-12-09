@@ -16,12 +16,16 @@ def as_list_prefix(key: str) -> str:
     return f"{key}/" if key else ""
 
 
-def sorted_relative_entries(raw_entries: Iterable[tuple[str, int | None]], list_prefix: str) -> list[Entry]:
-    """``(full key, size)`` pairs sharing ``list_prefix`` (already
+def sorted_relative_entries(raw_entries: Iterable[tuple[str, int | None, str | None]], list_prefix: str) -> list[Entry]:
+    """``(full key, size, version)`` triples sharing ``list_prefix`` (already
     delimiter-grouped) reduced to ``listdir()``'s form: ``list_prefix`` and
     any trailing ``"/"`` trimmed, the prefix marker itself dropped, sorted by
-    name, each keeping the size it was listed with."""
-    trimmed = (Entry(name.removeprefix(list_prefix).rstrip("/"), size) for name, size in raw_entries)
+    name, each keeping the size and version it was listed with; a key ending
+    in ``"/"`` (a common prefix) is a directory."""
+    trimmed = (
+        Entry(name.removeprefix(list_prefix).rstrip("/"), size, is_dir=name.endswith("/"), version=version)
+        for name, size, version in raw_entries
+    )
     return sorted((entry for entry in trimmed if entry.name), key=lambda entry: entry.name)
 
 

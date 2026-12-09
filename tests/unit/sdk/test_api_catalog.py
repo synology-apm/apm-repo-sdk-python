@@ -1,6 +1,6 @@
-"""Unit tests for ``api.Catalog``: ``provider()``'s dispatch, the
+"""Unit tests for ``api.Catalog``: the dispatch of ``open_version()``'s providers, the
 ``workloads()``/``versions()``/``verify()`` key gate, delegation of
-``workloads``/``versions``/``provider``/``verify``, and ``info``.
+``workloads``/``versions``/``open_version``/``verify``, and ``info``.
 ``Repository.catalogs()``/``catalog_by_id()``'s own open/exception posture is
 covered in ``test_api_repository.py``. Collaborators are faked at the module
 boundary (the names ``api.repository``/``api.catalog`` imported);
@@ -21,6 +21,7 @@ from synology_apm_repo.sdk.catalog.version import VersionMeta
 from synology_apm_repo.sdk.dedup.keys import KeyVerification
 from synology_apm_repo.sdk.errors import KeyMismatchError, KeyRequiredError
 from synology_apm_repo.sdk.findings import Finding, Stage, Symptom
+from synology_apm_repo.sdk.units import version_views as version_views_module
 from synology_apm_repo.sdk.units.saas.raw_object import RawObjectProvider
 from unit.sdk.api_fakes import (
     FakeDedupRepo,
@@ -36,11 +37,11 @@ from unit.sdk.api_fakes import (
 )
 
 
-async def test_provider_routes_device_fs_target_types_to_provider_for(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_an_fs_version_reads_through_provider_for(monkeypatch: pytest.MonkeyPatch) -> None:
     repo = api.Repository(as_object_store(FakeStore()), vault_repository_layout(), keys=None, key_verification=None)
     dedup_repo = as_dedup_repo(FakeDedupRepo(vault_layout()))
     catalog = repo_catalog(repo, dedup_repo)
-    version = make_version(workload_id=1, target_type="VM")
+    version = make_version(workload_id=1, target_type="FS")
     sentinel = object()
     calls: list[Any] = []
 
@@ -48,15 +49,15 @@ async def test_provider_routes_device_fs_target_types_to_provider_for(monkeypatc
         calls.append((r, v))
         return sentinel
 
-    monkeypatch.setattr(api_catalog, "provider_for", fake_provider_for)
+    monkeypatch.setattr(version_views_module, "provider_for", fake_provider_for)
 
-    result = await catalog.provider(version)
+    result = await (await catalog.open_version(version)).provider(api.BrowseView())
 
     assert result is sentinel
     assert calls == [(dedup_repo, version)]
 
 
-async def test_provider_routes_saas_target_type_via_workload_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_a_saas_version_reads_through_its_workloads_providers(monkeypatch: pytest.MonkeyPatch) -> None:
     repo = api.Repository(as_object_store(FakeStore()), vault_repository_layout(), keys=None, key_verification=None)
     dedup_repo = as_dedup_repo(FakeDedupRepo(vault_layout()))
     catalog = repo_catalog(repo, dedup_repo)
@@ -71,33 +72,33 @@ async def test_provider_routes_saas_target_type_via_workload_lookup(monkeypatch:
         captured.append((r, w, v))
         return sentinel
 
-    monkeypatch.setattr(api_catalog, "workload_by_id", async_returning(workload))
-    monkeypatch.setattr(api_catalog, "saas_provider_for", fake_saas_provider_for)
+    monkeypatch.setattr(version_views_module, "workload_by_id", async_returning(workload))
+    monkeypatch.setattr(version_views_module, "saas_provider_for", fake_saas_provider_for)
 
-    result = await catalog.provider(version)
+    result = await (await catalog.open_version(version)).provider(api.BrowseView())
 
     assert result is sentinel
     assert captured == [(dedup_repo, workload, version)]
 
 
-async def test_provider_falls_back_to_raw_when_workload_not_found(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_a_saas_version_falls_back_to_raw_when_its_workload_is_not_found(monkeypatch: pytest.MonkeyPatch) -> None:
     repo = api.Repository(as_object_store(FakeStore()), vault_repository_layout(), keys=None, key_verification=None)
     catalog = repo_catalog(repo, as_dedup_repo(FakeDedupRepo(vault_layout())))
     version = make_version(workload_id=999, target_type="M365")
     sentinel = object()
 
-    monkeypatch.setattr(api_catalog, "workload_by_id", async_returning(None))
+    monkeypatch.setattr(version_views_module, "workload_by_id", async_returning(None))
     monkeypatch.setattr(RawObjectProvider, "create", async_returning(sentinel))
 
-    result = await catalog.provider(version)
+    result = await (await catalog.open_version(version)).provider(api.BrowseView())
 
     assert result is sentinel
 
 
-async def test_provider_raw_view_skips_the_workload_lookup_and_saas_candidates_entirely(
+async def test_an_object_index_view_skips_the_workload_lookup_and_saas_candidates_entirely(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """For a non-device version, ``raw=RawView()`` goes straight to
+    """For a SaaS version, an ``ObjectIndexView`` goes straight to
     ``RawObjectProvider.create()`` even when ``saas_provider_for()`` would
     recognize it."""
     repo = api.Repository(as_object_store(FakeStore()), vault_repository_layout(), keys=None, key_verification=None)
@@ -116,36 +117,39 @@ async def test_provider_raw_view_skips_the_workload_lookup_and_saas_candidates_e
     captured: list[Any] = []
 
     async def fake_raw_object_provider_create(
-        r: object, v: object, saas_streams: object, *, object_db_id: object = None
+        r: object, v: object, saas_streams: object, *, view: object = None, shared: object = None
     ) -> object:
-        captured.append((r, v))
+        captured.append((r, v, view))
         return sentinel
 
-    monkeypatch.setattr(api_catalog, "workload_by_id", async_returning(workload))
-    monkeypatch.setattr(api_catalog, "saas_provider_for", fake_saas_provider_for)
+    monkeypatch.setattr(version_views_module, "workload_by_id", async_returning(workload))
+    monkeypatch.setattr(version_views_module, "saas_provider_for", fake_saas_provider_for)
     monkeypatch.setattr(RawObjectProvider, "create", fake_raw_object_provider_create)
 
-    result = await catalog.provider(version, raw=api.RawView())
+    result = await (await catalog.open_version(version)).provider(api.ObjectIndexView("obj-1"))
 
     assert result is sentinel
-    assert captured == [(dedup_repo, version)]
+    assert captured == [(dedup_repo, version, api.ObjectIndexView("obj-1"))]
     assert saas_called is False
 
 
-async def test_provider_raw_view_is_ignored_for_device_fs_target_types(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_a_versions_views_open_its_provider_once(monkeypatch: pytest.MonkeyPatch) -> None:
     repo = api.Repository(as_object_store(FakeStore()), vault_repository_layout(), keys=None, key_verification=None)
     catalog = repo_catalog(repo, as_dedup_repo(FakeDedupRepo(vault_layout())))
-    version = make_version(workload_id=1, target_type="VM")
+    version = make_version(workload_id=1, target_type="FS")
     sentinel = object()
+    calls: list[object] = []
 
     async def fake_provider_for(r: object, v: object) -> object:
+        calls.append(v)
         return sentinel
 
-    monkeypatch.setattr(api_catalog, "provider_for", fake_provider_for)
+    monkeypatch.setattr(version_views_module, "provider_for", fake_provider_for)
 
-    result = await catalog.provider(version, raw=api.RawView())
-
-    assert result is sentinel
+    views = await catalog.open_version(version)
+    assert await views.provider(api.BackupView()) is sentinel
+    assert await views.provider(api.BrowseView()) is sentinel
+    assert calls == [version]
 
 
 # -- workloads()/versions() key gate ------------------------------------------
@@ -271,7 +275,7 @@ async def test_catalog_versions_returns_the_raw_result_unfiltered(
     assert await catalog.versions(make_workload(workload_type="M365", sub_type="MAIL")) == raw
 
 
-async def test_catalog_provider_is_tracked_by_the_owning_repository(
+async def test_a_catalogs_version_views_are_tracked_by_the_owning_repository(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     repo = repo_with_fake_dedup(monkeypatch, FakeDedupRepo(vault_layout()), encrypted=False)
@@ -279,17 +283,10 @@ async def test_catalog_provider_is_tracked_by_the_owning_repository(
     (catalog,) = await repo.catalogs()
 
     version = make_version(workload_id=1, target_type="VM")
-    sentinel = object()
 
-    async def fake_provider_for(r: object, v: object) -> object:
-        return sentinel
+    views = await catalog.open_version(version)
 
-    monkeypatch.setattr(api_catalog, "provider_for", fake_provider_for)
-
-    result = await catalog.provider(version)
-
-    assert result is sentinel
-    assert list(repo._providers._providers.values()) == [sentinel]
+    assert list(repo._providers._providers.values()) == [views]
 
 
 async def test_catalog_verify_delegates_to_the_reachability_walk(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -310,10 +307,44 @@ async def test_catalog_verify_delegates_to_the_reachability_walk(monkeypatch: py
     monkeypatch.setattr(api_catalog, "verify_reachable", fake_verify_reachable)
     (catalog,) = await repo.catalogs()
 
-    result = await catalog.verify(api.VerifyLevel.QUICK, tuning=tuning)
+    result = await catalog.verify(api.VerifyOptions(api.VerifyLevel.QUICK, tuning=tuning))
 
     assert result == sentinel
     assert calls == [(fake_repo, api.VerifyLevel.QUICK, tuning)]
+
+
+@pytest.mark.parametrize(
+    ("scope", "reachable", "guests"),
+    [
+        (api.VerifyScope.REPOSITORY, True, []),
+        (api.VerifyScope.GUEST, False, [False]),
+        (api.VerifyScope.GUEST | api.VerifyScope.GUEST_DATA, False, [True]),
+    ],
+    ids=["repository", "guest", "guest-data"],
+)
+async def test_catalog_verify_checks_what_the_scope_says(
+    monkeypatch: pytest.MonkeyPatch, scope: api.VerifyScope, reachable: bool, guests: list[bool]
+) -> None:
+    reached: list[object] = []
+    guested: list[bool] = []
+
+    async def fake_verify_reachable(dedup_repo: object, level: object, **kwargs: object) -> list[Finding]:
+        reached.append(dedup_repo)
+        return []
+
+    async def fake_verify_guests(dedup_repo: object, *, data: bool = False, progress: object = None) -> list[Finding]:
+        guested.append(data)
+        return []
+
+    repo = repo_with_fake_dedup(monkeypatch, FakeDedupRepo(vault_layout()), encrypted=False)
+    monkeypatch.setattr(api_repository, "connections", async_returning([make_connection()]))
+    monkeypatch.setattr(api_catalog, "verify_reachable", fake_verify_reachable)
+    monkeypatch.setattr(api_catalog, "verify_guests", fake_verify_guests)
+    (catalog,) = await repo.catalogs()
+
+    await catalog.verify(api.VerifyOptions(scope=scope))
+
+    assert (bool(reached), guested) == (reachable, guests)
 
 
 # -- verify()'s own key gate ---------------------------------------------

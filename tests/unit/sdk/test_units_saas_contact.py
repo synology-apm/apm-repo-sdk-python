@@ -211,13 +211,13 @@ class TestM365Tree:
                 await p.close()
 
     async def test_root_lists_the_folder(self, provider: SaasWorkloadProvider[Any]) -> None:
-        folders = await provider.children(provider.root())
+        folders = (await provider.children(provider.root())).nodes
         assert len(folders) == 1
         assert folders[0].name == "folder-1"
 
     async def test_folder_lists_the_contact(self, provider: SaasWorkloadProvider[Any]) -> None:
-        [folder] = await provider.children(provider.root())
-        contacts = await provider.children(folder)
+        [folder] = (await provider.children(provider.root())).nodes
+        contacts = (await provider.children(folder)).nodes
         assert len(contacts) == 1
         assert contacts[0].name == "Ada Lovelace"
         assert contacts[0].kind is UnitKind.CONTACT
@@ -231,13 +231,13 @@ class TestM365Tree:
             SaasStreamCache(repo) as saas_streams,
             await open_contact_provider(repo, _version("M365"), saas_streams) as provider,
         ):
-            [folder] = await provider.children(provider.root())
-            [contact] = await provider.children(folder)
+            [folder] = (await provider.children(provider.root())).nodes
+            [contact] = (await provider.children(folder)).nodes
             assert contact.columns.email == "ada@example.com"
 
     async def test_unit_builds_a_csv_with_bom(self, provider: SaasWorkloadProvider[Any]) -> None:
-        [folder] = await provider.children(provider.root())
-        [contact] = await provider.children(folder)
+        [folder] = (await provider.children(provider.root())).nodes
+        [contact] = (await provider.children(folder)).nodes
         content = (await provider.unit(contact)).content
         data = await content.read()
         assert data.startswith(b"\xef\xbb\xbf")
@@ -246,14 +246,28 @@ class TestM365Tree:
         assert "ada@example.com" in text
         assert "Analytical Engines Ltd" in text
 
-    async def test_unit_name_has_csv_extension(self, provider: SaasWorkloadProvider[Any]) -> None:
-        [folder] = await provider.children(provider.root())
-        [contact] = await provider.children(folder)
+    async def test_unit_read_once_builds_the_csv_keeping_no_chunk_then_a_plain_read_keeps_them(
+        self, provider: SaasWorkloadProvider[Any]
+    ) -> None:
+        [folder] = (await provider.children(provider.root())).nodes
+        [contact] = (await provider.children(folder)).nodes
+        content = (await provider.unit(contact)).content
+        pool = provider._dedup_file.pool
+        pool.release_caches()
+        assert (await content.once().read()).startswith(b"\xef\xbb\xbf")
+        assert len(pool._chunks) == 0
+        assert content.size is None
+        await content.read()
+        assert len(pool._chunks) > 0
+
+    async def test_unit_file_name_has_csv_extension(self, provider: SaasWorkloadProvider[Any]) -> None:
+        [folder] = (await provider.children(provider.root())).nodes
+        [contact] = (await provider.children(folder)).nodes
         unit = await provider.unit(contact)
-        assert unit.name == "Ada Lovelace.csv"
+        assert (unit.name, unit.file_name) == ("Ada Lovelace", "Ada Lovelace.csv")
 
     async def test_unit_on_a_folder_raises(self, provider: SaasWorkloadProvider[Any]) -> None:
-        [folder] = await provider.children(provider.root())
+        [folder] = (await provider.children(provider.root())).nodes
         with pytest.raises(NotRestorableError, match="not a restorable unit"):
             await provider.unit(folder)
 
@@ -262,7 +276,7 @@ class TestM365Tree:
     ) -> None:
         calls = _install_call_counting_select(monkeypatch)
 
-        [folder] = await provider.children(provider.root())
+        [folder] = (await provider.children(provider.root())).nodes
         calls.clear()
         await provider.children(folder)
         assert calls == [("parent_folder_id = ?", ("folder-1",))]
@@ -275,7 +289,7 @@ class TestM365Tree:
         async with await DedupRepo.open(store, layout) as repo, SaasStreamCache(repo) as saas_streams:
             provider = await open_contact_provider(repo, _version("M365"), saas_streams)
             try:
-                folders = await provider.children(provider.root())
+                folders = (await provider.children(provider.root())).nodes
                 assert len(folders) == 1
                 assert folders[0].name == "My Contacts"
             finally:
@@ -296,13 +310,13 @@ class TestGwsTree:
                 await p.close()
 
     async def test_root_lists_a_single_synthetic_group(self, provider: SaasWorkloadProvider[Any]) -> None:
-        groups = await provider.children(provider.root())
+        groups = (await provider.children(provider.root())).nodes
         assert len(groups) == 1
         assert groups[0].name == "Contacts"
 
     async def test_group_lists_the_contact(self, provider: SaasWorkloadProvider[Any]) -> None:
-        [group] = await provider.children(provider.root())
-        contacts = await provider.children(group)
+        [group] = (await provider.children(provider.root())).nodes
+        contacts = (await provider.children(group)).nodes
         assert len(contacts) == 1
         assert contacts[0].name == "Grace Hopper"
 
@@ -314,7 +328,7 @@ class TestGwsTree:
         ``WHERE``."""
         calls = _install_call_counting_select(monkeypatch)
 
-        [group] = await provider.children(provider.root())
+        [group] = (await provider.children(provider.root())).nodes
         calls.clear()
         await provider.children(group)
         assert calls == [("", ())]
@@ -327,26 +341,26 @@ class TestGwsTree:
         async with await DedupRepo.open(store, layout) as repo, SaasStreamCache(repo) as saas_streams:
             provider = await open_contact_provider(repo, _version("GW"), saas_streams)
             try:
-                [group] = await provider.children(provider.root())
-                [contact] = await provider.children(group)
-                assert contact.details.get("groups") == ["Friends"]
+                [group] = (await provider.children(provider.root())).nodes
+                [contact] = (await provider.children(group)).nodes
+                assert contact.details.get("groups") == ("Friends",)
             finally:
                 await provider.close()
 
     async def test_unit_returns_raw_meta_json_not_csv(self, provider: SaasWorkloadProvider[Any]) -> None:
-        [group] = await provider.children(provider.root())
-        [contact] = await provider.children(group)
+        [group] = (await provider.children(provider.root())).nodes
+        [contact] = (await provider.children(group)).nodes
         content = (await provider.unit(contact)).content
         data = await content.read()
         parsed = json.loads(data)
         assert parsed["version"] == "2.0"
         assert parsed["photo_object_id"] == "v1_object_photo"
 
-    async def test_unit_name_has_json_extension(self, provider: SaasWorkloadProvider[Any]) -> None:
-        [group] = await provider.children(provider.root())
-        [contact] = await provider.children(group)
+    async def test_unit_file_name_has_json_extension(self, provider: SaasWorkloadProvider[Any]) -> None:
+        [group] = (await provider.children(provider.root())).nodes
+        [contact] = (await provider.children(group)).nodes
         unit = await provider.unit(contact)
-        assert unit.name == "Grace Hopper.json"
+        assert (unit.name, unit.file_name) == ("Grace Hopper", "Grace Hopper.json")
 
 
 def _parsed_csv_row(csv_bytes: bytes) -> dict[str, str]:

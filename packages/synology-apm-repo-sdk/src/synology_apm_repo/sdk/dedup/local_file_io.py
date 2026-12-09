@@ -1,5 +1,6 @@
 """Primitives for a local-file export destination: create it at full size,
-reserve its space, open it, and zero a range of it.
+reserve its space, open it, zero a range of it, and rename it without
+replacing another file.
 
 Export writes land at bucket-major, non-monotonic offsets, so the destination
 is created at its full logical size first and every write is positional
@@ -12,6 +13,7 @@ for real, at a cost proportional to the whole logical size.
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import errno
 import functools
@@ -77,23 +79,29 @@ if sys.platform == "win32":
             raise ctypes.WinError(ctypes.get_last_error())
 
 
-def create_presized(dst: Path, size: int, *, sparse: bool, on_open: Callable[[], None] | None = None) -> None:
-    """Create or replace ``dst`` as an all-zero file of exactly ``size`` bytes.
+def create_presized(
+    dst: Path, size: int, *, sparse: bool, exclusive: bool = False, on_open: Callable[[], None] | None = None
+) -> None:
+    """Create ``dst`` as an all-zero file of exactly ``size`` bytes.
 
     Synchronous; call it through one ``asyncio.to_thread``.
 
     Args:
-        dst: Destination path. Replaced outright if it already exists.
+        dst: Destination path. Replaced outright if it already exists, unless
+            ``exclusive``.
         size: Final logical size, in bytes.
         sparse: Whether unwritten regions may stay unallocated. Only affects
             Windows, where marking the file sparse stops NTFS zero-filling
             behind an out-of-order write; POSIX runs the same ``ftruncate``
             either way. Neither branch reserves space (see ``preallocate``).
+        exclusive: Make the file new in one system call: a file ``dst`` names
+            (under any name it answers to, such as a case variant or a
+            Windows short name) raises ``FileExistsError`` and is left alone.
         on_open: Called once ``dst`` is created or truncated, before it is
             sized; not called if opening it fails, which leaves ``dst`` as it
             was.
     """
-    with Path(dst).open("wb") as f:
+    with Path(dst).open("xb" if exclusive else "wb") as f:
         if on_open is not None:
             on_open()
         if sys.platform == "win32":
@@ -267,3 +275,82 @@ def zero_range(fd: int, offset: int, length: int) -> None:
         else:
             return
     write_zeros_at(fd, offset, length)
+
+
+def rename_noreplace(src: Path, dst: Path) -> None:
+    """Renames ``src`` to ``dst`` unless ``dst`` names a file already (under any
+    name it answers to), in one system call where the system has one.
+
+    Where the file system lacks that call, ``dst`` is made a hard link and
+    ``src`` removed; where it lacks hard links too (FAT), ``dst`` is checked
+    first, and a file made between the check and the rename is replaced.
+
+    Raises:
+        FileExistsError: ``dst`` is taken; both files are left as they were.
+        OSError: Any other failure.
+    """
+    if sys.platform == "win32":
+        os.rename(src, dst)  # MoveFileExW without MOVEFILE_REPLACE_EXISTING
+        return
+    if _system_rename_noreplace(src, dst):
+        return
+    _link_rename_noreplace(src, dst)
+
+
+def _link_rename_noreplace(src: Path, dst: Path) -> None:
+    """``rename_noreplace`` without the system's own call."""
+    try:
+        os.link(src, dst)
+    except FileExistsError:
+        raise
+    except OSError:
+        if os.path.lexists(dst):
+            raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(dst)) from None
+        os.rename(src, dst)
+        return
+    try:
+        os.unlink(src)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(dst)  # not left under two names
+        raise
+
+
+#: ``renameat2``'s and ``renamex_np``'s failures that mean the call or the file
+#: system lacks the no-replace rename.
+_NOREPLACE_UNSUPPORTED = frozenset({errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP, errno.ENOTSUP})
+
+
+@functools.cache
+def _noreplace_call() -> Callable[[bytes, bytes], int] | None:
+    """The system's rename that refuses an existing name, as ``(src, dst) -> 0 or -1``."""
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+    except OSError:  # pragma: no cover - every supported POSIX system has a libc to load
+        return None
+    if sys.platform == "linux" and hasattr(libc, "renameat2"):
+        at_fdcwd, rename_noreplace_flag = -100, 1
+        call = libc.renameat2
+        call.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        call.restype = ctypes.c_int
+        return lambda src, dst: cast("int", call(at_fdcwd, src, at_fdcwd, dst, rename_noreplace_flag))
+    if sys.platform == "darwin" and hasattr(libc, "renamex_np"):
+        rename_excl = 0x4
+        call = libc.renamex_np
+        call.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+        call.restype = ctypes.c_int
+        return lambda src, dst: cast("int", call(src, dst, rename_excl))
+    return None  # pragma: no cover - glibc before 2.28, or another POSIX system
+
+
+def _system_rename_noreplace(src: Path, dst: Path) -> bool:
+    """Renames with the system's no-replace call; ``False`` where it has none for this file system."""
+    call = _noreplace_call()
+    if call is None:  # pragma: no cover - see _noreplace_call
+        return False
+    if call(os.fsencode(src), os.fsencode(dst)) == 0:
+        return True
+    err = ctypes.get_errno()
+    if err in _NOREPLACE_UNSUPPORTED:  # pragma: no cover - a file system without the call (some network ones)
+        return False
+    raise OSError(err, os.strerror(err), str(src), None, str(dst))

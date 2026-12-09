@@ -1,4 +1,4 @@
-"""``NodeRef`` — a stable, round-trippable string address for any browsable
+"""``NodeRef`` — a stable string address for any browsable
 node, shared by CLI arguments, TUI breadcrumbs/bookmarks and error
 messages.
 
@@ -19,14 +19,27 @@ A human ref whose first name starts with ``@`` writes it as ``%40``.
 Canonical refs are stable across display-name changes — the right form
 for scripts and bookmarks. Human refs are what breadcrumbs and ``ls``
 show; ``disambiguate`` appends a hash suffix when two same-level nodes
-would otherwise show the same name.
+would otherwise show the same name. Below the version, a provider defines
+the segments: in a version's volumes (``BrowseView`` of a version of disks) a
+volume's canonical segment is its fs-inspect key and its human one its name, and
+an entry's is its fs-inspect id in both.
 
-**Escaping**: a segment may itself contain ``#``, ``/``, ``%``, or control
-characters — each is percent-encoded before segments join with ``/``,
-decoded back on split, so round-tripping through ``str(ref)`` /
-``NodeRef.parse`` is always safe. ``repo_path`` itself is never encoded
+**View**: a ref also carries the ``View`` it reads its version in
+(``units.views``), since the same segments name different nodes in a
+version's volumes and in its backup items. Every ref is made with its view:
+the view is not part of the string form, so ``NodeRef.parse`` takes it, and
+every node a provider lists carries its provider's. A version's own ref has the
+same segments in every view, so a ref of a version's root reads in the view it is
+parsed in.
+
+**Escaping**: a segment may itself contain ``#``, ``/``, ``%``, or a character
+``presentation.visible`` escapes (a control or bidirectional formatting
+character) — each is percent-encoded before segments join with ``/``, decoded
+back on split, so ``NodeRef.parse(str(ref), view=ref.view)`` gives
+``ref`` back: the segments survive, the view only when passed again.
+``repo_path`` itself is never encoded
 (split off at the *first* ``#``), so a literal ``#`` inside it can't
-round-trip. A lone empty-string segment (``NodeRef(path, ("",))``) isn't
+round-trip. A lone empty-string segment (``NodeRef(path, ("",), view=...)``) isn't
 representable either: it encodes identically to no segments at all.
 """
 
@@ -41,6 +54,8 @@ from typing import TYPE_CHECKING, Protocol, override
 from urllib.parse import unquote
 
 from ..identifiers import CatalogId, VersionUid, WorkloadId, resolve_catalog_id
+from ..presentation.format import invisible
+from .views import BrowseView, View
 
 if TYPE_CHECKING:
     from ..catalog.version import Version
@@ -61,8 +76,7 @@ class RefKind(enum.Enum):
 def _encode_segment(segment: str) -> str:
     out: list[str] = []
     for ch in segment:
-        code = ord(ch)
-        if ch in _RESERVED or code < 0x20 or code == 0x7F:
+        if ch in _RESERVED or invisible(ch):
             out.extend(f"%{b:02X}" for b in ch.encode("utf-8"))
         else:
             out.append(ch)
@@ -86,12 +100,15 @@ class NodeRef:
     repository root (unencoded — it is a path, not ref content);
     ``segments`` are the decoded logical path components after the ``#``
     (a canonical ref's first three keep their ``cat:``/``wl:``/``ver:``,
-    a raw ref's first is ``raw``); ``kind`` is which shape it is.
+    a raw ref's first is ``raw``); ``kind`` is which shape it is; ``view``
+    (keyword-only, always given) is how it reads its version, compared with
+    the rest but not written by ``str()``.
     """
 
     repo_path: str
     segments: tuple[str, ...] = ()
     kind: RefKind = RefKind.HUMAN
+    view: View = dataclasses.field(kw_only=True)
 
     @override
     def __str__(self) -> str:
@@ -103,8 +120,9 @@ class NodeRef:
         return f"{self.repo_path}#{encoded}"
 
     @classmethod
-    def parse(cls, text: str) -> NodeRef:
-        """Inverse of ``__str__``.
+    def parse(cls, text: str, *, view: View) -> NodeRef:
+        """Inverse of ``__str__``, reading its version in ``view``: the string form carries
+        no view, so the caller names the one it means.
 
         Raises:
             ValueError: ``text`` has no ``#`` at all (not a ref), its ``@``
@@ -125,16 +143,7 @@ class NodeRef:
             else:
                 raise ValueError(f"not a NodeRef ('@' must start '@cat:' or '@raw'): {text!r}")
         segments = tuple(_decode_segment(part) for part in fragment.split("/")) if fragment else ()
-        return cls(repo_path, segments, kind)
-
-    @classmethod
-    def coerce(cls, ref: str | NodeRef) -> NodeRef:
-        """``ref`` itself, or ``parse(ref)`` for its string form.
-
-        Raises:
-            ValueError: ``ref`` is a string that is not a ref.
-        """
-        return ref if isinstance(ref, NodeRef) else cls.parse(ref)
+        return cls(repo_path, segments, kind, view=view)
 
     @property
     def canonical_ids(self) -> tuple[CatalogId, WorkloadId, VersionUid] | None:
@@ -178,33 +187,39 @@ class NodeRef:
         workload_id: WorkloadId,
         version_uid: VersionUid,
         extra: Sequence[str] = (),
+        view: View,
     ) -> NodeRef:
         return cls(
             repo_path,
             (f"cat:{catalog_id}", f"wl:{workload_id}", f"ver:{version_uid}", *extra),
             RefKind.CANONICAL,
+            view=view,
         )
 
     @classmethod
     def raw(cls, repo_path: str, file_map_path: str) -> NodeRef:
-        # One segment per path component, so the ref renders as a readable
-        # path ("raw/VM-uid/dir/disk.img").
-        return cls(repo_path, ("raw", *file_map_path.split("/")), RefKind.RAW)
+        """A ``file_map`` path's ref, one segment per path component ("raw/VM-uid/dir/disk.img").
+        It names no version, so no view tells it apart: its view is ``BrowseView``."""
+        return cls(repo_path, ("raw", *file_map_path.split("/")), RefKind.RAW, view=BrowseView())
 
     @classmethod
-    def human(cls, repo_path: str, *names: str) -> NodeRef:
-        return cls(repo_path, tuple(names))
+    def human(cls, repo_path: str, *names: str, view: View) -> NodeRef:
+        return cls(repo_path, tuple(names), view=view)
 
     def child(self, *extra: str) -> NodeRef:
         """Extends this ref's segments by ``extra`` — for a provider
         appending segments to an already-resolved node's ref (a
         diagnostic leaf, synthetic entry, ...), not the version root
         (``canonical_ref_for`` covers that)."""
-        return NodeRef(self.repo_path, (*self.segments, *extra), self.kind)
+        return dataclasses.replace(self, segments=(*self.segments, *extra))
+
+    def in_view(self, view: View) -> NodeRef:
+        """This ref, reading its version in ``view``."""
+        return dataclasses.replace(self, view=view)
 
 
-def canonical_ref_for(repo: DedupRepo, version: Version, extra: Sequence[str] = ()) -> NodeRef:
-    """``NodeRef.canonical`` for ``version``, within ``repo``.
+def canonical_ref_for(repo: DedupRepo, version: Version, extra: Sequence[str] = (), *, view: View) -> NodeRef:
+    """``NodeRef.canonical`` for ``version``, within ``repo``, in ``view``.
 
     ``catalog_id`` is ``repo.layout.repo_id`` when set (unique per bucket),
     else ``version.connection_config_id`` — unique within a vault, and an
@@ -217,6 +232,7 @@ def canonical_ref_for(repo: DedupRepo, version: Version, extra: Sequence[str] = 
         workload_id=version.workload_id,
         version_uid=version.version_uid,
         extra=extra,
+        view=view,
     )
 
 

@@ -229,6 +229,15 @@ class TestSummarizeFindings:
 
         assert (summary.problem_count, summary.repaired_count, summary.group_count) == (0, 1, 1)
 
+    def test_recovered_and_unverified_guest_findings_are_counted_apart_from_problems(self) -> None:
+        recovered = Finding(Stage.VOLUME, Symptom.RECOVERED, "vm/v/C:", "ntfs_mft mismatch, id 5: copy")
+        unverified = Finding(Stage.VOLUME, Symptom.UNVERIFIED, "vm/v/D:", "volume unreadable: encrypted")
+        broken = Finding(Stage.GUEST_FILE, Symptom.CORRUPTION, "vm/v/C:/node 1:7", "ntfs_index unreadable, id 7: bad")
+
+        summary = summarize_findings([recovered, unverified, broken])
+
+        assert (summary.problem_count, summary.recovered_count, summary.unverified_count) == (1, 1, 1)
+
     def test_no_findings_is_an_empty_summary(self) -> None:
         summary = summarize_findings([])
 
@@ -252,6 +261,15 @@ class TestHeadline:
     def test_no_findings_has_no_headline(self) -> None:
         assert summarize_findings([]).headline("quick") is None
 
+    def test_a_run_without_a_level_names_none(self) -> None:
+        broken = Finding(Stage.VOLUME, Symptom.CORRUPTION, "vm/v/C:", "ntfs_mft damaged")
+        recovered = Finding(Stage.VOLUME, Symptom.RECOVERED, "vm/v/C:", "ntfs_mft mismatch, id 5: copy")
+
+        assert summarize_findings([broken]).headline(None) == "[red]1 finding[/red] in 1 group"
+        assert summarize_findings([recovered]).headline(None) == (
+            "[green]clean[/green] (1 recovered from another copy) in 1 group"
+        )
+
     def test_problems_are_counted_red_and_pluralized(self) -> None:
         one = summarize_findings([self._finding(Symptom.CORRUPTION, "b/1")])
         two = summarize_findings([self._finding(Symptom.CORRUPTION, "b/1"), self._finding(Symptom.MISMATCH, "b/2")])
@@ -264,4 +282,18 @@ class TestHeadline:
 
         assert (
             summary.headline("quick") == "[green]clean[/green] (1 self-repaired via parity) in 1 group at level=quick"
+        )
+
+    def test_a_clean_run_lists_what_it_found_that_is_no_problem(self) -> None:
+        summary = summarize_findings(
+            [
+                self._finding(Symptom.REPAIRED_VIA_PARITY, "b/1"),
+                self._finding(Symptom.RECOVERED, "b/2"),
+                self._finding(Symptom.UNVERIFIED, "b/3"),
+            ]
+        )
+
+        assert summary.headline("quick") == (
+            "[green]clean[/green] (1 self-repaired via parity, 1 recovered from another copy, 1 not verified)"
+            " in 3 groups at level=quick"
         )

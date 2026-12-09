@@ -1,6 +1,7 @@
 """Helpers every ``UnitProvider`` implementation builds its nodes with:
-catalog-time conversion, diagnostic placeholders, the "not restorable"
-error, the dir-first child order and offset/limit pagination."""
+catalog-time conversion, a catalog cell as a ``Node.details`` value,
+the "not restorable" error, the dir-first child
+order and offset/limit pagination."""
 
 from __future__ import annotations
 
@@ -10,8 +11,7 @@ from typing import NoReturn
 
 from ..errors import NotRestorableError
 from ..storage.table import as_int
-from .base import Node, UnitKind
-from .node_ref import NodeRef
+from .base import DetailValue
 
 
 def mtime_from_epoch(epoch: int | None) -> datetime | None:
@@ -30,15 +30,18 @@ def mtime_from_raw(raw: object) -> datetime | None:
     return mtime_from_epoch(as_int(raw)) if raw is not None else None
 
 
-def diagnostic_node(ref: NodeRef, name: str, diagnostic: str, handle: object = None) -> Node:
-    """One synthetic listing node standing in for a provider's own
-    degrade-instead-of-fail case, with ``diagnostic`` as its user-facing
-    reason."""
-    return Node(ref=ref, name=name, is_leaf=True, kind=UnitKind.FILE, diagnostic=diagnostic, handle=handle)
+def cell_detail(value: object) -> DetailValue:
+    """A SQLite cell as a ``Node.details`` value: text, numbers and ``NULL`` as they
+    are, a blob as hex."""
+    if value is None or isinstance(value, str | int | float):
+        return value
+    if isinstance(value, bytes):
+        return value.hex()
+    return str(value)
 
 
 def not_restorable(kind: str, ref: object) -> NoReturn:
-    """Raise the ``NotRestorableError`` every ``UnitProvider.unit``
+    """Raise the ``NotRestorableError`` every ``UnitProvider._open``
     implementation raises for a resolved-but-contentless node/item.
 
     Args:
@@ -64,16 +67,6 @@ def dir_first_order_by(is_dir_sql: str, order_by: str) -> str:
     ``order_by`` is the already-built name(+tiebreaker) clause ranking
     rows within each group."""
     return f"(CASE WHEN {is_dir_sql} THEN 0 ELSE 1 END), {order_by}"
-
-
-def disk_fs_containers_before_leaves(nodes: list[Node]) -> list[Node]:
-    """Stable-partitions an already-ordered node list into containers
-    (``is_leaf=False``) before leaves, each group keeping its incoming
-    relative order — for a disk-image node interleaved with its
-    "(filesystem)" sibling, whose meaningful order (a disk index, a
-    database ``ORDER BY``) ``dir_first_sort_key``'s alphabetical key
-    would undo."""
-    return sorted(nodes, key=lambda node: node.is_leaf)
 
 
 def paginate[T](items: Sequence[T], offset: int, limit: int | None) -> list[T]:

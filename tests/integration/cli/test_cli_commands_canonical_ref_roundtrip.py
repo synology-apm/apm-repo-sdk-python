@@ -13,8 +13,6 @@ import json
 from collections.abc import Callable
 from pathlib import Path
 
-import pytest
-
 import synology_apm_repo.cli.repo_session as repo_session_mod
 from support.cli import invoke
 from support.recording.sample_constants import VAULT_PLAIN_VM_REF
@@ -22,9 +20,7 @@ from support.recording.sample_constants import VAULT_PLAIN_VM_REF
 _DISK_REF = f"{VAULT_PLAIN_VM_REF}/device:241/object:1"
 
 
-# ``tree --depth`` would expand the disk image's "(filesystem)" sibling, whose
-# disk reads this fixture doesn't record.
-pytestmark = pytest.mark.usefixtures("no_disk_fs_sibling")
+# A ref is printed without its view: pasted back, it is read with the same ``--no-browse``.
 
 
 def test_ref_printed_by_ls_can_be_pasted_straight_into_cat_replayed(
@@ -32,13 +28,13 @@ def test_ref_printed_by_ls_can_be_pasted_straight_into_cat_replayed(
 ) -> None:
     patch_profile_store("cli_canonical_ref_roundtrip_vault_plain.json.gz", allow_content=True)
 
-    listed = invoke(["--verbose", "--json", "ls", _DISK_REF, "--profile", "anything"])
-    rows = json.loads(listed.stdout)
+    listed = invoke(["--verbose", "--json", "ls", _DISK_REF, "--no-browse", "--profile", "anything"])
+    rows = json.loads(listed.stdout)["entries"]
     assert len(rows) == 1
     canonical_ref = rows[0]["ref"]
     assert canonical_ref.startswith("#")
 
-    result = invoke(["cat", canonical_ref, "--offset", "0", "--length", "520", "--profile", "anything"])
+    result = invoke(["cat", canonical_ref, "--offset", "0", "--length", "520", "--no-browse", "--profile", "anything"])
     data = result.stdout_bytes
     assert data[510:512] == bytes.fromhex("55aa")
     assert data[512:520] == b"EFI PART"
@@ -50,14 +46,16 @@ def test_ref_printed_by_tree_can_be_pasted_straight_into_export_replayed(
     fixture_name = "cli_canonical_ref_roundtrip_vault_plain.json.gz"
     patch_profile_store(fixture_name, repo_session_mod, allow_content=True)
 
-    result = invoke(["--json", "tree", VAULT_PLAIN_VM_REF, "--depth", "2", "--ref", "--profile", "anything"])
+    result = invoke(
+        ["--json", "tree", VAULT_PLAIN_VM_REF, "--depth", "2", "--ref", "--no-browse", "--profile", "anything"]
+    )
     # A version ref lands on the provider's placeholder root, which tree
     # lists by its children: --json is a bare array of devices.
-    entries = json.loads(result.stdout)
+    entries = json.loads(result.stdout)["entries"]
     delta_entry = next(c for device in entries for c in device["children"] if c["name"].endswith(".img.delta"))
     canonical_ref = delta_entry["ref"]
     assert canonical_ref.startswith("#")
 
     dst = tmp_path / "roundtrip.delta"
-    invoke(["export", canonical_ref, "-o", str(dst), "--profile", "anything"])
+    invoke(["export", canonical_ref, "-o", str(dst), "--no-browse", "--profile", "anything"])
     assert dst.read_bytes()[:4] == b"CbTT"

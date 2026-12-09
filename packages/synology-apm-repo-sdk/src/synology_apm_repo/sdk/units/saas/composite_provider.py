@@ -7,12 +7,14 @@ from __future__ import annotations
 import dataclasses
 from typing import override
 
-from ..._util.closing import AsyncClosing, close_all
+from ..._util.closing import close_all
 from ...catalog.version import Version
 from ...dedup.repository import DedupRepo
 from ...units.provider_kit import not_restorable, paginate
-from ..base import ClosableUnitProvider, Node, RestorableUnit
+from ..base import Node, Page, RestorableUnit
 from ..node_ref import NodeRef, canonical_ref_for
+from ..unit_provider import ClosableUnitProvider
+from ..views import BrowseView
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -27,7 +29,7 @@ class _Tagged:
 _ROOT = _Tagged("", None)
 
 
-class CompositeSaasProvider(AsyncClosing):
+class CompositeSaasProvider(ClosableUnitProvider):
     """``UnitProvider`` for a version more than one sub-provider recognizes
     (M365 ``USER_EXCHANGE``/``GROUP_EXCHANGE``: Mail, Contacts, Calendars
     and Archive Mail side by side). A synthetic ``"Exchange"`` root lists
@@ -47,6 +49,8 @@ class CompositeSaasProvider(AsyncClosing):
     ) -> None:
         self._repo = repo
         self._version = version
+        #: Every node's ref is derived from this one with ``.child()``.
+        self._root_ref = canonical_ref_for(repo, version, view=BrowseView())
         self._sub_providers = sub_providers
 
     @override
@@ -57,7 +61,7 @@ class CompositeSaasProvider(AsyncClosing):
         )
 
     def _ref_for(self, extra: tuple[str, ...]) -> NodeRef:
-        return canonical_ref_for(self._repo, self._version, extra)
+        return self._root_ref.child(*extra)
 
     def _tag_node(self, node: Node, tag: str) -> Node:
         return dataclasses.replace(
@@ -75,20 +79,24 @@ class CompositeSaasProvider(AsyncClosing):
             return None
         return handle.tag, provider, dataclasses.replace(node, handle=handle.inner)
 
+    @override
     def root(self) -> Node:
         return Node(ref=self._ref_for(()), name="Exchange", is_leaf=False, handle=_ROOT)
 
-    async def children(self, node: Node, offset: int = 0, limit: int | None = None) -> list[Node]:
+    @override
+    async def children(self, node: Node, offset: int = 0, limit: int | None = None) -> Page:
         if node.handle is _ROOT:
             tops = [self._tag_node(provider.root(), tag) for tag, provider in self._sub_providers.items()]
-            return paginate(tops, offset, limit)
+            return Page(paginate(tops, offset, limit))
         routed = self._route(node)
         if routed is None:
-            return []
+            return Page([])
         tag, provider, sub_node = routed
-        return [self._tag_node(child, tag) for child in await provider.children(sub_node, offset, limit)]
+        page = await provider.children(sub_node, offset, limit)
+        return Page([self._tag_node(child, tag) for child in page.nodes], page.notes)
 
-    async def unit(self, node: Node) -> RestorableUnit:
+    @override
+    async def _open(self, node: Node) -> RestorableUnit:
         routed = self._route(node)
         if routed is None:
             not_restorable("node", node.name)

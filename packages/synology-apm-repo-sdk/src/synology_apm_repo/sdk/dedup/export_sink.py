@@ -15,10 +15,48 @@ does ``open`` → body → ``commit`` and, on any failure, ``abort``.
 from __future__ import annotations
 
 import dataclasses
+import enum
 from collections.abc import Awaitable, Callable
 from typing import Protocol, override
 
 from .._util.closing import close_preserving
+
+
+class Holes(enum.Enum):
+    """How an export writes the ranges of its content that hold no data
+    (``RandomAccessContent.data_ranges`` leaves them out; for dedup-backed
+    content, its ``HOLE``/``ZERO`` regions). Which ranges hold data is the
+    content's to say; this only says how the rest is written."""
+
+    LEAVE = "leave"
+    """Left unwritten where the writer reads them back as zeros
+    (``SinkCaps.supports_sparse``, or ``ExportWriter.preallocated``), written
+    as zeros otherwise."""
+    ZERO = "zero"
+    """Written as zeros, unless the writer is ``preallocated`` and so already
+    reads them as zeros."""
+
+
+class MetadataFacet(enum.StrEnum):
+    """A part of an item's metadata an export to a local file writes onto its file or
+    folder (``ExportOptions.metadata``)."""
+
+    TIMES = "times"
+    """Its modification and access times (and creation time where the host keeps one)."""
+    MODE = "mode"
+    """Its Unix permission bits, or its Windows file attributes."""
+    OWNER = "owner"
+    """Its owner and group, a Unix owner or a Windows security descriptor's owner.
+    Giving a file to another account than this process's needs privilege."""
+    XATTRS = "xattrs"
+    """Its extended attributes."""
+    ACL = "acl"
+    """Its access control, a POSIX ACL or a Windows security descriptor's DACL. It names
+    accounts as the guest knows them, and accounts such as SYSTEM, Administrators or
+    Everyone mean the same on this machine, so the guest's permissions then apply here
+    and may deny the current user access to what it exported."""
+    STREAMS = "streams"
+    """Its named streams (alternate data streams)."""
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -26,9 +64,8 @@ class SinkCaps:
     """What a writer can and cannot do.
 
     Attributes:
-        supports_sparse: Ranges never written read back as zero, so the
-            scheduler may skip ``HOLE``/``ZERO`` regions when the caller
-            asks for a sparse export.
+        supports_sparse: Ranges never written read back as zero, so an
+            export with ``Holes.LEAVE`` skips the ranges holding no data.
     """
 
     supports_sparse: bool = True
@@ -155,8 +192,10 @@ class ExportSink(Protocol):
         exactly this long."""
         ...
 
-    async def open(self, logical_size: int, *, sparse: bool) -> None:
-        """Creates the destination for an export of ``logical_size`` bytes."""
+    async def open(self, logical_size: int, *, holes: Holes) -> None:
+        """Creates the destination for an export of ``logical_size`` bytes
+        whose ranges holding no data are written as ``holes`` says: with
+        ``Holes.ZERO`` a destination that can reserve its space does so here."""
         ...
 
     async def begin_segment(self, index: int, start: int, length: int) -> SegmentWriter:
@@ -204,19 +243,18 @@ class RandomAccessExportSink(SegmentWriter, ExportSink):
         pass
 
 
-def needs_zero_fill(writer: ExportWriter, *, sparse: bool) -> bool:
-    """Whether an export into ``writer`` must write its ``HOLE``/``ZERO`` ranges
-    as zeros. A sparse export leaves them unwritten where the writer reads
-    unwritten ranges as zero; a dense one writes them, unless the writer
-    already reserved the whole destination as zero
-    (``ExportWriter.preallocated``), which leaves the same bytes behind."""
-    return (not sparse or not writer.caps.supports_sparse) and not writer.preallocated
+def needs_zero_fill(writer: ExportWriter, holes: Holes) -> bool:
+    """Whether an export into ``writer`` writes the ranges holding no data as
+    zeros: never when the writer already reserved the whole destination as
+    zero (``ExportWriter.preallocated``), else with ``Holes.ZERO`` or a writer
+    that cannot leave a range unwritten."""
+    return not writer.preallocated and (holes is Holes.ZERO or not writer.caps.supports_sparse)
 
 
 class SinkLifecycle(Protocol):
     """The ``open``/``commit``/``abort`` an export's caller drives."""
 
-    async def open(self, logical_size: int, *, sparse: bool) -> None: ...
+    async def open(self, logical_size: int, *, holes: Holes) -> None: ...
 
     async def commit(self) -> None: ...
 
@@ -224,7 +262,7 @@ class SinkLifecycle(Protocol):
 
 
 async def run_sink_export[T](
-    sink: SinkLifecycle, logical_size: int, *, sparse: bool, body: Callable[[], Awaitable[T]]
+    sink: SinkLifecycle, logical_size: int, *, holes: Holes, body: Callable[[], Awaitable[T]]
 ) -> T:
     """``open`` → ``body`` → ``commit``, calling ``abort`` and re-raising on any
     failure (cancellation included). An error from ``abort`` never masks the
@@ -233,11 +271,11 @@ async def run_sink_export[T](
     Args:
         sink: The destination.
         logical_size: Size passed to ``sink.open``.
-        sparse: Passed to ``sink.open``.
+        holes: Passed to ``sink.open``.
         body: Writes into the open sink and returns its result.
     """
     try:
-        await sink.open(logical_size, sparse=sparse)
+        await sink.open(logical_size, holes=holes)
         result = await body()
         await sink.commit()
     except BaseException as exc:

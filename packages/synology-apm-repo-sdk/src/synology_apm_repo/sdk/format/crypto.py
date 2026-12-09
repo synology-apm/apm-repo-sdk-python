@@ -51,6 +51,7 @@ _USER_KEY_ID_PATH_SEPARATORS = re.compile(r"[/\\]")
 
 _OFF_AHLT_IV = 8
 _AHLT_IV_LEN = 16
+_AES_BLOCK = 16
 
 _IV_PACK = struct.Struct(">QQ").pack
 """``_IV_PACK(a, a)`` is the chunk IV for raw ``uint64`` chunk address ``a``."""
@@ -225,10 +226,44 @@ def ahlt_decrypt(data: bytes | bytearray, vault_key: bytes) -> bytes:
         FormatError: ``data`` is shorter than the 64-byte header.
         DataCorruptError: A magic or header-CRC mismatch.
     """
-    parse_index_header(data, expect_magic=MAGIC["ahlt"])
-    iv = bytes(data[_OFF_AHLT_IV : _OFF_AHLT_IV + _AHLT_IV_LEN])
+    iv = ahlt_iv(data)
     # A view: slicing would copy the whole body before decrypting it.
     return _aes_ctr_decrypt(vault_key, iv, memoryview(data)[HEADER_LEN:])
+
+
+def ahlt_iv(header: bytes | bytearray) -> bytes:
+    """The IV of an ``aHlT`` envelope whose header starts ``header`` (only
+    its first 64 bytes are read), once the header shell's magic and CRC
+    check out.
+
+    Raises:
+        FormatError: ``header`` is shorter than 64 bytes.
+        DataCorruptError: A magic or header-CRC mismatch.
+    """
+    parse_index_header(header, expect_magic=MAGIC["ahlt"])
+    return bytes(header[_OFF_AHLT_IV : _OFF_AHLT_IV + _AHLT_IV_LEN])
+
+
+def ahlt_decrypt_at(vault_key: bytes, iv: bytes, offset: int, ciphertext: bytes | bytearray | memoryview) -> bytes:
+    """Decrypt ``ciphertext`` taken from an ``aHlT`` envelope's body at
+    plaintext ``offset`` (file offset ``64 + offset``): the CTR counter
+    starts at ``iv + offset // 16``, a 128-bit big-endian sum, so any range
+    decrypts without the bytes before it.
+
+    Raises:
+        KeyMaterialError: ``vault_key`` is not 32 bytes.
+        ValueError: ``offset`` is negative.
+    """
+    if len(vault_key) != AES_KEY_SIZE:
+        raise KeyMaterialError(f"vault_key must be {AES_KEY_SIZE} bytes, got {len(vault_key)}")
+    if offset < 0:
+        raise ValueError(f"offset must be non-negative, got {offset}")
+    block, skip = divmod(offset, _AES_BLOCK)
+    counter = (int.from_bytes(iv, "big") + block) % (1 << 128)
+    decryptor = Cipher(algorithms.AES(vault_key), modes.CTR(counter.to_bytes(16, "big"))).decryptor()
+    if skip:
+        decryptor.update(bytes(skip))
+    return decryptor.update(ciphertext) + decryptor.finalize()
 
 
 def version_spec_iv(version_uid: str) -> bytes:

@@ -10,27 +10,36 @@ import errno
 import functools
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, Self, cast
 
 import pytest
+from rich.text import Text
 from textual.app import App
 from textual.worker import Worker
 
 from support.content_fakes import BlockingContentSource
 from support.fakes import faithful_to
 from support.pilot import SDK_TIMEOUT, wait_until
+from support.refs import browse_ref
 from synology_apm_repo.browser.core.app.cmd import AppCmd, CancelGroup, Notify
-from synology_apm_repo.browser.core.app.model import AppModel
+from synology_apm_repo.browser.core.app.model import AppModel, ExportTarget
 from synology_apm_repo.browser.core.app.msg import AppMsg, CancelJobRequested, StartExport
 from synology_apm_repo.browser.core.app.update import update
 from synology_apm_repo.browser.runtime import app_effects
 from synology_apm_repo.browser.runtime.app_effects import AppEffects
-from synology_apm_repo.browser.runtime.load_gate import LoadGate
+from synology_apm_repo.browser.runtime.resources import ResourceTable
 from synology_apm_repo.browser.runtime.store import Store
-from synology_apm_repo.sdk.export import ExportResult, ExportWriter, LocalFileSink
+from synology_apm_repo.sdk import Page, Unused
+from synology_apm_repo.sdk.api import Session
+from synology_apm_repo.sdk.export import ExportContext, ExportResult, ExportWriter, Holes, LocalFileSink
 from synology_apm_repo.sdk.presentation import ProgressMeter
-from synology_apm_repo.sdk.units.base import ContentSource, RestorableUnit
-from synology_apm_repo.sdk.units.node_ref import NodeRef
+from synology_apm_repo.sdk.units.base import ContentSource, Node, RestorableUnit
+from synology_apm_repo.sdk.units.unit_provider import UnitProvider
+from unit.browser.unit_screen_fakes import FakeVersionViews
+
+#: The resource table each store's effects resolve views through (``_make_store``).
+_TABLES: dict[int, ResourceTable] = {}
 
 
 def _make_store(app: App[None]) -> Store[AppModel, AppMsg, AppCmd]:
@@ -42,7 +51,9 @@ def _make_store(app: App[None]) -> Store[AppModel, AppMsg, AppCmd]:
         effects.perform(cmd)
 
     store: Store[AppModel, AppMsg, AppCmd] = Store(AppModel(), update, _perform)
-    effects = AppEffects(app, store, LoadGate())
+    resources = ResourceTable(cast(Session, object()))
+    _TABLES[id(store)] = resources
+    effects = AppEffects(app, store, resources)
     return store
 
 
@@ -61,20 +72,13 @@ class _InstantContentSource:
     async def planned_bytes(self, start: int, end: int) -> int:
         return end - start
 
-    async def export_range(
-        self,
-        sink: ExportWriter,
-        start: int,
-        end: int,
-        *,
-        sparse: bool = True,
-        progress: Any = None,
-        tuning: object = None,
-    ) -> ExportResult:
-        if progress is not None:
-            await progress(50)
+    async def export_range(self, sink: ExportWriter, start: int, end: int, ctx: ExportContext, /) -> ExportResult:
+        await ctx.wrote(50)
         await sink.write_at(0, b"x" * 50)
         return ExportResult(bytes_written=50, logical_size=100, holes=0, zeros=50)
+
+    def once(self) -> Self:
+        return self
 
 
 @faithful_to(ContentSource)
@@ -92,17 +96,11 @@ class _FailingContentSource:
     async def planned_bytes(self, start: int, end: int) -> int:
         return end - start
 
-    async def export_range(
-        self,
-        sink: ExportWriter,
-        start: int,
-        end: int,
-        *,
-        sparse: bool = True,
-        progress: Any = None,
-        tuning: object = None,
-    ) -> ExportResult:
+    async def export_range(self, sink: ExportWriter, start: int, end: int, ctx: ExportContext, /) -> ExportResult:
         raise ValueError("boom")
+
+    def once(self) -> Self:
+        return self
 
 
 @faithful_to(ContentSource)
@@ -120,18 +118,12 @@ class _OutOfSpaceContentSource:
     async def planned_bytes(self, start: int, end: int) -> int:
         return end - start
 
-    async def export_range(
-        self,
-        sink: ExportWriter,
-        start: int,
-        end: int,
-        *,
-        sparse: bool = True,
-        progress: Any = None,
-        tuning: object = None,
-    ) -> ExportResult:
+    async def export_range(self, sink: ExportWriter, start: int, end: int, ctx: ExportContext, /) -> ExportResult:
         await sink.write_at(0, b"x" * 10)
         raise OSError(errno.ENOSPC, "No space left on device")
+
+    def once(self) -> Self:
+        return self
 
 
 @faithful_to(ContentSource)
@@ -149,20 +141,13 @@ class _ProgressThenBlockContentSource:
     async def planned_bytes(self, start: int, end: int) -> int:
         return end - start
 
-    async def export_range(
-        self,
-        sink: ExportWriter,
-        start: int,
-        end: int,
-        *,
-        sparse: bool = True,
-        progress: Any = None,
-        tuning: object = None,
-    ) -> ExportResult:
-        if progress is not None:
-            await progress(50)
+    async def export_range(self, sink: ExportWriter, start: int, end: int, ctx: ExportContext, /) -> ExportResult:
+        await ctx.wrote(50)
         await asyncio.Event().wait()  # never set -- only cancellation ends this
         raise AssertionError("unreachable -- this export can only end by being cancelled")
+
+    def once(self) -> Self:
+        return self
 
 
 @faithful_to(ContentSource)
@@ -185,22 +170,15 @@ class _TwoTickThenBlockContentSource:
     async def planned_bytes(self, start: int, end: int) -> int:
         return end - start
 
-    async def export_range(
-        self,
-        sink: ExportWriter,
-        start: int,
-        end: int,
-        *,
-        sparse: bool = True,
-        progress: Any = None,
-        tuning: object = None,
-    ) -> ExportResult:
-        if progress is not None:
-            await progress(10)
-            self.clock += 0.25
-            await progress(50)
+    async def export_range(self, sink: ExportWriter, start: int, end: int, ctx: ExportContext, /) -> ExportResult:
+        await ctx.wrote(10)
+        self.clock += 0.25
+        await ctx.wrote(50)
         await asyncio.Event().wait()  # never set -- only cancellation ends this
         raise AssertionError("unreachable -- this export can only end by being cancelled")
+
+    def once(self) -> Self:
+        return self
 
 
 @faithful_to(ContentSource)
@@ -222,24 +200,37 @@ class _WritesPartialThenBlockContentSource:
     async def planned_bytes(self, start: int, end: int) -> int:
         return end - start
 
-    async def export_range(
-        self,
-        sink: ExportWriter,
-        start: int,
-        end: int,
-        *,
-        sparse: bool = True,
-        progress: Any = None,
-        tuning: object = None,
-    ) -> ExportResult:
+    async def export_range(self, sink: ExportWriter, start: int, end: int, ctx: ExportContext, /) -> ExportResult:
         await sink.write_at(0, b"partial")
         self.written.set()
         await asyncio.Event().wait()  # never set -- only cancellation ends this
         raise AssertionError("unreachable -- this export can only end by being cancelled")
 
+    def once(self) -> Self:
+        return self
 
-def _unit(content: object, name: str = "item.bin") -> RestorableUnit:
-    return RestorableUnit(ref=NodeRef("repo", (name,)), name=name, is_leaf=True, content=content)  # type: ignore[arg-type]
+
+@faithful_to(UnitProvider)
+class _OneItem(UnitProvider):
+    """A provider whose one item reads ``content``."""
+
+    def __init__(self, content: object) -> None:
+        self._content = content
+
+    def root(self) -> Node:
+        raise AssertionError("not used")
+
+    async def children(self, node: Node, offset: int = 0, limit: int | None = None) -> Page:
+        return Page([])
+
+    async def _open(self, node: Node) -> RestorableUnit:
+        return RestorableUnit(ref=node.ref, name=node.name, is_leaf=True, content=cast(ContentSource, self._content))
+
+
+def _unit(store: Store[AppModel, AppMsg, AppCmd], content: object, name: str = "item.bin") -> ExportTarget:
+    """An item reading ``content``, through views held in the table ``store``'s effects use."""
+    handle = _TABLES[id(store)].put_views(FakeVersionViews(_OneItem(content)))
+    return ExportTarget(handle, Node(ref=browse_ref("repo", name), name=name, is_leaf=True), name)
 
 
 async def test_perform_notify_calls_app_notify(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -253,7 +244,7 @@ async def test_perform_notify_calls_app_notify(monkeypatch: pytest.MonkeyPatch) 
         )
         # perform() is called directly, so a throwaway store suffices.
         store: Store[AppModel, AppMsg, AppCmd] = Store(AppModel(), update, lambda cmd: None)
-        effects = AppEffects(app, store, LoadGate())
+        effects = AppEffects(app, store, ResourceTable(cast(Session, object())))
 
         effects.perform(Notify(message="hello", severity="warning", title="Title"))
 
@@ -271,7 +262,7 @@ async def test_perform_cancel_group_calls_workers_cancel_group(monkeypatch: pyte
 
         monkeypatch.setattr(app.workers, "cancel_group", _fake_cancel_group)
         store: Store[AppModel, AppMsg, AppCmd] = Store(AppModel(), update, lambda cmd: None)
-        effects = AppEffects(app, store, LoadGate())
+        effects = AppEffects(app, store, ResourceTable(cast(Session, object())))
 
         effects.perform(CancelGroup(group="job-1"))
 
@@ -284,10 +275,10 @@ async def test_run_export_success_updates_the_model_and_writes_the_notify(
     app = App[None]()
     async with app.run_test() as pilot:
         store = _make_store(app)
-        unit = _unit(_InstantContentSource())
+        unit = _unit(store, _InstantContentSource())
         dst = tmp_path / "out.bin"
 
-        store.dispatch(StartExport(target=unit, dst_text=str(dst), sparse=True))
+        store.dispatch(StartExport(target=unit, dst_text=str(dst), holes=Holes.LEAVE, unused=Unused.OMIT))
         assert len(store.model.jobs) == 1
 
         await wait_until(pilot, lambda: not store.model.jobs, timeout=SDK_TIMEOUT, interval=0.02)
@@ -308,11 +299,11 @@ async def test_run_export_refuses_an_existing_destination_without_touching_it(
     app = App[None]()
     async with app.run_test() as pilot:
         store = _make_store(app)
-        unit = _unit(_InstantContentSource())
+        unit = _unit(store, _InstantContentSource())
         dst = tmp_path / "out.bin"
         dst.write_bytes(b"original content")
 
-        store.dispatch(StartExport(target=unit, dst_text=str(dst), sparse=True))
+        store.dispatch(StartExport(target=unit, dst_text=str(dst), holes=Holes.LEAVE, unused=Unused.OMIT))
         await wait_until(pilot, lambda: not store.model.jobs, timeout=SDK_TIMEOUT, interval=0.02)
 
         assert len(store.model.recent) == 1
@@ -329,11 +320,11 @@ async def test_run_export_creates_missing_parent_directories(
     app = App[None]()
     async with app.run_test() as pilot:
         store = _make_store(app)
-        unit = _unit(_InstantContentSource())
+        unit = _unit(store, _InstantContentSource())
         dst = tmp_path / "does" / "not" / "exist" / "out.bin"
         assert not dst.parent.exists()
 
-        store.dispatch(StartExport(target=unit, dst_text=str(dst), sparse=True))
+        store.dispatch(StartExport(target=unit, dst_text=str(dst), holes=Holes.LEAVE, unused=Unused.OMIT))
         await wait_until(pilot, lambda: not store.model.jobs, timeout=SDK_TIMEOUT, interval=0.02)
 
         assert dst.exists()
@@ -347,10 +338,10 @@ async def test_run_export_progress_ticks_reach_the_model(
     app = App[None]()
     async with app.run_test() as pilot:
         store = _make_store(app)
-        unit = _unit(_ProgressThenBlockContentSource())
+        unit = _unit(store, _ProgressThenBlockContentSource())
         dst = tmp_path / "out.bin"
 
-        store.dispatch(StartExport(target=unit, dst_text=str(dst), sparse=True))
+        store.dispatch(StartExport(target=unit, dst_text=str(dst), holes=Holes.LEAVE, unused=Unused.OMIT))
         job_id = next(iter(store.model.jobs))
 
         await wait_until(pilot, lambda: store.model.jobs[job_id].done == 50, timeout=SDK_TIMEOUT, interval=0.02)
@@ -370,10 +361,10 @@ async def test_run_export_failure_dispatches_an_error_outcome(
     app = App[None]()
     async with app.run_test() as pilot:
         store = _make_store(app)
-        unit = _unit(_FailingContentSource())
+        unit = _unit(store, _FailingContentSource())
         dst = tmp_path / "out.bin"
 
-        store.dispatch(StartExport(target=unit, dst_text=str(dst), sparse=True))
+        store.dispatch(StartExport(target=unit, dst_text=str(dst), holes=Holes.LEAVE, unused=Unused.OMIT))
         await wait_until(pilot, lambda: not store.model.jobs, timeout=SDK_TIMEOUT, interval=0.02)
 
         assert len(store.model.recent) == 1
@@ -389,10 +380,10 @@ async def test_run_export_out_of_space_reports_the_shortage_and_what_was_left(
     app = App[None]()
     async with app.run_test() as pilot:
         store = _make_store(app)
-        unit = _unit(_OutOfSpaceContentSource())
+        unit = _unit(store, _OutOfSpaceContentSource())
         dst = tmp_path / "out.bin"
 
-        store.dispatch(StartExport(target=unit, dst_text=str(dst), sparse=True))
+        store.dispatch(StartExport(target=unit, dst_text=str(dst), holes=Holes.LEAVE, unused=Unused.OMIT))
         await wait_until(pilot, lambda: not store.model.jobs, timeout=SDK_TIMEOUT, interval=0.02)
 
         outcome = store.model.recent[0].outcome
@@ -413,10 +404,10 @@ async def test_run_export_cancellation_before_any_write_reports_that_nothing_was
     async with app.run_test() as pilot:
         store = _make_store(app)
         source = BlockingContentSource()
-        unit = _unit(source)
+        unit = _unit(store, source)
         dst = tmp_path / "out.bin"
 
-        store.dispatch(StartExport(target=unit, dst_text=str(dst), sparse=True))
+        store.dispatch(StartExport(target=unit, dst_text=str(dst), holes=Holes.LEAVE, unused=Unused.OMIT))
         job_id = next(iter(store.model.jobs))
         await wait_until(pilot, lambda: source.started, timeout=SDK_TIMEOUT, interval=0.02)
 
@@ -452,7 +443,11 @@ async def test_a_second_cancel_while_the_cancelled_export_is_reporting_still_fin
     async with app.run_test() as pilot:
         store = _make_store(app)
         source = BlockingContentSource()
-        store.dispatch(StartExport(target=_unit(source), dst_text=str(tmp_path / "out.bin"), sparse=True))
+        store.dispatch(
+            StartExport(
+                target=_unit(store, source), dst_text=str(tmp_path / "out.bin"), holes=Holes.LEAVE, unused=Unused.OMIT
+            )
+        )
         job_id = next(iter(store.model.jobs))
         await wait_until(pilot, lambda: source.started, timeout=SDK_TIMEOUT, interval=0.02)
 
@@ -485,8 +480,10 @@ async def test_a_cancel_while_a_full_disk_failure_is_being_reported_still_finish
     app = App[None]()
     async with app.run_test() as pilot:
         store = _make_store(app)
-        unit = _unit(_OutOfSpaceContentSource())
-        store.dispatch(StartExport(target=unit, dst_text=str(tmp_path / "out.bin"), sparse=True))
+        unit = _unit(store, _OutOfSpaceContentSource())
+        store.dispatch(
+            StartExport(target=unit, dst_text=str(tmp_path / "out.bin"), holes=Holes.LEAVE, unused=Unused.OMIT)
+        )
         job_id = next(iter(store.model.jobs))
         await wait_until(pilot, reporting.is_set, timeout=SDK_TIMEOUT, interval=0.02)
 
@@ -496,6 +493,30 @@ async def test_a_cancel_while_a_full_disk_failure_is_being_reported_still_finish
         outcome = store.model.recent[0].outcome
         assert outcome.notify_severity == "error"
         assert "No space left on device" in outcome.notify_message
+
+
+async def test_a_cancelled_export_s_kept_file_name_is_shown_as_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def abort_keeping_the_part(self: LocalFileSink) -> Any:
+        return SimpleNamespace(kept=True, ever_written=True)
+
+    monkeypatch.setattr(LocalFileSink, "abort", abort_keeping_the_part)
+    app = App[None]()
+    async with app.run_test() as pilot:
+        store = _make_store(app)
+        source = BlockingContentSource()
+        dst = tmp_path / "out[bold].bin"
+        store.dispatch(
+            StartExport(target=_unit(store, source), dst_text=str(dst), holes=Holes.LEAVE, unused=Unused.OMIT)
+        )
+        job_id = next(iter(store.model.jobs))
+        await wait_until(pilot, lambda: source.started, timeout=SDK_TIMEOUT, interval=0.02)
+        store.dispatch(CancelJobRequested(job_id=job_id))
+
+        await wait_until(pilot, lambda: not store.model.jobs, timeout=SDK_TIMEOUT, interval=0.02)
+        status = Text.from_markup(store.model.recent[0].outcome.status_text).plain
+        assert "out[bold].bin" in status
 
 
 @pytest.mark.parametrize("cancel", [True, False], ids=["cancelled", "full-disk"])
@@ -519,7 +540,11 @@ async def test_a_failing_abort_while_reporting_an_export_does_not_crash_the_work
     async with app.run_test() as pilot:
         store = _make_store(app)
         source = BlockingContentSource() if cancel else _OutOfSpaceContentSource()
-        store.dispatch(StartExport(target=_unit(source), dst_text=str(tmp_path / "out.bin"), sparse=True))
+        store.dispatch(
+            StartExport(
+                target=_unit(store, source), dst_text=str(tmp_path / "out.bin"), holes=Holes.LEAVE, unused=Unused.OMIT
+            )
+        )
         job_id = next(iter(store.model.jobs))
         if cancel:
             await wait_until(pilot, lambda: getattr(source, "started", False), timeout=SDK_TIMEOUT, interval=0.02)
@@ -539,10 +564,10 @@ async def test_run_export_progress_includes_rate_and_eta_once_warmed_up(
     app = App[None]()
     async with app.run_test() as pilot:
         store = _make_store(app)
-        unit = _unit(content)
+        unit = _unit(store, content)
         dst = tmp_path / "out.bin"
 
-        store.dispatch(StartExport(target=unit, dst_text=str(dst), sparse=True))
+        store.dispatch(StartExport(target=unit, dst_text=str(dst), holes=Holes.LEAVE, unused=Unused.OMIT))
         job_id = next(iter(store.model.jobs))
 
         await wait_until(pilot, lambda: store.model.jobs[job_id].done == 60, timeout=SDK_TIMEOUT, interval=0.02)
@@ -564,11 +589,11 @@ async def test_run_export_cancellation_after_a_partial_write_removes_the_part_fi
     async with app.run_test() as pilot:
         store = _make_store(app)
         source = _WritesPartialThenBlockContentSource()
-        unit = _unit(source)
+        unit = _unit(store, source)
         dst = tmp_path / "out.bin"
         part_path = tmp_path / "out.bin.part"
 
-        store.dispatch(StartExport(target=unit, dst_text=str(dst), sparse=True))
+        store.dispatch(StartExport(target=unit, dst_text=str(dst), holes=Holes.LEAVE, unused=Unused.OMIT))
         job_id = next(iter(store.model.jobs))
         await wait_until(pilot, lambda: source.written.is_set(), timeout=SDK_TIMEOUT, interval=0.02)
 
@@ -590,16 +615,16 @@ async def test_a_promoted_queued_export_actually_runs_to_completion(
     async with app.run_test() as pilot:
         store = _make_store(app)
         first_source = BlockingContentSource()
-        first_unit = _unit(first_source, name="first.bin")
-        second_unit = _unit(_InstantContentSource(), name="second.bin")
+        first_unit = _unit(store, first_source, name="first.bin")
+        second_unit = _unit(store, _InstantContentSource(), name="second.bin")
         first_dst = tmp_path / "first.bin"
         second_dst = tmp_path / "second.bin"
 
-        store.dispatch(StartExport(target=first_unit, dst_text=str(first_dst), sparse=True))
+        store.dispatch(StartExport(target=first_unit, dst_text=str(first_dst), holes=Holes.LEAVE, unused=Unused.OMIT))
         first_job_id = next(iter(store.model.jobs))
         await wait_until(pilot, lambda: first_source.started, timeout=SDK_TIMEOUT, interval=0.02)
 
-        store.dispatch(StartExport(target=second_unit, dst_text=str(second_dst), sparse=True))
+        store.dispatch(StartExport(target=second_unit, dst_text=str(second_dst), holes=Holes.LEAVE, unused=Unused.OMIT))
         assert len(store.model.jobs) == 2
         second_job_id = next(jid for jid in store.model.jobs if jid != first_job_id)
         assert store.model.jobs[second_job_id].status.value == "queued"

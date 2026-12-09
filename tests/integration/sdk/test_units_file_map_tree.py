@@ -29,7 +29,7 @@ async def test_replayed_vault_m365_is_still_browsable_via_file_map_tree(
 
     async with await DedupRepo.open(store, layout) as repo:
         provider = FileMapTreeProvider(repo)
-        top = await provider.children(provider.root())
+        top = (await provider.children(provider.root())).nodes
         # Every file_map path in this sample shares one top-level segment.
         assert [n.name for n in top] == ["LNJAQtstRVxciJWy"]
 
@@ -39,7 +39,7 @@ async def test_replayed_vault_m365_is_still_browsable_via_file_map_tree(
         expected_path = ["DTIQL713Wkjn", "1", "saas_obj"]
         for expected_name in expected_path:
             assert not node.is_leaf
-            children = await provider.children(node)
+            children = (await provider.children(node)).nodes
             assert [c.name for c in children] == [expected_name]
             node = children[0]
         assert node.is_leaf

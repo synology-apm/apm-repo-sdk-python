@@ -101,8 +101,8 @@ files = [
     "docs/conf.py",
 ]
 
-# lz4/boto3/botocore/aioboto3/aiobotocore/dissect.*/smbprotocol/smbclient
-# ship no type stubs or py.typed marker, and examples/'s ntnx_*_py_client/
+# lz4/boto3/botocore/aioboto3/aiobotocore/smbprotocol/smbclient ship no type
+# stubs or py.typed marker, and examples/'s ntnx_*_py_client/
 # iscsi/pyVmomi aren't installed here — the standard mypy escape hatch, not a
 # project-wide relaxation (azure-storage-blob, by contrast, ships its own stubs).
 [[tool.mypy.overrides]]
@@ -128,7 +128,6 @@ module = [
     "botocore.*",
     "aioboto3.*",
     "aiobotocore.*",
-    "dissect.*",
     "smbprotocol.*",
     "smbclient.*",
     "ntnx_vmm_py_client.*",
@@ -174,6 +173,12 @@ extend-immutable-calls = [
     "synology_apm_repo.browser.core.keys.Epoch",
     "synology_apm_repo.browser.core.keys.RequestId",
     "synology_apm_repo.browser.core.keys.JobId",
+    # Field-less frozen dataclasses: one immutable value however often called. Ruff
+    # names an SDK module from its own package root, ``sdk``, inside the SDK.
+    "sdk.units.views.BrowseView",
+    "sdk.units.views.BackupView",
+    "synology_apm_repo.sdk.BrowseView",
+    "synology_apm_repo.sdk.BackupView",
 ]
 
 [tool.ruff.lint.flake8-pytest-style]
@@ -223,8 +228,6 @@ raises-require-match-for = [
     "synology_apm_repo.sdk.profiles.ProfileConfigCorruptError",
     "synology_apm_repo.sdk.profiles.ProfileFieldError",
     "synology_apm_repo.sdk.profiles.ProfileSecretBackendUnavailableError",
-    "synology_apm_repo.sdk.units.content.disk_fs.DiskFilesystemUnavailableError",
-    "synology_apm_repo.sdk.units.content.disk_fs._disk_filesystem.DiskFilesystemUnavailableError",
     "synology_apm_repo.browser.core.connect.validate.ConnectValidationError",
 ]
 

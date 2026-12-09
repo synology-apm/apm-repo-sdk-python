@@ -21,7 +21,7 @@ from synology_apm_repo.browser.strings import (
     BROWSE_VERSIONS_EMPTY_LABEL,
 )
 from synology_apm_repo.sdk.api import Catalog, Repository, Version, Workload
-from synology_apm_repo.sdk.errors import ApmRepoError
+from synology_apm_repo.sdk.errors import StorageBackendError
 from synology_apm_repo.sdk.identifiers import (
     CatalogId,
 )
@@ -38,7 +38,7 @@ async def test_catalogs_fetch_error_shows_an_error_leaf_under_that_repo_node(mon
     @faithful_to(Repository)
     class _FailingRepo:
         async def catalogs(self) -> list[Catalog]:
-            raise ApmRepoError("boom")
+            raise StorageBackendError("boom")
 
     async with open_browse_screen() as (_app, pilot, screen):
         repo = fake_repository()
@@ -60,7 +60,7 @@ async def test_workloads_fetch_error_shows_an_error_leaf_in_column_2() -> None:
         display_name = "catalog"
 
         async def workloads(self) -> list[Workload]:
-            raise ApmRepoError("boom")
+            raise StorageBackendError("boom")
 
     async with open_browse_screen() as (_app, pilot, screen):
         repo = fake_repository()
@@ -100,7 +100,7 @@ async def test_reload_workloads_with_fresh_catalog_reports_an_error_when_the_cat
     repo = fake_repository()
 
     async def _catalog_by_id(catalog_id: CatalogId) -> Catalog | None:
-        raise ApmRepoError("boom")
+        raise StorageBackendError("boom")
 
     monkeypatch.setattr(repo, "catalog_by_id", _catalog_by_id)
     async with open_browse_screen() as (_app, pilot, screen):
@@ -207,7 +207,7 @@ async def test_a_versions_fetch_failure_shows_an_error_row_and_a_reselect_retrie
     async def _versions(w: Workload) -> list[Version]:
         catalog.versions_calls += 1
         if should_fail:
-            raise ApmRepoError("versions boom")
+            raise StorageBackendError("versions boom")
         return [make_version()]
 
     monkeypatch.setattr(catalog, "versions", _versions)

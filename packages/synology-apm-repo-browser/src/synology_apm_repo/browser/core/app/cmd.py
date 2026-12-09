@@ -8,8 +8,10 @@ import dataclasses
 from pathlib import Path
 
 from synology_apm_repo.browser.core.app.model import ExportTarget
-from synology_apm_repo.browser.core.keys import JobId
+from synology_apm_repo.browser.core.keys import JobId, ViewsHandle
 from synology_apm_repo.browser.core.notify import Notify as Notify
+from synology_apm_repo.sdk import Unused
+from synology_apm_repo.sdk.export import Holes
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -21,7 +23,8 @@ class RunExport:
     group: str
     target: ExportTarget
     dst: Path
-    sparse: bool
+    holes: Holes
+    unused: Unused
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -31,4 +34,20 @@ class CancelGroup:
     group: str
 
 
-AppCmd = RunExport | CancelGroup | Notify
+@dataclasses.dataclass(frozen=True, slots=True)
+class HoldViews:
+    """Keeps the views ``views`` holds open for an export until its ``ReleaseViews``,
+    whoever else releases them meanwhile."""
+
+    views: ViewsHandle
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class ReleaseViews:
+    """Ends a ``HoldViews`` for an export that never ran (cancelled while queued); one
+    that ran releases them itself."""
+
+    views: ViewsHandle
+
+
+AppCmd = RunExport | CancelGroup | HoldViews | ReleaseViews | Notify

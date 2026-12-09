@@ -39,5 +39,5 @@ def test_clean_repo_reports_no_findings_replayed(
     monkeypatch.setattr(verify_reachable, "versions", only_the_fs_version)
     patch_profile_store("cli_verify_vault_plain_clean.json.gz")
     result = invoke(["--json", "verify", "--profile", "anything"])
-    assert json.loads(result.stdout) == {"level": "quick", "problem_count": 0, "findings": []}
+    assert json.loads(result.stdout) == {"level": "quick", "scope": ["repository"], "problem_count": 0, "findings": []}
     assert [version.version_uid for version in walked] == [VAULT_PLAIN_FS_VERSION_UID]

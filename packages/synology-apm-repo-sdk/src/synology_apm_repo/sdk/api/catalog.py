@@ -1,27 +1,29 @@
-"""``Catalog``: one catalog's workload/version/provider operations, as
+"""``Catalog``: one catalog's workload/version operations, as
 returned by ``Repository.catalogs()``/``Repository.catalog_by_id()``; and the
 frames a ref lands on."""
 
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 
 from ..catalog.connection import Connection
-from ..catalog.version import Version, version_by_uid, versions
-from ..catalog.workload import DEVICE_TARGET_TYPES, Workload, workload_by_id, workloads
+from ..catalog.version import Version, version_by_uid, version_count, versions
+from ..catalog.workload import Workload, workload_by_id, workloads
 from ..dedup.repository import DedupRepo
 from ..errors import InvalidArgumentError, NotFoundError, NotRestorableError
-from ..findings import Finding, VerifyLevel, VerifyTuning
+from ..findings import Finding, VerifyOptions, VerifyScope
 from ..format.repo_info import RepoInfo
 from ..identifiers import CatalogId, VersionUid, WorkloadId, resolve_catalog_id
+from ..presentation.format import quote
 from ..presentation.progress import ProgressCallback
-from ..units.base import ClosableUnitProvider, Node, RestorableUnit
-from ..units.dispatch import provider_for, saas_provider_for
-from ..units.node_ref import ambiguous_matches, match_display_name, version_pairs, workload_pairs
-from ..units.saas.raw_object import RawObjectProvider
+from ..units.base import Node, RestorableUnit
+from ..units.node_ref import NodeRef, ambiguous_matches, match_display_name, version_pairs, workload_pairs
 from ..units.saas.stream import SaasStreamCache
+from ..units.unit_provider import ClosableUnitProvider
+from ..units.verify_guest import verify_guests
 from ..units.verify_reachable import verify_reachable
+from ..units.version_views import Located, Location, VersionViews
 from .key_manager import KeyManager
 from .provider_registry import ProviderRegistry
 
@@ -47,45 +49,41 @@ class WorkloadFrame:
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
-class NodeFrame:
-    """A ref that reached a node in a version's tree. A version always
-    continues into its tree, so a ref naming one lands on its root node.
-    ``catalog``/``workload``/``version`` are kept for breadcrumbs and are
-    ``None`` for a raw ref. The owning ``Repository`` tracks ``provider``
-    until ``Repository.release_provider`` or the repository's close."""
+class VersionFrame:
+    """A ref that went into a version: where it landed there (``location``: the node it
+    names, what it names in the version's other view, or nothing), read through
+    ``views``. The owning ``Repository`` tracks ``views`` until ``Repository.release``
+    or the repository's close."""
+
+    catalog: Catalog
+    workload: Workload
+    version: Version
+    views: VersionViews
+    location: Location
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class RawFrame:
+    """A raw ref's node in the diagnostic ``file_map`` tree, read by ``provider``, which
+    the owning ``Repository`` tracks until ``Repository.release`` or its close."""
 
     provider: ClosableUnitProvider
     node: Node
-    catalog: Catalog | None = None
-    workload: Workload | None = None
-    version: Version | None = None
 
     async def unit(self) -> RestorableUnit:
-        """The restorable item this frame's node names. It reads through
-        ``provider``, so release that provider only once done with the item.
+        """The restorable item ``node`` names (``UnitProvider.unit``).
 
         Raises:
             NotRestorableError: The node is a folder.
         """
         if not self.node.is_leaf:
-            raise NotRestorableError(f"{self.node.name!r} is not a single restorable item")
+            raise NotRestorableError(f"{quote(self.node.name)} is not a single restorable item")
         return await self.provider.unit(self.node)
 
 
-@dataclasses.dataclass(frozen=True, slots=True)
-class RawView:
-    """Asks for a SaaS version's raw view: its object-name index listed
-    as-is by ``RawObjectProvider``, with no application-layer decoding — a
-    diagnostic view exposing internal names and object ids. A device
-    version has no raw view and ignores it.
-
-    Attributes:
-        object_db_id: List this ObjectDB's objects by id
-            (``"<streamUuid>_<offset>_<length>"``) instead of the index's
-            named entries.
-    """
-
-    object_db_id: str | None = None
+type Reached = Located | RawFrame
+"""A node a ref reached (``Repository.resolve``), in a version or in the ``file_map``
+tree."""
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -97,9 +95,8 @@ class VersionLocation:
     version: Version
 
 
-# Where a ref lands: ``Repository.locate`` returns any of these,
-# ``Repository.resolve`` only a ``NodeFrame``.
-Frame = RootFrame | CatalogFrame | WorkloadFrame | NodeFrame
+# Where a ref lands (``Repository.locate``).
+Frame = RootFrame | CatalogFrame | WorkloadFrame | VersionFrame | RawFrame
 
 
 class Catalog:
@@ -112,7 +109,7 @@ class Catalog:
     ``versions``, ``version_by_uid`` and ``verify`` raise
     ``KeyRequiredError``/``KeyMismatchError`` before any I/O while the
     owning repository is encrypted and not key-verified.
-    Providers it hands out are tracked and closed by the owning
+    The ``VersionViews`` it hands out are tracked and closed by the owning
     ``Repository``; ``Catalog`` itself has no ``close()``.
     """
 
@@ -166,6 +163,12 @@ class Catalog:
         self._keys.require_verified()
         return await versions(self._dedup_repo, workload, include_deleted=include_deleted)
 
+    async def version_count(self) -> int:
+        """This catalog's versions, deleted and unbrowsable ones included: its
+        ``copy_target_version`` rows, counted without decrypting any."""
+        self._keys.require_verified()
+        return await version_count(self._dedup_repo, self.connection.connection_config_id)
+
     async def version_by_uid(self, workload_id: WorkloadId, version_uid: VersionUid) -> VersionLocation | None:
         """The version ``version_uid`` of workload ``workload_id``, deleted
         or not, looked up by id. ``None`` unless that
@@ -182,39 +185,22 @@ class Catalog:
         workload = await workload_by_id(self._dedup_repo, workload_id)
         return VersionLocation(self, workload, version) if workload is not None else None
 
-    async def provider(self, version: Version, *, raw: RawView | None = None) -> ClosableUnitProvider:
-        """Dispatches ``version`` to the right ``UnitProvider`` by
-        ``target_type``/``Workload.sub_type``, degrading to
-        ``RawObjectProvider`` when nothing recognizes it; ``raw`` asks for
-        that raw view directly.
-
-        Raises:
-            NotFoundError: ``raw.object_db_id`` is malformed or names
-                another stream.
-        """
-        return await _provider_for_version(
-            self._dedup_repo,
-            version,
-            saas_streams=self._saas_streams,
-            raw=raw,
-            track=self._providers.track,
-        )
+    async def open_version(self, version: Version) -> VersionViews:
+        """Every view of ``version`` (``VersionViews``), opening nothing yet. The owning
+        ``Repository`` tracks it until ``Repository.release`` or the repository's close."""
+        return self._providers.track(VersionViews.of(self._dedup_repo, version, self._saas_streams))
 
     async def verify(
-        self,
-        level: VerifyLevel = VerifyLevel.QUICK,
-        *,
-        progress: ProgressCallback | None = None,
-        tuning: VerifyTuning | None = None,
+        self, options: VerifyOptions | None = None, *, progress: ProgressCallback | None = None
     ) -> list[Finding]:
         """Integrity check over this catalog's ``DedupRepo`` — on a vault,
         the same check as every sibling catalog's, not one scoped to this
         catalog's rows.
 
         Args:
-            level: How deep to check.
+            options: What to check and how (default ``VerifyOptions()``), as
+                for ``Repository.verify``.
             progress: Receives a ``Progress`` snapshot as checking advances.
-            tuning: How the check spreads its reads (default ``VerifyTuning()``).
 
         Returns:
             Every ``Finding`` from the check.
@@ -222,69 +208,84 @@ class Catalog:
         Raises:
             StorageBackendError: A store call failed mid-check.
         """
+        options = options if options is not None else VerifyOptions()
+        scope = options.scope
         self._keys.require_verified()
-        return await verify_reachable(self._dedup_repo, level, progress=progress, tuning=tuning)
+        findings: list[Finding] = []
+        if VerifyScope.REPOSITORY in scope:
+            findings += await verify_reachable(
+                self._dedup_repo, options.level, progress=progress, tuning=options.tuning
+            )
+        if VerifyScope.GUEST in scope:
+            data = VerifyScope.GUEST_DATA in scope
+            findings += await verify_guests(self._dedup_repo, data=data, progress=progress)
+        return findings
 
-    async def locate(self, segments: Sequence[str], *, raw: RawView | None = None) -> WorkloadFrame | NodeFrame:
-        """Walks human-ref display names below this catalog: workload ->
-        version -> item, as far as ``segments`` go.
+    async def locate(self, ref: NodeRef) -> WorkloadFrame | VersionFrame:
+        """Walks human ref ``ref``, whose first segment names this catalog, down its
+        display names: workload -> version -> item, as far as its segments go, reading
+        the version in ``ref.view`` (``VersionViews.locate``).
 
         Args:
-            segments: The ref's segments below the catalog.
-            raw: Passed to ``provider()``.
+            ref: A human ref of at least a catalog and a workload segment.
 
         Returns:
             The frame the last segment reached.
 
         Raises:
-            ValueError: ``segments`` is empty.
-            NotFoundError: A segment matches nothing.
-            InvalidArgumentError: A segment matches ambiguously.
+            ValueError: ``ref`` names no workload.
+            NotFoundError: A workload or version segment matches nothing.
+            InvalidArgumentError: A segment matches ambiguously, or ``ref.view`` is an
+                ``ObjectIndexView`` and its version is not a SaaS version.
             KeyRequiredError: The repository is encrypted and no key was
                 supplied.
             KeyMismatchError: The last key supplied was rejected.
         """
-        if not segments:
+        segments = ref.segments
+        if len(segments) < 2:
             raise ValueError("Catalog.locate needs at least a workload segment")
+        workload, version = await self.walk_version(segments[1:3])
+        if version is None:
+            return WorkloadFrame(self, workload)
+        return await frame_in_version(self, workload, version, ref, providers=self._providers)
+
+    async def walk_version(self, names: Sequence[str]) -> tuple[Workload, Version | None]:
+        """The workload ``names[0]`` names and, when given, its version ``names[1]``
+        names (display names, ``disambiguate`` suffixes included).
+
+        Raises:
+            NotFoundError: A name matches nothing.
+            InvalidArgumentError: A name matches ambiguously.
+            KeyRequiredError: The repository is encrypted and no key was supplied.
+            KeyMismatchError: The last key supplied was rejected.
+        """
         workloads_list = await self.workloads()
         pairs, hints = workload_pairs(workloads_list)
-        workload = match_or_raise(segments[0], pairs, workloads_list, kind="workload", hints=hints)
-        if len(segments) == 1:
-            return WorkloadFrame(self, workload)
-
+        workload = match_or_raise(names[0], pairs, workloads_list, kind="workload", hints=hints)
+        if len(names) < 2:
+            return workload, None
         versions_list = await self.versions(workload)
-        version = match_or_raise(segments[1], version_pairs(versions_list), versions_list, kind="version")
-        provider = await self.provider(version, raw=raw)
-        try:
-            node = provider.root()
-            for name in segments[2:]:
-                if node.is_leaf:
-                    raise NotFoundError(f"ref names more levels than the tree has (stopped at {node.name!r})", ref=name)
-                children = await provider.children(node)
-                node = match_or_raise(name, [(c.name, str(c.ref)) for c in children], children, kind="item")
-        except BaseException as exc:
-            # The caller never sees this provider, so it can't release it.
-            await self._providers.release_after(exc, provider)
-            raise
-        return NodeFrame(provider, node, catalog=self, workload=workload, version=version)
+        return workload, match_or_raise(names[1], version_pairs(versions_list), versions_list, kind="version")
 
 
-async def _provider_for_version(
-    dedup_repo: DedupRepo,
+async def frame_in_version(
+    catalog: Catalog,
+    workload: Workload,
     version: Version,
+    ref: NodeRef,
     *,
-    saas_streams: SaasStreamCache,
-    raw: RawView | None,
-    track: Callable[[ClosableUnitProvider], ClosableUnitProvider],
-) -> ClosableUnitProvider:
-    if version.target_type in DEVICE_TARGET_TYPES:
-        return track(await provider_for(dedup_repo, version))
-    if raw is not None:
-        return track(await RawObjectProvider.create(dedup_repo, version, saas_streams, object_db_id=raw.object_db_id))
-    workload = await workload_by_id(dedup_repo, version.workload_id)
-    if workload is None:
-        return track(await RawObjectProvider.create(dedup_repo, version, saas_streams))
-    return track(await saas_provider_for(dedup_repo, workload, version, saas_streams))
+    providers: ProviderRegistry,
+) -> VersionFrame:
+    """Where ``ref`` lands in ``version`` read in ``ref.view``, through a new
+    ``VersionViews``; ``providers`` is the registry ``catalog`` tracks with."""
+    views = await catalog.open_version(version)
+    try:
+        location = await views.locate(ref.view, ref)
+    except BaseException as exc:
+        # The caller never sees these views, so it can't release them.
+        await providers.release_after(exc, views)
+        raise
+    return VersionFrame(catalog, workload, version, views, location)
 
 
 def match_or_raise[T](
@@ -304,8 +305,8 @@ def match_or_raise[T](
     candidates = ambiguous_matches(segment, pairs, hints=hints)
     if candidates:
         raise InvalidArgumentError(
-            f"{kind} named {segment!r} is ambiguous ({len(candidates)} matches) — "
-            f"use one of: {', '.join(repr(c) for c in candidates)}",
+            f"{kind} named {quote(segment)} is ambiguous ({len(candidates)} matches) — "
+            f"use one of: {', '.join(quote(c) for c in candidates)}",
             ref=segment,
         )
-    raise NotFoundError(f"no {kind} named {segment!r}", ref=segment)
+    raise NotFoundError(f"no {kind} named {quote(segment)}", ref=segment)

@@ -5,17 +5,20 @@ from __future__ import annotations
 
 import asyncio
 import json
+from typing import Self
 
 import pytest
 
 from support.fakes import faithful_to
+from support.refs import browse_ref
 from synology_apm_repo.browser.runtime.list_overview import ListOverview, load_list_overview
-from synology_apm_repo.sdk.errors import ApmRepoError
-from synology_apm_repo.sdk.export import ExportResult, ExportWriter
-from synology_apm_repo.sdk.units.base import ContentSource, Node, RestorableUnit, UnitProvider
-from synology_apm_repo.sdk.units.node_ref import NodeRef
+from synology_apm_repo.sdk import Page
+from synology_apm_repo.sdk.errors import ApmRepoError, StorageBackendError
+from synology_apm_repo.sdk.export import ExportContext, ExportResult, ExportWriter
+from synology_apm_repo.sdk.units.base import ContentSource, Node, RestorableUnit
+from synology_apm_repo.sdk.units.unit_provider import UnitProvider
 
-_LIST = Node(ref=NodeRef("repo", ("list",)), name="MyList", is_leaf=False)
+_LIST = Node(ref=browse_ref("repo", "list"), name="MyList", is_leaf=False)
 
 
 @faithful_to(ContentSource)
@@ -40,25 +43,19 @@ class _Content:
     async def planned_bytes(self, start: int, end: int) -> int:
         return end - start
 
-    async def export_range(
-        self,
-        sink: ExportWriter,
-        start: int,
-        end: int,
-        *,
-        sparse: bool = True,
-        progress: object = None,
-        tuning: object = None,
-    ) -> ExportResult:
+    async def export_range(self, sink: ExportWriter, start: int, end: int, ctx: ExportContext, /) -> ExportResult:
         raise AssertionError("not used in this test")
+
+    def once(self) -> Self:
+        return self
 
 
 def _item(name: str, data: bytes | BaseException, *, is_leaf: bool = True) -> tuple[Node, _Content]:
-    return Node(ref=NodeRef("repo", ("list", name)), name=name, is_leaf=is_leaf), _Content(data)
+    return Node(ref=browse_ref("repo", "list", name), name=name, is_leaf=is_leaf), _Content(data)
 
 
 @faithful_to(UnitProvider)
-class _Provider:
+class _Provider(UnitProvider):
     def __init__(
         self, items: list[tuple[Node, _Content]], *, list_error: ApmRepoError | None = None, overlap: int = 1
     ) -> None:
@@ -74,13 +71,13 @@ class _Provider:
     def root(self) -> Node:
         return _LIST
 
-    async def children(self, node: Node, offset: int = 0, limit: int | None = None) -> list[Node]:
+    async def children(self, node: Node, offset: int = 0, limit: int | None = None) -> Page:
         self.children_calls.append((offset, limit))
         if self._list_error is not None:
             raise self._list_error
-        return [child for child, _ in self._items][:limit]
+        return Page([child for child, _ in self._items][:limit])
 
-    async def unit(self, node: Node) -> RestorableUnit:
+    async def _open(self, node: Node) -> RestorableUnit:
         self.in_flight += 1
         self.max_in_flight = max(self.max_in_flight, self.in_flight)
         if self.in_flight >= self._overlap:
@@ -163,7 +160,7 @@ async def test_loading_never_exceeds_the_concurrency_bound() -> None:
 
 
 async def test_a_listing_failure_propagates_to_the_caller() -> None:
-    provider = _Provider([], list_error=ApmRepoError("cannot list"))
+    provider = _Provider([], list_error=StorageBackendError("cannot list"))
 
     with pytest.raises(ApmRepoError, match="cannot list"):
         await _load(provider)

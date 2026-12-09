@@ -9,25 +9,24 @@ from typing import ClassVar, override
 from textual.app import ComposeResult
 from textual.binding import Binding, BindingType
 from textual.containers import Vertical
-from textual.screen import ModalScreen
 from textual.widgets import DataTable, Static
 
 from synology_apm_repo.browser.core.app.msg import CancelJobRequested
 from synology_apm_repo.browser.core.keys import JobId
 from synology_apm_repo.browser.keymap import COMMON_BINDINGS
 from synology_apm_repo.browser.screens._shared import (
-    AppStateMixin,
-    DelegatesCommonActions,
+    BrowserModal,
     forward_to_focused,
     modal_box_css,
 )
 from synology_apm_repo.browser.strings import WORKLIST_COLUMNS, WORKLIST_EMPTY_STATUS, WORKLIST_HINT
 from synology_apm_repo.browser.widgets.filter_debounce import Debouncer
+from synology_apm_repo.sdk.presentation import safe
 
 
-class WorklistScreen(AppStateMixin, DelegatesCommonActions, ModalScreen[None]):
-    """``DelegatesCommonActions`` routes ``COMMON_BINDINGS``' ``q``/``d``/``?``
-    to the App; ``j``/``k`` are forwarded to the ``DataTable`` here, since
+class WorklistScreen(BrowserModal[None]):
+    """Binds ``COMMON_BINDINGS``, which ``BrowserModal`` hands to the App;
+    ``j``/``k`` are forwarded to the ``DataTable`` here, since
     this isn't a ``NavigableScreen``. With no ``Footer``, ``WORKLIST_HINT``
     is the key hint."""
 
@@ -85,7 +84,7 @@ class WorklistScreen(AppStateMixin, DelegatesCommonActions, ModalScreen[None]):
             else:
                 progress = "-"
             table.add_row(
-                f"{job.label} ({job.position})" if job.position else job.label,
+                safe(f"{job.label} ({job.position})" if job.position else job.label),
                 job.size_text or "-",
                 progress,
                 job.rate_text or "-",

@@ -14,10 +14,9 @@ from typing import ClassVar, override
 from textual.app import ComposeResult
 from textual.binding import ActiveBinding, Binding, BindingType
 from textual.containers import Vertical, VerticalScroll
-from textual.screen import ModalScreen
 from textual.widgets import Static
 
-from synology_apm_repo.browser.screens._shared import modal_box_css
+from synology_apm_repo.browser.screens._shared import BrowserModal, modal_box_css
 from synology_apm_repo.browser.strings import HELP_TITLE
 
 #: ``action name -> (category, row_key, description)``, in display order; a
@@ -46,12 +45,13 @@ _ACTION_CATEGORY: dict[str, tuple[str, str, str]] = {
     "verify": ("Verify", "verify", "Verify key"),  # KeyDialog's own Enter, unrelated to Repository.verify
     # Browse & view
     "show_detail": ("Browse & view", "show_detail", "Detail"),
+    "folder_size": ("Browse & view", "folder_size", "Folder size"),
     "hex_preview": ("Browse & view", "hex_preview", "Hex"),
-    "load_more": ("Browse & view", "load_more", "Load more"),
     "refresh": ("Browse & view", "refresh", "Refresh"),
     "filter": ("Browse & view", "filter", "Filter"),
     "copy_ref": ("Browse & view", "copy_ref", "Copy ref"),
     "goto_ref": ("Browse & view", "goto_ref", "Goto ref"),
+    "switch_view": ("Browse & view", "switch_view", "Backup items / files"),
     # Connect
     "connect_remote": ("Connect", "connect_remote", "Connect"),
     # Global -- reachable from (almost) anywhere.
@@ -63,7 +63,7 @@ _ACTION_CATEGORY: dict[str, tuple[str, str, str]] = {
 }
 
 
-class HelpScreen(ModalScreen[None]):
+class HelpScreen(BrowserModal[None]):
     """Binds only Esc; the App's ``q``/``d``/``?`` don't reach past a
     modal."""
 

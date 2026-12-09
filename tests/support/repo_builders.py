@@ -306,7 +306,7 @@ def write_inf(path: Path, entries: dict[int, tuple[int, int]]) -> None:
 
 def write_inf_and_fgp(pool_root: Path, plaintexts: list[bytes], *, wrong_digest_idx: int | None = None) -> None:
     """One ``.inf``/``.fgp`` pair holding every chunk's real SHA-256
-    fingerprint for bucket 0, so ``Pool.verify_fingerprints`` passes and a
+    fingerprint for bucket 0, so ``Pool.place_chunks``' fingerprint check passes and a
     FULL verify reports no "no fingerprint data" finding. ``wrong_digest_idx``
     stores a wrong digest for that one chunk."""
     buf = bytearray(_ALLOC_TABLE_OFFSET + 1024 * 8)

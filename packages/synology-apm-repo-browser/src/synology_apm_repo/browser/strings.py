@@ -29,7 +29,14 @@ CONNECT_BACKEND_LOCAL_LABEL = "Local"
 CONNECT_BACKEND_S3_LABEL = "S3"
 CONNECT_BACKEND_AZURE_LABEL = "Azure"
 CONNECT_BACKEND_SMB_LABEL = "SMB"
-CONNECT_LOCAL_PROMPT = 'Browse or type a directory path (select ".." to go up):'
+CONNECT_LOCAL_PROMPT = 'Open a folder (".." goes up, to drives and volumes at the top) or type its path:'
+CONNECT_LOCAL_UP = ".."
+CONNECT_LOCAL_PLACE_HOME = "Home"
+CONNECT_LOCAL_PLACE_CWD = "Current directory"
+CONNECT_LOCAL_LOADING = "reading..."
+CONNECT_LOCAL_CANNOT_READ = "cannot read: {reason}"
+CONNECT_LOCAL_HIDDEN = "{count} hidden {folders} (Ctrl+T to show)"
+CONNECT_LOCAL_HIDDEN_SHOWN = "{count} hidden {folders} shown (Ctrl+T to hide)"
 CONNECT_SUBMIT_LABEL = "Connect"
 CONNECT_SUBMIT_LABEL_LOCAL = "Open"
 CONNECT_CANCEL_LABEL = "Cancel"
@@ -75,17 +82,26 @@ CONNECT_SMB_INVALID_PORT_WARNING = "port must be a whole number"
 UNIT_NOTHING_SELECTED_WARNING = "select an item to export first"
 UNIT_FILTER_PLACEHOLDER = "filter (Esc to clear)"
 UNIT_HEX_NOTHING_SELECTED_WARNING = "select a leaf item first"
+UNIT_FOLDER_SIZE_NOTHING_SELECTED_WARNING = "select a folder first"
 UNIT_HEX_NEEDS_VERBOSE_WARNING = "press d to enable verbose mode first"
 UNIT_COPY_REF_NOTHING_SELECTED_WARNING = "select an item to copy its ref first"
 UNIT_COPY_REF_NOTIFY = "copied ref to clipboard"
+#: What a version of disks shows in each view.
+UNIT_VIEW_BROWSE_LABEL = "files"
+UNIT_VIEW_BACKUP_LABEL = "backup items"
+UNIT_VIEW_BREADCRUMB = "{version} · {view}"
 
-# -- pagination ("load more", ``+``) ---------------------------------------
+# -- pages (``+``/``-``) ------------------------------------------------------
 
-UNIT_LOAD_MORE_NOTIFY = "loaded {loaded} more ({total} total)"
-UNIT_LOAD_MORE_NOTHING_TO_LOAD_WARNING = "nothing loaded under this level yet — expand it first"
-UNIT_LOAD_MORE_ALREADY_COMPLETE_WARNING = "everything at this level is already loaded"
-UNIT_LOAD_MORE_ALREADY_LOADING_WARNING = "already loading more — please wait"
-UNIT_FILTER_PARTIAL_LOAD_WARNING = "filtering only the {loaded} items loaded so far — press + to load more first"
+UNIT_PAGE_LABEL = "items {first}-{last} ({hints})"
+UNIT_PAGE_EMPTY_LABEL = "no items from {first} on ({hints})"
+UNIT_PAGE_PREVIOUS_HINT = "- previous"
+UNIT_PAGE_NEXT_HINT = "+ next"
+UNIT_PAGE_NOTHING_LOADED_WARNING = "nothing loaded under this level yet — expand it first"
+UNIT_PAGE_LAST_WARNING = "this is the last page"
+UNIT_PAGE_FIRST_WARNING = "this is the first page"
+UNIT_PAGE_LOADING_WARNING = "already turning the page — please wait"
+UNIT_FILTER_PARTIAL_LOAD_WARNING = "filtering only this page's {loaded} items — + and - turn the page"
 
 # -- goto-ref (``g``) -------------------------------------------------------
 

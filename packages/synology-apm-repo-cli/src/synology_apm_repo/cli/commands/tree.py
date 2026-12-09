@@ -1,110 +1,132 @@
 """``synology-apm-repo-cli tree <ref>`` — recursive listing, depth-limited
 so a huge item tree (thousands of mail/Drive items) doesn't get dumped in
 full by accident.
+
+``--json`` prints ``{"entries": [...], "notes": [...]}`` as ``ls`` does: an entry is
+``ls``'s plus ``is_leaf``, ``children`` and, for a folder that leaves something out,
+its own ``notes``; the top-level ``notes`` are those of a version's root, whose entries
+are listed at the top level.
 """
 
 from __future__ import annotations
 
 import asyncio
 import dataclasses
+from contextlib import aclosing
 from typing import Annotated, assert_never
 
 import typer
 
 from synology_apm_repo.cli.asyncio_support import typer_async
-from synology_apm_repo.cli.browse import walked_ref
+from synology_apm_repo.cli.browse import Walked, walked_ref
 from synology_apm_repo.cli.consoles import console
 from synology_apm_repo.cli.naming import (
-    NodeFields,
-    NodeJsonFields,
     named_catalogs,
     named_versions,
     named_workloads,
-    node_fields,
+    node_json,
     node_suffix,
+    note_json,
+    note_line,
 )
-from synology_apm_repo.cli.options import KeyOption, ObjectDbIdOption, ProfileOption
+from synology_apm_repo.cli.options import KeyOption, NoBrowseOption, ObjectDbIdOption, ProfileOption, ref_view
 from synology_apm_repo.cli.paging import render
 from synology_apm_repo.cli.state import CliState
 from synology_apm_repo.cli.strings import REF_HELP_TREE, SHOW_REF_HELP, TREE_DEPTH_HELP
 from synology_apm_repo.sdk import (
     Catalog,
     CatalogFrame,
-    Frame,
+    FolderNote,
+    Located,
     Node,
-    NodeFrame,
+    RawFrame,
     Repository,
     RootFrame,
+    TreeWalkOptions,
     UnitProvider,
     Workload,
     WorkloadFrame,
 )
-from synology_apm_repo.sdk.presentation import safe
+from synology_apm_repo.sdk.presentation import safe, visible
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class TreeEntry:
     name: str
-    #: ``"catalog"``/``"workload"``/``"version"``, or an item's
-    #: ``node_kind_label`` — the ``kind`` ``ls`` prints for the same entry.
+    #: ``"catalog"``/``"workload"``/``"version"``; empty for an item, whose ``kind``
+    #: comes from its ``node``, and for a bare list (``_result_for_frame``).
     kind: str
     is_leaf: bool
-    size: int | None = None
-    #: An item-tree entry's ``naming.node_fields`` — the same fields ``ls``
-    #: shows for that node; ``None`` for a catalog/workload/version-level
-    #: entry, which has no ``Node`` of its own.
-    fields: NodeFields | None = None
+    #: An item-tree entry's node, shown as ``ls`` shows it; ``None`` for a
+    #: catalog/workload/version-level entry, which has no ``Node`` of its own.
+    node: Node | None = None
     children: list[TreeEntry] = dataclasses.field(default_factory=list)
+    #: What the listed folder leaves out (``Page.notes``).
+    notes: list[FolderNote] = dataclasses.field(default_factory=list)
 
 
-async def _node_entry(
-    node: Node, provider: UnitProvider | None, depth: int, *, show_ref: bool, fs_path: str
-) -> TreeEntry:
-    # Serial, unlike the catalog-level gathers below: children() reads one
-    # shared local aiosqlite connection or an in-memory index, so gathering
-    # gains no wall-clock time and multiplies peak memory at item-tree scale.
-    children: list[TreeEntry] = []
-    if provider is not None and not node.is_leaf and depth > 0:
-        children = [
-            await _node_entry(child, provider, depth - 1, show_ref=show_ref, fs_path=fs_path)
-            for child in await provider.children(node)
-        ]
-    fields = node_fields(node, show_ref=show_ref, fs_path=fs_path)
-    return TreeEntry(
-        name=node.name, kind=fields.kind, is_leaf=node.is_leaf, size=node.size, fields=fields, children=children
-    )
+@dataclasses.dataclass(frozen=True, slots=True)
+class _Show:
+    """How entries are shown: refs relative to ``fs_path`` (``None`` without ``--ref``)."""
+
+    fs_path: str | None
+    verbose: bool
 
 
-def _entry_to_json(entry: TreeEntry) -> dict[str, object]:
-    """``entry``'s fields as a ``--json`` payload: ``ls --json``'s row keys
-    (``name``/``kind``/``size``, and for an item whichever of
-    ``ref``/``file_state``/``diagnostic`` apply) plus ``is_leaf`` and
-    ``children``."""
-    payload: dict[str, object] = {"name": entry.name, "kind": entry.kind, "size": entry.size, "is_leaf": entry.is_leaf}
-    if entry.fields is not None:
-        node_json: NodeJsonFields = {}
-        entry.fields.write_json_fields(node_json)
-        payload.update(node_json)
-    payload["children"] = [_entry_to_json(child) for child in entry.children]
+def _item_entry(node: Node) -> TreeEntry:
+    return TreeEntry(name=node.name, kind="", is_leaf=node.is_leaf, node=node)
+
+
+async def _node_entry(node: Node, provider: UnitProvider | None, depth: int) -> TreeEntry:
+    """``node`` with ``depth`` levels of folders below it (``UnitProvider.walk``)."""
+    top = _item_entry(node)
+    if provider is None or node.is_leaf or depth < 1:
+        return top
+    # The folders listed, waiting for their batch.
+    folders = {node.ref: top}
+    async with aclosing(provider.walk(node, TreeWalkOptions(max_depth=depth))) as batches:
+        async for batch in batches:
+            if batch.failed is not None:
+                raise batch.failed
+            folder = folders.pop(batch.dir.ref)
+            folder.notes.extend(batch.notes)
+            for child in batch.entries:
+                folder.children.append(entry := _item_entry(child))
+                if not child.is_leaf:
+                    folders[child.ref] = entry
+    return top
+
+
+def _entry_to_json(entry: TreeEntry, show: _Show) -> dict[str, object]:
+    """``entry`` as a ``--json`` object: ``ls --json``'s entry plus ``is_leaf``,
+    ``children`` and, where the folder leaves something out, ``notes``."""
+    if entry.node is not None:
+        payload = node_json(entry.node, fs_path=show.fs_path)
+    else:
+        payload = {"name": entry.name, "kind": entry.kind, "size": None}
+    payload["is_leaf"] = entry.is_leaf
+    payload["children"] = [_entry_to_json(child, show) for child in entry.children]
+    if entry.notes:
+        payload["notes"] = [note_json(note, fs_path=show.fs_path) for note in entry.notes]
     return payload
 
 
-def _render_human(entry: TreeEntry, indent: str = "") -> None:
+def _render_human(entry: TreeEntry, show: _Show, indent: str = "") -> None:
     marker = "" if entry.is_leaf else "/"
-    fields = entry.fields
-    suffix = (
-        node_suffix(ref=fields.ref, file_state=fields.file_state.value, diagnostic=fields.diagnostic)
-        if fields is not None
-        else ""
-    )
-    console.print(f"{indent}{safe(entry.name)}{marker}{suffix}")
+    if entry.node is not None:
+        suffix = node_suffix(entry.node, fs_path=show.fs_path, verbose=show.verbose, with_size=False)
+        console.print(f"{indent}{safe(visible(entry.node.name))}{marker}{suffix}")
+    else:
+        console.print(f"{indent}{safe(visible(entry.name))}{marker}")
     for child in entry.children:
-        _render_human(child, indent + "  ")
+        _render_human(child, show, indent + "  ")
+    for note in entry.notes:
+        console.print(f"{indent}  {note_line(note)}")
 
 
-def _render_human_entries(entries: list[TreeEntry], indent: str = "") -> None:
+def _render_human_entries(entries: list[TreeEntry], show: _Show) -> None:
     for entry in entries:
-        _render_human(entry, indent)
+        _render_human(entry, show)
 
 
 async def _version_entries(catalog: Catalog, workload: Workload) -> list[TreeEntry]:
@@ -156,24 +178,21 @@ async def _root_catalog_entries(repo: Repository, depth: int) -> list[TreeEntry]
     ]
 
 
-async def _result_for_frame(
-    repo: Repository, frame: Frame, *, depth: int, show_ref: bool, fs_path: str
-) -> TreeEntry | list[TreeEntry]:
+async def _result_for_frame(repo: Repository, frame: Walked, *, depth: int) -> TreeEntry:
+    """The tree at ``frame``; a bare list (the repository's catalogs, a version's
+    entries) is the children of an entry with no ``node`` and an empty ``kind``."""
     match frame:
         case RootFrame():
-            return await _root_catalog_entries(repo, depth)
-        case NodeFrame():
+            return TreeEntry(name="", kind="", is_leaf=False, children=await _root_catalog_entries(repo, depth))
+        case Located() | RawFrame():
             if frame.node.is_leaf:
-                return await _node_entry(frame.node, None, 0, show_ref=show_ref, fs_path=fs_path)
+                return await _node_entry(frame.node, None, 0)
             if frame.node == frame.provider.root():
-                # The provider's placeholder root (e.g. "Devices"/"Disks"):
-                # list its children at top level rather than under it.
-                children = await frame.provider.children(frame.node)
-                return [
-                    await _node_entry(child, frame.provider, depth, show_ref=show_ref, fs_path=fs_path)
-                    for child in children
-                ]
-            return await _node_entry(frame.node, frame.provider, depth, show_ref=show_ref, fs_path=fs_path)
+                # A version's root (its label, e.g. "Disks", is no addressable entry):
+                # its entries at the top level, its notes as the listing's.
+                root = await _node_entry(frame.node, frame.provider, depth + 1)
+                return dataclasses.replace(root, node=None)
+            return await _node_entry(frame.node, frame.provider, depth)
         case CatalogFrame() | WorkloadFrame():
             return await _catalog_tree(frame, depth)
         case _:
@@ -187,24 +206,29 @@ async def tree(
     key: KeyOption = None,
     depth: Annotated[int, typer.Option("--depth", help=TREE_DEPTH_HELP)] = 3,
     show_ref: Annotated[bool, typer.Option("--ref", help=SHOW_REF_HELP)] = False,
+    no_browse: NoBrowseOption = False,
     object_db_id: ObjectDbIdOption = None,
     profile: ProfileOption = None,
 ) -> None:
     """Recursively list everything under REF, up to --depth levels deep."""
     state: CliState = ctx.obj
-    async with walked_ref(state, ref, key, profile=profile, object_db_id=object_db_id, show_ref=show_ref) as walked:
-        result = await _result_for_frame(
-            walked.repo, walked.frame, depth=depth, show_ref=walked.show_ref, fs_path=walked.fs_path
-        )
+    view = ref_view(ctx, no_browse=no_browse, object_db_id=object_db_id)
+    async with walked_ref(state, ref, key, profile=profile, view=view, show_ref=show_ref) as walked:
+        result = await _result_for_frame(walked.repo, walked.frame, depth=depth)
+        show = _Show(walked.fs_path if walked.show_ref else None, state.verbose)
 
-    # --json is always a list of top-level entries, a ref landing on one
-    # node included, so a script reads one shape whatever REF names.
-    entries = result if isinstance(result, list) else [result]
+    # One shape whatever REF names: a bare list's entries, or the one entry REF names.
+    bare = result.node is None and not result.kind
+    entries = result.children if bare else [result]
+    notes = result.notes if bare else []
 
     def human() -> None:
-        if isinstance(result, list):
-            _render_human_entries(result)
-        else:
-            _render_human(result)
+        _render_human_entries(entries, show)
+        for note in notes:
+            console.print(note_line(note))
 
-    render(console, state, json=[_entry_to_json(entry) for entry in entries], human=human, page=True)
+    payload: dict[str, object] = {
+        "entries": [_entry_to_json(entry, show) for entry in entries],
+        "notes": [note_json(note, fs_path=show.fs_path) for note in notes],
+    }
+    render(console, state, json=payload, human=human, page=True)

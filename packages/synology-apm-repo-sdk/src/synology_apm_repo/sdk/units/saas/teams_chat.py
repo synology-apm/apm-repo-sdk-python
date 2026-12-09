@@ -19,17 +19,20 @@ from typing import Self, override
 
 import aiosqlite
 
-from ..._util.closing import AsyncClosing, close_preserving
+from ..._util.closing import close_preserving
+from ...asynccache import Admit
 from ...catalog.version import Version
 from ...dedup.dedup_file import DedupFile
 from ...dedup.repository import DedupRepo
 from ...errors import UnsupportedDataFormatError
 from ...storage.table import Column, Table
 from ...units.provider_kit import mtime_from_raw, not_restorable, paginate
-from ..base import Node, RestorableUnit, UnitKind
+from ..base import ChatNaming, DetailValue, Node, RawChatId, RestorableUnit, UnitKind
 from ..content.saas_artifact import LazyArtifact
 from ..content.saas_teams_chat import render_channel_html
 from ..node_ref import NodeRef, canonical_ref_for
+from ..unit_provider import ClosableUnitProvider
+from ..views import BrowseView
 from .context import SharedIndexObjectDb, SharedSaasContext, resolve_shared_saas_context
 from .object_name_index import DEGRADABLE_OPEN_ERRORS
 from .objectdb import ObjectDb
@@ -109,7 +112,7 @@ class _Message:
     object_id: str
 
 
-class TeamsChatProvider(AsyncClosing, TreeBackedProvider):
+class TeamsChatProvider(TreeBackedProvider, ClosableUnitProvider):
     """``UnitProvider`` for one Teams or Chat (M365 only) workload
     version. Build one with ``create``."""
 
@@ -128,6 +131,8 @@ class TeamsChatProvider(AsyncClosing, TreeBackedProvider):
     def __init__(self, repo: DedupRepo, version: Version) -> None:
         self._repo = repo
         self._version = version
+        #: Every node's ref is derived from this one with ``.child()``.
+        self._root_ref = canonical_ref_for(repo, version, view=BrowseView())
         self._index_hold: SharedIndexObjectDb | None = None
 
     @classmethod
@@ -213,10 +218,11 @@ class TeamsChatProvider(AsyncClosing, TreeBackedProvider):
             await hold.release()
 
     def _ref(self, *extra: str) -> NodeRef:
-        return canonical_ref_for(self._repo, self._version, extra)
+        return self._root_ref.child(*extra)
 
     # -- UnitProvider -------------------------------------------------
 
+    @override
     def root(self) -> Node:
         return Node(
             ref=self._ref(),
@@ -237,14 +243,14 @@ class TeamsChatProvider(AsyncClosing, TreeBackedProvider):
                 leaf_kind=UnitKind.TEAMS_CHAT_MESSAGE,
                 handle=SaasHandle(key),
             )
-        details: dict[str, object] = {}
-        degraded = None
+        details: dict[str, DetailValue] = {}
+        incomplete = None
         mtime = None
         message: _Message | None = None
         if row is not None:
             entity_id = str(row["entity_id"])
             details["entity_id"] = entity_id
-            degraded = self._degraded_reason(entity_id)
+            incomplete = self._raw_id(entity_id)
             mtime = mtime_from_raw(self._create_times.get(entity_id))
             message = _Message(str(row["object_id"]))
         return Node(
@@ -253,30 +259,30 @@ class TeamsChatProvider(AsyncClosing, TreeBackedProvider):
             is_leaf=True,
             kind=UnitKind.TEAMS_CHAT_MESSAGE,
             mtime=mtime,
-            degraded=degraded,
+            incomplete=incomplete,
             details=details,
-            export_name=f"{name}.html",
+            file_name=f"{name}.html",
             handle=message,
         )
 
-    def _degraded_reason(self, entity_id: str) -> str | None:
+    def _raw_id(self, entity_id: str) -> RawChatId | None:
         # Why an unlabelled chat shows its raw id: chat_info_table missing,
         # or this chat having no topic and no other member to name it.
         if self._is_channel or entity_id in self._labels:
             return None
-        if self._chat_schema_found:
-            return "this chat has no topic set in the backup and no other real member to name it — showing raw chat id"
-        return "this backup has no chat names for this version — showing raw chat ids"
+        return RawChatId(ChatNaming.NO_TOPIC if self._chat_schema_found else ChatNaming.NO_NAMES)
 
-    async def unit(self, node: Node) -> RestorableUnit:
+    @override
+    async def _open(self, node: Node) -> RestorableUnit:
         if not isinstance(node.handle, _Message):
             not_restorable("node", node.name)
         object_id = node.handle.object_id
         channel_name = node.name
 
-        async def _build() -> bytes:
+        async def _build(admit: Admit) -> bytes:
             offset, length = await self._db.get(str(object_id))
-            async with await open_service_db(await self._dedup_file.read(offset, length)) as source:
+            dedup_file = self._dedup_file.once() if admit is Admit.PASS else self._dedup_file
+            async with await open_service_db(await dedup_file.read(offset, length)) as source:
                 table = await Table.create(source.connection, "msg_info_table", _MESSAGE_COLUMNS)
                 rows = [row async for row in table.select()]
                 stickers_by_msg_id = await _read_stickers(source.connection)
@@ -285,4 +291,4 @@ class TeamsChatProvider(AsyncClosing, TreeBackedProvider):
             )
 
         # The raw-id name is the only gap; the chat's content is whole.
-        return RestorableUnit.of(node, LazyArtifact(_build), name=f"{channel_name}.html", degraded=None)
+        return RestorableUnit.from_node(node, LazyArtifact(_build), incomplete=None)

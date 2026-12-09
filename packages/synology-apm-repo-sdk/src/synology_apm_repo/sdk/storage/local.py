@@ -12,6 +12,7 @@ import sys
 from pathlib import Path, PurePosixPath
 from typing import override
 
+from ..asynccache import Admit
 from ..errors import ApmRepoError, NotFoundError, PermissionDeniedError, StorageBackendError
 from ..positional_io import O_BINARY, pread
 from .base import Entry
@@ -23,13 +24,16 @@ _FADVISE_MIN_LENGTH = 64 << 10  # 64 KiB
 _DARWIN_F_RDADVISE = 44  # <fcntl.h>'s F_RDADVISE — not exposed by Python's fcntl module
 
 
-def _entry_size(entry: os.DirEntry[str]) -> int | None:
-    """A regular file's size in bytes; ``None`` for a directory, or for an
-    entry that vanished or cannot be stat'ed between listing and stat."""
+def _entry(entry: os.DirEntry[str]) -> Entry:
+    """``entry`` as listed: a regular file's size in bytes (``None`` for an
+    entry that vanished or cannot be stat'ed between listing and stat), and
+    whether it is a directory."""
     try:
-        return entry.stat().st_size if entry.is_file() else None
+        if entry.is_dir():
+            return Entry(entry.name, None, is_dir=True)
+        return Entry(entry.name, entry.stat().st_size if entry.is_file() else None)
     except OSError:
-        return None
+        return Entry(entry.name, None)
 
 
 def _mapped_os_error(exc: OSError, path: str, *, missing: str = "no such path") -> ApmRepoError:
@@ -68,6 +72,11 @@ class LocalFsStoreDescriptor:
     """Picklable recipe for rebuilding an equivalent ``LocalFsStore``."""
 
     root: str
+
+    @property
+    def cache_identity(self) -> None:
+        """None: a local directory is read without a ``DiskCache``."""
+        return None
 
     def build(self) -> LocalFsStore:
         return LocalFsStore(self.root)
@@ -123,7 +132,7 @@ class LocalFsStore:
 
     # -- ObjectStore ------------------------------------------------------
 
-    async def read(self, path: str, offset: int = 0, length: int | None = None) -> bytes:
+    async def read(self, path: str, offset: int = 0, length: int | None = None, *, admit: Admit = Admit.CACHE) -> bytes:
         return await asyncio.to_thread(self.read_sync, path, offset, length)
 
     async def size(self, path: str) -> int:
@@ -194,7 +203,7 @@ class LocalFsStore:
         p = self.local_path(path)
         try:
             with os.scandir(p) as it:
-                entries = [Entry(entry.name, _entry_size(entry)) for entry in it]
+                entries = [_entry(entry) for entry in it]
         except OSError as exc:
             raise _mapped_os_error(exc, path, missing="no such directory") from exc
         return sorted(entries, key=lambda entry: entry.name)

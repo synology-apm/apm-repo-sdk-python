@@ -7,23 +7,20 @@ from pathlib import Path
 
 import pytest
 
-from support.fakes import faithful_to
-from synology_apm_repo.sdk.dedup.export_sink import ExportWriter
+from support.content_fakes import CollectingWriter
+from support.format_builders import ahlt_envelope_bytes
 from synology_apm_repo.sdk.dedup.repository import DedupRepo
-from synology_apm_repo.sdk.errors import FormatError
-from synology_apm_repo.sdk.export import LocalFileSink, run_export
+from synology_apm_repo.sdk.errors import DataCorruptError, FormatError
+from synology_apm_repo.sdk.export import Destination, LocalFileSink, run_export
 from synology_apm_repo.sdk.storage.layout import RepoKind, RepoLayout
 from synology_apm_repo.sdk.storage.local import LocalFsStore
 from synology_apm_repo.sdk.units.base import UnitKind
 from synology_apm_repo.sdk.units.content.local_file import LocalFileContentSource
 from synology_apm_repo.sdk.units.device import DeviceProvider
-from unit.sdk.dedup_export_fakes import SegmentCollector
+from unit.sdk.dedup_export_fakes import SegmentCollector, export_context
 from unit.sdk.device_fakes import build_vm_repo, vm_version
 
 _DATA = b"0123456789abcdef"
-
-
-pytestmark = pytest.mark.usefixtures("no_disk_fs_sibling")
 
 
 @pytest.fixture
@@ -66,7 +63,7 @@ class TestExportTo:
     async def test_copies_the_whole_file_and_reports_it(self, store: LocalFsStore, tmp_path: Path) -> None:
         source = await LocalFileContentSource.create(store, "meta/disk.vmdk", None)
         dst = tmp_path / "out.bin"
-        result = await run_export(source, LocalFileSink(dst, staged=False))
+        result = await run_export(source, LocalFileSink(dst, Destination.in_place()))
         assert dst.read_bytes() == _DATA
         assert (result.bytes_written, result.logical_size, result.holes, result.zeros) == (16, 16, 0, 0)
 
@@ -74,13 +71,13 @@ class TestExportTo:
 class TestExportSubRange:
     async def test_a_sub_range_is_written_at_offsets_relative_to_its_start(self, store: LocalFsStore) -> None:
         source = await LocalFileContentSource.create(store, "meta/disk.vmdk", None)
-        sink = _CollectingSink()
+        sink = CollectingWriter()
         progress: list[int] = []
 
         async def _progress(written: int) -> None:
             progress.append(written)
 
-        result = await source.export_range(sink, 4, 12, progress=_progress)  # type: ignore[arg-type]
+        result = await source.export_range(sink, 4, 12, export_context(progress=_progress))  # type: ignore[arg-type]
 
         assert sink.writes == [(0, _DATA[4:12])]
         assert progress == [8]
@@ -89,7 +86,7 @@ class TestExportSubRange:
     async def test_a_range_outside_the_file_is_rejected(self, store: LocalFsStore) -> None:
         source = await LocalFileContentSource.create(store, "meta/disk.vmdk", None)
         with pytest.raises(ValueError, match="is not inside"):
-            await source.export_range(_CollectingSink(), 8, 17)  # type: ignore[arg-type]
+            await source.export_range(CollectingWriter(), 8, 17, export_context())  # type: ignore[arg-type]
         with pytest.raises(ValueError, match="is not inside"):
             await source.planned_bytes(8, 17)
 
@@ -98,28 +95,16 @@ class TestExportSubRange:
         assert await source.planned_bytes(4, 12) == 8
 
 
-@faithful_to(ExportWriter)
-class _CollectingSink:
-    """Records each ``write_at`` call, the one ``ExportWriter`` method
-    ``export_range`` uses."""
-
-    def __init__(self) -> None:
-        self.writes: list[tuple[int, bytes]] = []
-
-    async def write_at(self, offset: int, data: bytes | memoryview) -> None:
-        self.writes.append((offset, bytes(data)))
-
-
 class TestExportRange:
     async def test_streams_the_file_into_the_sink_and_reports_progress(self, store: LocalFsStore) -> None:
         source = await LocalFileContentSource.create(store, "meta/disk.vmdk", None)
-        sink = _CollectingSink()
+        sink = CollectingWriter()
         progress: list[int] = []
 
         async def _progress(written: int) -> None:
             progress.append(written)
 
-        result = await source.export_range(sink, 0, 16, progress=_progress)  # type: ignore[arg-type]
+        result = await source.export_range(sink, 0, 16, export_context(progress=_progress))  # type: ignore[arg-type]
 
         assert sink.writes == [(0, _DATA)]
         assert progress == [16]
@@ -144,7 +129,7 @@ class TestShortStoreFile:
     async def test_export_range_raises_when_the_file_is_shorter_than_size(self, store: LocalFsStore) -> None:
         source = await LocalFileContentSource.create(store, "meta/disk.vmdk", len(_DATA) + 8)
         with pytest.raises(FormatError, match=r"holds 16 bytes, expected 24"):
-            await source.export_range(_CollectingSink(), 0, 24)  # type: ignore[arg-type]
+            await source.export_range(CollectingWriter(), 0, 24, export_context())  # type: ignore[arg-type]
 
     async def test_export_to_raises_instead_of_reporting_a_zero_padded_success(
         self, store: LocalFsStore, tmp_path: Path
@@ -152,8 +137,35 @@ class TestShortStoreFile:
         source = await LocalFileContentSource.create(store, "meta/disk.vmdk", len(_DATA) + 8)
         dst = tmp_path / "out.bin"
         with pytest.raises(FormatError, match="store file holds"):
-            await run_export(source, LocalFileSink(dst, staged=False))
-        assert dst.read_bytes() == _DATA + bytes(8)  # the unstaged sink keeps its pre-sized partial
+            await run_export(source, LocalFileSink(dst, Destination.in_place()))
+        assert not dst.exists()  # the short read comes before any write, so nothing is kept
+
+
+class TestEnvelopedFile:
+    """An ``aHlT``-enveloped file serves its plaintext."""
+
+    _KEY = bytes(range(32))
+
+    @pytest.fixture
+    def enveloped(self, tmp_path: Path) -> LocalFsStore:
+        (tmp_path / "meta").mkdir()
+        data = ahlt_envelope_bytes(_DATA * 3, vault_key=self._KEY, iv=os.urandom(16))
+        (tmp_path / "meta" / "disk.img.delta").write_bytes(data)
+        return LocalFsStore(tmp_path)
+
+    async def test_read_stream_and_export_give_the_plaintext(self, enveloped: LocalFsStore) -> None:
+        source = await LocalFileContentSource.create(enveloped, "meta/disk.img.delta", None, vault_key=self._KEY)
+        assert source.size == 48
+        assert await source.read() == _DATA * 3
+        assert await source.read(13, 7) == (_DATA * 3)[13:20]
+        assert b"".join([block async for _offset, block in source.stream(block=10)]) == _DATA * 3
+        sink = CollectingWriter()
+        await source.export_range(sink, 5, 40, export_context())  # type: ignore[arg-type]
+        assert sink.writes == [(0, (_DATA * 3)[5:40])]
+
+    async def test_without_a_vault_key_it_is_corrupt(self, enveloped: LocalFsStore) -> None:
+        with pytest.raises(DataCorruptError, match="no vault key"):
+            await LocalFileContentSource.create(enveloped, "meta/disk.img.delta", 48)
 
 
 class TestLocalFileContentSource:
@@ -175,8 +187,8 @@ class TestLocalFileContentSource:
             await DedupRepo.open(store, layout) as repo,
             await DeviceProvider.create(repo, vm_version()) as provider,
         ):
-            device = (await provider.children(provider.root()))[0]
-            delta = next(o for o in await provider.children(device) if o.kind is UnitKind.FILE)
+            device = ((await provider.children(provider.root())).nodes)[0]
+            delta = next(o for o in (await provider.children(device)).nodes if o.kind is UnitKind.FILE)
             content = (await provider.unit(delta)).content
             reassembled = b"".join([chunk async for _offset, chunk in content.stream(block=10)])
             assert reassembled == delta_bytes
@@ -196,9 +208,9 @@ class TestLocalFileContentSource:
             await DedupRepo.open(store, layout) as repo,
             await DeviceProvider.create(repo, vm_version()) as provider,
         ):
-            device = (await provider.children(provider.root()))[0]
-            delta = next(o for o in await provider.children(device) if o.kind is UnitKind.FILE)
+            device = ((await provider.children(provider.root())).nodes)[0]
+            delta = next(o for o in (await provider.children(device)).nodes if o.kind is UnitKind.FILE)
             content = (await provider.unit(delta)).content
             dst = tmp_path / "out.bin"
-            await run_export(content, LocalFileSink(dst, staged=False))
+            await run_export(content, LocalFileSink(dst, Destination.in_place()))
             assert dst.read_bytes() == delta_bytes

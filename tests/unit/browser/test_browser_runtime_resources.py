@@ -4,43 +4,19 @@ minting/lookup, and that repository disposal goes through
 
 from __future__ import annotations
 
-from typing import Any, cast
+from typing import cast
 
 import pytest
 
 from support.fakes import faithful_to
+from support.refs import browse_ref
 from synology_apm_repo.browser.runtime.resources import ResourceTable
+from synology_apm_repo.sdk import VersionViews
 from synology_apm_repo.sdk.api import Repository, Session
-from synology_apm_repo.sdk.units.base import ClosableUnitProvider, Node
-from synology_apm_repo.sdk.units.node_ref import NodeRef
+from synology_apm_repo.sdk.units.base import Node
+from synology_apm_repo.sdk.units.unit_provider import ClosableUnitProvider
 from unit.browser.browse_screen_fakes import fake_repository
-
-
-@faithful_to(ClosableUnitProvider)
-class _ClosableProvider:
-    """A minimal ``ClosableUnitProvider`` counting its ``close()`` calls."""
-
-    def __init__(self) -> None:
-        self.close_calls = 0
-        self._root = Node(ref=NodeRef("repo", ()), name="root", is_leaf=True)
-
-    def root(self) -> Node:
-        return self._root
-
-    async def children(self, node: Node, offset: int = 0, limit: int | None = None) -> list[Node]:
-        return []
-
-    async def unit(self, node: Node) -> Any:  # pragma: no cover - never exercised here
-        raise NotImplementedError
-
-    async def close(self) -> None:
-        self.close_calls += 1
-
-    async def __aenter__(self) -> _ClosableProvider:
-        return self
-
-    async def __aexit__(self, *exc: object) -> None:
-        await self.close()
+from unit.browser.unit_screen_fakes import FakeVersionViews, PagedTreeProvider
 
 
 def _tracked_close_repo(monkeypatch: pytest.MonkeyPatch, session: Session) -> list[Repository]:
@@ -107,67 +83,70 @@ async def test_release_repo_is_a_no_op_for_an_already_released_handle(monkeypatc
     assert len(close_repo_calls) == 1
 
 
-def test_put_provider_then_provider_returns_the_same_object() -> None:
+def _views() -> FakeVersionViews:
+    return FakeVersionViews(PagedTreeProvider(Node(ref=browse_ref("repo"), name="root", is_leaf=False), {}))
+
+
+def test_put_views_then_views_returns_the_same_object() -> None:
     table = ResourceTable(Session())
-    provider = _ClosableProvider()
-    handle = table.put_provider(provider)
-    assert table.provider(handle) is provider
+    views = _views()
+    handle = table.put_views(views)
+    assert table.views(handle) is views
 
 
-async def test_release_provider_closes_a_closable_provider() -> None:
+async def test_release_views_closes_them() -> None:
     table = ResourceTable(Session())
-    provider = _ClosableProvider()
-    handle = table.put_provider(provider)
+    views = _views()
+    handle = table.put_views(views)
 
-    await table.release_provider(handle)
+    await table.release_views(handle)
 
-    assert provider.close_calls == 1
-    assert table.provider(handle) is None
+    assert views.close_calls == 1
+    assert table.views(handle) is None
 
 
-async def test_release_provider_is_a_no_op_for_an_already_released_handle() -> None:
+async def test_release_views_is_a_no_op_for_an_already_released_handle() -> None:
     table = ResourceTable(Session())
-    provider = _ClosableProvider()
-    handle = table.put_provider(provider)
+    views = _views()
+    handle = table.put_views(views)
 
-    await table.release_provider(handle)
-    await table.release_provider(handle)
+    await table.release_views(handle)
+    await table.release_views(handle)
 
-    assert provider.close_calls == 1
+    assert views.close_calls == 1
 
 
 @faithful_to(Repository)
 class _TrackingRepo:
-    """Records ``release_provider`` calls, as ``Repository`` does."""
+    """Records ``release`` calls, as ``Repository`` does."""
 
     def __init__(self) -> None:
         self.released: list[object] = []
 
-    async def release_provider(self, provider: object) -> None:
-        self.released.append(provider)
-        if isinstance(provider, ClosableUnitProvider):
-            await provider.close()
+    async def release(self, owner: ClosableUnitProvider | VersionViews) -> None:
+        self.released.append(owner)
+        await owner.close()
 
 
-async def test_release_provider_goes_through_the_repository_that_handed_it_out() -> None:
+async def test_release_views_goes_through_the_repository_that_handed_them_out() -> None:
     table = ResourceTable(Session())
-    provider = _ClosableProvider()
+    views = _views()
     repo = _TrackingRepo()
-    handle = table.put_provider(provider, cast(Repository, repo))
+    handle = table.put_views(views, cast(Repository, repo))
 
-    await table.release_provider(handle)
+    await table.release_views(handle)
 
-    assert repo.released == [provider]
-    assert provider.close_calls == 1
-    assert table.provider(handle) is None
+    assert repo.released == [views]
+    assert views.close_calls == 1
+    assert table.views(handle) is None
 
 
-async def test_releasing_the_same_provider_handle_twice_releases_it_through_the_repository_once() -> None:
+async def test_releasing_the_same_views_handle_twice_releases_them_through_the_repository_once() -> None:
     table = ResourceTable(Session())
     repo = _TrackingRepo()
-    handle = table.put_provider(_ClosableProvider(), cast(Repository, repo))
+    handle = table.put_views(_views(), cast(Repository, repo))
 
-    await table.release_provider(handle)
-    await table.release_provider(handle)
+    await table.release_views(handle)
+    await table.release_views(handle)
 
     assert len(repo.released) == 1

@@ -28,6 +28,7 @@ from synology_apm_repo.sdk.dedup.repository import DedupRepo
 from synology_apm_repo.sdk.dedup.verify_walk import CompositionExtent
 from synology_apm_repo.sdk.errors import DataCorruptError, NotFoundError, StorageBackendError
 from synology_apm_repo.sdk.findings import Stage, Symptom, VerifyLevel
+from synology_apm_repo.sdk.format.composition import RecordHead
 from synology_apm_repo.sdk.identifiers import BucketId, StreamId
 from synology_apm_repo.sdk.units import verify_reachable as verify_reachable_module
 from synology_apm_repo.sdk.units.verify_reachable import verify_reachable
@@ -243,10 +244,8 @@ class TestCatalogEnumerationFailure:
     ) -> None:
         """connection-a's ``workloads()`` raising doesn't stop connection-b from
         being walked."""
-        conn_a = make_connection(connection_id="conn-a", display_name="a", workload_count=0, version_count=0)
-        conn_b = make_connection(
-            connection_config_id=2, connection_id="conn-b", display_name="b", workload_count=0, version_count=0
-        )
+        conn_a = make_connection(connection_id="conn-a", display_name="a")
+        conn_b = make_connection(connection_config_id=2, connection_id="conn-b", display_name="b")
         seen_connections: list[Connection] = []
 
         async def fake_connections(repo: DedupRepo) -> list[Connection]:
@@ -274,7 +273,7 @@ class TestCatalogEnumerationFailure:
     ) -> None:
         """Same one level deeper: workload-1's ``versions()`` raising doesn't
         stop workload-2 from being walked."""
-        conn_a = make_connection(connection_id="conn-a", display_name="a", workload_count=0, version_count=0)
+        conn_a = make_connection(connection_id="conn-a", display_name="a")
         wl_1 = make_workload(display_name="workload-1")
         wl_2 = make_workload(workload_id=2, display_name="workload-2")
         seen_workloads: list[Workload] = []
@@ -448,11 +447,11 @@ class TestMemoization:
         call_count = 0
 
         async def counting_iter_bucket_keys(
-            base: DedupFile, start: int, end: int
+            base: DedupFile, start: int, end: int, *, record_head: RecordHead | None = None
         ) -> AsyncIterator[tuple[StreamId, BucketId]]:
             nonlocal call_count
             call_count += 1
-            async for key in real_iter_bucket_keys(base, start, end):
+            async for key in real_iter_bucket_keys(base, start, end, record_head=record_head):
                 yield key
 
         monkeypatch.setattr(verify_walk_module, "iter_bucket_keys", counting_iter_bucket_keys)

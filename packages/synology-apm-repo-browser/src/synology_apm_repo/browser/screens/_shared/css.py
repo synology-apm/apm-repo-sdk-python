@@ -4,7 +4,7 @@ from __future__ import annotations
 
 
 def modal_box_css(name: str, *, width: int, guard_child_horizontal: bool = False) -> str:
-    """The centered-dialog CSS shared by the package's ``ModalScreen`` subclasses.
+    """The centered-dialog CSS shared by the package's ``BrowserModal`` subclasses.
 
     Centers the screen and sizes its direct-child ``Vertical`` to ``width``
     cells with the common border/background/padding; concatenate it with the

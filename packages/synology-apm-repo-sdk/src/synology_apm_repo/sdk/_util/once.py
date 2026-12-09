@@ -10,8 +10,9 @@ from ..asynccache import AsyncKeyedCache
 
 class AsyncOnce[T]:
     """Opens its value on the first ``get()``; a concurrent ``get()`` joins
-    that open rather than starting a second one, and a failed open is
-    retried by the next ``get()``. ``close()`` resets it, so a later
+    that open rather than starting a second one. A failed open raises in
+    its own caller only: a ``get()`` that joined it, and the next one, open
+    anew. ``close()`` resets it, so a later
     ``get()`` opens a fresh value."""
 
     def __init__(self, open_value: Callable[[], Awaitable[T]]) -> None:
@@ -34,7 +35,7 @@ class AsyncOnce[T]:
         """Wait for any open in flight, then release the held value (if any)
         with ``close_value``. A failed in-flight open is not re-raised here:
         its caller already received it."""
-        settled, _ = await self._cache.settle_all()
+        settled = await self._cache.settle_all()
         self._cache.invalidate()
         for value in settled.values():
             await close_value(value)

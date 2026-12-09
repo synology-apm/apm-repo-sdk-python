@@ -40,17 +40,11 @@ def make_connection(
     connection_config_id: int = 1,
     connection_id: str = "cc",
     display_name: str = "Source",
-    namespaces: tuple[str, ...] = (),
-    workload_count: int = 1,
-    version_count: int = 1,
 ) -> Connection:
     return Connection(
         connection_config_id=ConnectionConfigId(connection_config_id),
         connection_id=ConnectionId(connection_id),
         display_name=display_name,
-        namespaces=namespaces,
-        workload_count=workload_count,
-        version_count=version_count,
     )
 
 
@@ -108,6 +102,12 @@ def make_version(
     )
 
 
+def layout_only_repo() -> DedupRepo:
+    """A placeholder vault ``DedupRepo`` with only its ``layout``: enough to make a ref
+    in it; its I/O must never be called."""
+    return cast(DedupRepo, types.SimpleNamespace(layout=RepoLayout(kind=RepoKind.VAULT, repo_root="")))
+
+
 def make_catalog(
     connection: Connection | None = None,
     *,
@@ -119,7 +119,7 @@ def make_catalog(
     Without ``dedup_repo`` it sits on a placeholder vault repository whose
     I/O must never be called."""
     if dedup_repo is None:
-        dedup_repo = cast(DedupRepo, types.SimpleNamespace(layout=RepoLayout(kind=RepoKind.VAULT, repo_root="")))
+        dedup_repo = layout_only_repo()
     return Catalog(
         dedup_repo,
         make_connection() if connection is None else connection,

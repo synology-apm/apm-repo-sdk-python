@@ -97,7 +97,7 @@ def _nearest_surviving_ref(old_nodes: list[Node | None], from_index: int, new_re
 class FileTableView:
     def __init__(self, screen: UnitScreen) -> None:
         self._screen = screen
-        # Row -> Node; None marks the error row.
+        # Row -> Node; None marks the error row and note rows.
         self._nodes: list[Node | None] = []
 
     def configure_columns(self, headers: tuple[str, ...]) -> None:
@@ -124,13 +124,6 @@ class FileTableView:
         new_nodes = [row.node for row in rows]
         old_nodes = self._nodes
         table = self._screen.file_table
-        if old_nodes and len(new_nodes) > len(old_nodes) and new_nodes[: len(old_nodes)] == old_nodes:
-            # A pure append (load-more): no clear() and scroll reset. An
-            # empty `old_nodes` would match any first page, hence the check.
-            self._nodes = new_nodes
-            new_rows = rows[len(old_nodes) :]
-            table.add_rows(row.cells for row in new_rows)
-            return
         old_cursor_row = table.cursor_row
         cursor_ref: NodeRef | None = None
         if 0 <= old_cursor_row < len(old_nodes):
@@ -148,9 +141,14 @@ class FileTableView:
         if cursor_row:  # already (0, 0) from clear() above otherwise
             table.cursor_coordinate = Coordinate(cursor_row, 0)
 
+    def label_page(self, label: str) -> None:
+        """Shows which page of the folder the table holds (``page_label``) in its
+        bottom border."""
+        self._screen.file_table.border_subtitle = label
+
     def node_at(self, row: int) -> Node | None:
         """The ``Node`` at ``row``; ``None`` out of range or for the error
-        row."""
+        row or a note row."""
         return self._nodes[row] if 0 <= row < len(self._nodes) else None
 
     def locate_and_focus_row(self, ref: NodeRef) -> None:

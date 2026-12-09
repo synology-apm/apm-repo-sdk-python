@@ -16,7 +16,7 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 from ..concurrency import common_descriptor, run_in_worker_loop
-from ..errors import FormatError, NotFoundError, StorageBackendError
+from ..errors import DataMissingError, FormatError, NotFoundError, StorageBackendError
 from ..findings import Finding, Stage, Symptom, VerifyLevel
 from ..identifiers import BucketId, StreamId
 from .chunk_walk import read_verified_blocks
@@ -51,7 +51,7 @@ async def _open_bucket_or_finding(
     try:
         # Uncached: a verify run checks each bucket once.
         reader = await pool.open_bucket_uncached(*key)
-    except NotFoundError as exc:
+    except DataMissingError as exc:
         return None, [
             Finding(
                 Stage.BUCKET,
@@ -86,7 +86,7 @@ async def _check_chunks_full(
 
     try:
         await read_verified_blocks(reader, *key, ranges, _drop, pool=pool)
-    except (NotFoundError, FormatError) as exc:
+    except (NotFoundError, DataMissingError, FormatError) as exc:
         return [Finding(Stage.BUCKET, Symptom.MISMATCH, reader.path, f"chunk decode/fingerprint check failed: {exc}")]
     return []
 
@@ -140,7 +140,7 @@ async def check_one_bucket(
                 findings.extend(await check_chunk_ciphertext_crcs(reader, indices))
             else:
                 findings.extend(await _check_chunks_full(pool, key, reader, ranges))
-    except (NotFoundError, FormatError) as exc:
+    except (NotFoundError, DataMissingError, FormatError) as exc:
         findings.append(Finding(Stage.BUCKET, Symptom.CORRUPTION, reader.path, str(exc)))
     except StorageBackendError:
         raise

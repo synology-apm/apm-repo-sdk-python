@@ -489,7 +489,7 @@ class TestResourceManagement:
     ) -> None:
         stream = SaasStream(repo, _CCID, _STREAM_UUID)
         await stream.stream_version_for(_version())
-        sources, _ = await stream._sources.settle_all()
+        sources = await stream._sources.settle_all()
         first, second = sources.values()
         closed: list[object] = []
         first_close, second_close = first.close, second.close

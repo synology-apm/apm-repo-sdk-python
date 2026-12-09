@@ -35,7 +35,7 @@ from ..storage.base import join_path
 from ..storage.sqlite import apply_index_hint
 from ..storage.sqlite_source import SqliteSource
 from ..storage.table import Column, Table, as_int, as_str, sql_placeholders
-from .workload import SAAS_TARGET_TYPES, Workload
+from .workload import DISK_TARGET_TYPES, SAAS_TARGET_TYPES, Workload
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -80,6 +80,12 @@ class Version:
     def is_saas(self) -> bool:
         """Whether this is a SaaS (GWS/M365) version."""
         return self.target_type in SAAS_TARGET_TYPES
+
+    @property
+    def holds_disks(self) -> bool:
+        """Whether this is a version of disks (VM/PC/PS), read as the files in their
+        volumes (``BrowseView``) or as the disk images (``BackupView``)."""
+        return self.target_type in DISK_TARGET_TYPES
 
 
 _VERSION_COLUMNS = [
@@ -199,6 +205,17 @@ async def versions(repo: DedupRepo, workload: Workload, *, include_deleted: bool
     result = await _browsable_versions(repo, where, (workload.workload_id,), index_hints=[["workload_id", "deleted"]])
     result.sort(key=lambda item: (item[0] is not None, item[0] or 0, item[1]), reverse=True)
     return [version for _epoch, _version_id, version in result]
+
+
+async def version_count(repo: DedupRepo, connection_config_id: ConnectionConfigId) -> int:
+    """``connection_config_id``'s ``copy_target_version`` rows, deleted and
+    unbrowsable versions included, in one query that decrypts nothing."""
+    conn = await repo.db("copy_target_version")
+    cursor = await conn.execute(
+        "SELECT COUNT(*) FROM copy_target_version WHERE connection_config_id = ?", (connection_config_id,)
+    )
+    row = await cursor.fetchone()
+    return as_int(row[0]) if row is not None else 0
 
 
 async def version_by_uid(repo: DedupRepo, version_uid: VersionUid) -> Version | None:

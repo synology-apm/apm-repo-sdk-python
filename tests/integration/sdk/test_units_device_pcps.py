@@ -15,11 +15,12 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 
 from support.recording.sample_constants import PCPS_ENCRYPTED_KEY_STRING
+from synology_apm_repo.sdk import BackupView
 from synology_apm_repo.sdk.api import Session
 from synology_apm_repo.sdk.identifiers import CatalogId
 from synology_apm_repo.sdk.storage.base import ObjectStore
-from synology_apm_repo.sdk.units.base import UnitKind
-from synology_apm_repo.sdk.units.device_handles import PcpsDiagnostic, PcpsDisk, PcpsRoot
+from synology_apm_repo.sdk.units.base import MissingObjects, UnitKind
+from synology_apm_repo.sdk.units.device_handles import PcpsDisk, PcpsRoot
 
 #: The catalog holding each sample's PC/PS workloads; each bucket holds a
 #: second catalog without them.
@@ -31,12 +32,12 @@ _PCPS_PS_WORKLOAD_ID = 2
 _PCPS_ENCRYPTED_PC_WORKLOAD_ID = 3
 
 
-async def test_replayed_unresolvable_version_is_listed_and_opens_to_a_diagnostic(
+async def test_replayed_unresolvable_version_is_listed_and_opens_to_a_note(
     record_target: Callable[[str], Awaitable[ObjectStore]],
 ) -> None:
     """A version whose registered fids are all absent from ``file_meta``'s
     current generation is still listed by ``Catalog.versions()``; opening it
-    yields an empty, diagnostic-only disk list rather than raising."""
+    lists no disk and a ``MissingObjects`` note rather than raising."""
     store = await record_target("device_pcps_missing_fids_pc_encrypted.json.gz")
     async with Session() as session:
         [repo] = await session.open(store, PCPS_ENCRYPTED_KEY_STRING)
@@ -49,11 +50,11 @@ async def test_replayed_unresolvable_version_is_listed_and_opens_to_a_diagnostic
         [version] = await catalog.versions(pc)
         assert version.target_type == "PC"
 
-        provider = await catalog.provider(version)
+        provider = await (await catalog.open_version(version)).provider(BackupView())
         assert provider.root().handle == PcpsRoot()
-        children = await provider.children(provider.root())
-        assert not any(n.kind is UnitKind.DISK_IMAGE for n in children)
-        assert any(isinstance(n.handle, PcpsDiagnostic) for n in children)
+        page = await provider.children(provider.root())
+        assert not any(n.kind is UnitKind.DISK_IMAGE for n in page.nodes)
+        assert any(isinstance(note, MissingObjects) for note in page.notes)
 
 
 async def test_replayed_pc_and_ps_are_both_healthy_and_listable(
@@ -70,22 +71,21 @@ async def test_replayed_pc_and_ps_are_both_healthy_and_listable(
 
         pc = next(w for w in all_workloads if w.workload_type == "PC")
         [pc_version] = await catalog.versions(pc)
-        pc_provider = await catalog.provider(pc_version)
+        pc_provider = await (await catalog.open_version(pc_version)).provider(BackupView())
         assert pc_provider.root().handle == PcpsRoot()
-        # A disk may also get a DISK_FILESYSTEM sibling; count only DISK_IMAGE.
-        pc_children = await pc_provider.children(pc_provider.root())
-        pc_disks = [n for n in pc_children if n.kind is UnitKind.DISK_IMAGE]
+        pc_page = await pc_provider.children(pc_provider.root())
+        pc_disks = [n for n in pc_page.nodes if n.kind is UnitKind.DISK_IMAGE]
         assert len(pc_disks) == 1  # one un-fragmented whole-disk object -> one singleton disk
         assert pc_disks[0].details["disk_uuid"] == "_single"
-        assert all(not isinstance(child.handle, PcpsDiagnostic) for child in pc_children)
+        assert pc_page.notes == ()
 
         ps = next(w for w in all_workloads if w.workload_id == _PCPS_PS_WORKLOAD_ID)
         [ps_version] = await catalog.versions(ps)
-        provider = await catalog.provider(ps_version)
+        provider = await (await catalog.open_version(ps_version)).provider(BackupView())
         assert provider.root().handle == PcpsRoot()
-        children = await provider.children(provider.root())
-        disks = [n for n in children if n.kind is UnitKind.DISK_IMAGE]
+        page = await provider.children(provider.root())
+        disks = [n for n in page.nodes if n.kind is UnitKind.DISK_IMAGE]
         assert len(disks) == 2  # 13 fragment objects grouped back down to 2 real physical disks
-        assert all(not isinstance(d.handle, PcpsDiagnostic) for d in children)
+        assert page.notes == ()
         fragment_counts = sorted(len(d.handle.fragments) for d in disks if isinstance(d.handle, PcpsDisk))
         assert fragment_counts == [4, 9]

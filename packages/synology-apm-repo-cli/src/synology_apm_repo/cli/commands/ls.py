@@ -1,12 +1,17 @@
 """``synology-apm-repo-cli ls <ref>`` — lists REF's children. REF is a
 filesystem/store path, optionally followed by ``#name/name/...`` to
 navigate into a specific catalog/workload/version/item.
+
+``--json`` prints ``{"entries": [...], "notes": [...]}``: an entry is ``naming.node_json``'s
+object for an item (or ``name``/``kind``/``size``, and ``id`` under ``--ref``, for a
+catalog, workload or version), a note ``naming.note_json``'s.
 """
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Sequence
-from typing import Annotated, Required, assert_never
+from typing import Annotated, assert_never
 
 import typer
 
@@ -14,89 +19,89 @@ from synology_apm_repo.cli.asyncio_support import typer_async
 from synology_apm_repo.cli.browse import walked_ref
 from synology_apm_repo.cli.consoles import console
 from synology_apm_repo.cli.naming import (
-    NodeFields,
-    NodeJsonFields,
     named_catalogs,
     named_versions,
     named_workloads,
-    node_fields,
-    node_suffix,
+    node_json,
+    node_line,
+    note_json,
+    note_line,
 )
-from synology_apm_repo.cli.options import KeyOption, ObjectDbIdOption, ProfileOption
+from synology_apm_repo.cli.options import KeyOption, NoBrowseOption, ObjectDbIdOption, ProfileOption, ref_view
 from synology_apm_repo.cli.paging import render
 from synology_apm_repo.cli.state import CliState
 from synology_apm_repo.cli.strings import REF_HELP_LS, SHOW_REF_HELP
-from synology_apm_repo.sdk import Catalog, CatalogFrame, Node, NodeFrame, RootFrame, Version, Workload, WorkloadFrame
-from synology_apm_repo.sdk.presentation import format_bytes, safe
+from synology_apm_repo.sdk import (
+    Catalog,
+    CatalogFrame,
+    FolderNote,
+    Located,
+    Page,
+    RawFrame,
+    RootFrame,
+    Version,
+    Workload,
+    WorkloadFrame,
+)
+from synology_apm_repo.sdk.presentation import safe, visible
 
 
-class _Row(NodeJsonFields, total=False):
-    """One printed/``--json`` row; a key that doesn't apply is omitted, never
-    set to ``None``/``False``. ``id`` is the internal id of a
-    catalog/workload/version row (which has no ``NodeRef`` of its own), as
-    ``doctor --verbose`` shows it: an ``int`` for a workload/version, a
-    string ``catalog_id`` for a catalog."""
+@dataclasses.dataclass(frozen=True, slots=True)
+class _Listing:
+    """What ``ls`` shows: each entry's ``--json`` object and human-readable line, and the
+    folder's notes."""
 
-    name: Required[str]
-    kind: Required[str]
-    size: Required[int | None]
-    id: int | str
+    entries: list[dict[str, object]]
+    lines: list[str]
+    notes: tuple[FolderNote, ...] = ()
 
 
-def _row(
-    name: str, *, kind: str, size: int | None, id_: int | str | None = None, fields: NodeFields | None = None
-) -> _Row:
-    row = _Row(name=name, kind=kind, size=size)
-    if id_ is not None:
-        row["id"] = id_
-    if fields is not None:
-        fields.write_json_fields(row)
-    return row
-
-
-def _stable_id(obj: object) -> int | str:
-    # Typed ``object``: ``_catalog_rows``' union-of-lists input loses the
-    # element type.
+def _stable_id(obj: Catalog | Workload | Version) -> int | str:
+    """A catalog's ``catalog_id`` (a string), a workload's or version's integer id."""
     if isinstance(obj, Catalog):
         return str(obj.catalog_id)
     if isinstance(obj, Workload):
         return obj.workload_id
-    assert isinstance(obj, Version)
     return obj.version_id
 
 
-async def _rows_for_node_frame(frame: NodeFrame, *, show_ref: bool, fs_path: str) -> list[_Row]:
-    """``ls`` rows for a REF inside a version's item tree; a leaf lists
-    itself, like Unix ``ls`` on a plain file."""
-    if frame.node.is_leaf:
-        return [_node_row(frame.node, show_ref=show_ref, fs_path=fs_path)]
-    children = await frame.provider.children(frame.node)
-    return [_node_row(child, show_ref=show_ref, fs_path=fs_path) for child in children]
-
-
-def _node_row(node: Node, *, show_ref: bool, fs_path: str) -> _Row:
-    fields = node_fields(node, show_ref=show_ref, fs_path=fs_path)
-    return _row(node.name, kind=fields.kind, size=node.size, fields=fields)
-
-
-def _catalog_rows(
+def _catalog_listing(
     named: Sequence[tuple[str, Catalog | Workload | Version]], kind: str, *, show_ref: bool
-) -> list[_Row]:
-    return [_row(name, kind=kind, size=None, id_=_stable_id(obj) if show_ref else None) for name, obj in named]
+) -> _Listing:
+    """Catalog-level entries, which have no ``Node``: ``name``, ``kind``, ``size``
+    (``null``), and under ``--ref`` their internal ``id``, as ``doctor --verbose`` shows it."""
+    entries: list[dict[str, object]] = []
+    lines: list[str] = []
+    for name, obj in named:
+        entry: dict[str, object] = {"name": name, "kind": kind, "size": None}
+        id_suffix = ""
+        if show_ref:
+            entry["id"] = _stable_id(obj)
+            id_suffix = f"  [dim]id={entry['id']}[/dim]"
+        entries.append(entry)
+        lines.append(f"{safe(visible(name))}{id_suffix}")
+    return _Listing(entries, lines)
 
 
-def _render_human(rows: list[_Row]) -> None:
-    if not rows:
+async def _node_listing(frame: Located | RawFrame, *, fs_path: str | None, verbose: bool) -> _Listing:
+    """``ls`` for a REF inside a version's item tree; a leaf lists itself, like Unix
+    ``ls`` on a plain file."""
+    page = Page([frame.node]) if frame.node.is_leaf else await frame.provider.children(frame.node)
+    return _Listing(
+        [node_json(node, fs_path=fs_path) for node in page.nodes],
+        [node_line(node, fs_path=fs_path, verbose=verbose) for node in page.nodes],
+        page.notes,
+    )
+
+
+def _render_human(listing: _Listing) -> None:
+    if not listing.lines and not listing.notes:
         console.print("[dim](empty)[/dim]")
         return
-    for row in rows:
-        # name is content-derived, so it goes through safe().
-        size = f" ({format_bytes(row['size'])})" if row["size"] is not None else ""
-        id_suffix = f"  [dim]id={row['id']}[/dim]" if "id" in row else ""
-        suffix = node_suffix(
-            ref=row.get("ref"), file_state=row.get("file_state", ""), diagnostic=row.get("diagnostic", False)
-        )
-        console.print(f"{safe(row['name'])}{size}{id_suffix}{suffix}")
+    for line in listing.lines:
+        console.print(line)
+    for note in listing.notes:
+        console.print(note_line(note))
 
 
 @typer_async
@@ -105,6 +110,7 @@ async def ls(
     ref: Annotated[str, typer.Argument(help=REF_HELP_LS)],
     key: KeyOption = None,
     show_ref: Annotated[bool, typer.Option("--ref", help=SHOW_REF_HELP)] = False,
+    no_browse: NoBrowseOption = False,
     object_db_id: ObjectDbIdOption = None,
     profile: ProfileOption = None,
 ) -> None:
@@ -122,18 +128,25 @@ async def ls(
     (#@cat:<id>/wl:<id>/ver:<uid>/...), so a first name that itself starts
     with '@' is written '%40...'."""
     state: CliState = ctx.obj
-    async with walked_ref(state, ref, key, profile=profile, object_db_id=object_db_id, show_ref=show_ref) as walked:
+    view = ref_view(ctx, no_browse=no_browse, object_db_id=object_db_id)
+    async with walked_ref(state, ref, key, profile=profile, view=view, show_ref=show_ref) as walked:
         frame, show = walked.frame, walked.show_ref
+        fs_path_for_notes = walked.fs_path if show else None
         match frame:
             case RootFrame():
-                rows = _catalog_rows(await named_catalogs(walked.repo), "catalog", show_ref=show)
+                listing = _catalog_listing(await named_catalogs(walked.repo), "catalog", show_ref=show)
             case CatalogFrame(catalog=catalog):
-                rows = _catalog_rows(await named_workloads(catalog), "workload", show_ref=show)
+                listing = _catalog_listing(await named_workloads(catalog), "workload", show_ref=show)
             case WorkloadFrame(catalog=catalog, workload=workload):
-                rows = _catalog_rows(await named_versions(catalog, workload), "version", show_ref=show)
-            case NodeFrame():
-                rows = await _rows_for_node_frame(frame, show_ref=show, fs_path=walked.fs_path)
+                listing = _catalog_listing(await named_versions(catalog, workload), "version", show_ref=show)
+            case Located() | RawFrame():
+                fs_path = walked.fs_path if show else None
+                listing = await _node_listing(frame, fs_path=fs_path, verbose=state.verbose)
             case _:
                 assert_never(frame)
 
-    render(console, state, json=rows, human=lambda: _render_human(rows), page=True)
+    payload: dict[str, object] = {
+        "entries": listing.entries,
+        "notes": [note_json(note, fs_path=fs_path_for_notes) for note in listing.notes],
+    }
+    render(console, state, json=payload, human=lambda: _render_human(listing), page=True)

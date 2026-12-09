@@ -14,6 +14,7 @@ import zstandard
 from support.format_builders import (
     COMPOSITION_SUB_FILE_SIZE,
     SIZE_STORE_REGION_LEN,
+    ahlt_envelope_bytes,
     bucket_header_bytes,
     chunk_addr_int,
     chunk_crc_store_bytes,
@@ -35,6 +36,7 @@ from synology_apm_repo.sdk.format.bucket import parse_bucket_header, parse_chunk
 from synology_apm_repo.sdk.format.chunkmap import ChunkMapKind, parse_chunk_map_record
 from synology_apm_repo.sdk.format.composition import parse_composition_header, parse_record_head
 from synology_apm_repo.sdk.format.const import COMPRESS_RESERVED_LENG, SUB_FILE_SIZE
+from synology_apm_repo.sdk.format.crypto import ahlt_decrypt
 from synology_apm_repo.sdk.format.headers import MAGIC, parse_index_header
 from synology_apm_repo.sdk.format.redundancy import attempt_repair, parse_redundancy_blob
 from synology_apm_repo.sdk.format.repo_info import parse_repo_info
@@ -154,6 +156,13 @@ def test_repo_transaction_round_trips() -> None:
     assert (data[:4], data[20:36]) == (b"rPTs", bytes(16))
     txn = parse_repo_transaction(data)
     assert (txn.transaction_id, txn.session_id, txn.compact_id) == (100, 6, None)
+
+
+def test_ahlt_envelope_round_trips() -> None:
+    vault_key, iv = bytes(range(32)), bytes(range(16))
+    data = ahlt_envelope_bytes(b"CbTT" * 20, vault_key=vault_key, iv=iv)
+    assert (len(data), data[:4], data[8:24]) == (144, b"aHlT", iv)
+    assert ahlt_decrypt(data, vault_key) == b"CbTT" * 20
 
 
 def test_zstd_frame_without_content_size_declares_none() -> None:

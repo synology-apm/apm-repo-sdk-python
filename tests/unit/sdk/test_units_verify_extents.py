@@ -157,8 +157,8 @@ def _write_saas_workload(
     ``connection_config_id`` must have a ``db/connection_config`` row;
     ``open_vault_repo()`` writes one (``1`` -> ``connection_id="conn-a"``). Returns
     the ``saas_obj`` path for the caller's ``file_map``/``file_meta`` rows,
-    with ``connection_id`` as its middle segment (the Copy form
-    ``SaasStream`` tries first).
+    with ``connection_id`` as its middle segment (the form ``SaasStream``
+    tries first).
     """
     saas_spec: dict[str, object] = {
         "namespace": "ns-a",
@@ -312,6 +312,29 @@ class TestVmExtents:
             await repo.close()
         assert any(f.stage is Stage.BUCKET and f.symptom is Symptom.MISMATCH for f in findings)
 
+    async def test_the_versions_volumes_are_not_read(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        from synology_apm_repo.sdk.units import volumes_tree
+
+        async def refuse(*_args: object, **_kwargs: object) -> list[Node]:
+            raise AssertionError("verify listed the version's volumes")
+
+        monkeypatch.setattr(volumes_tree.VolumeTree, "volumes", refuse)
+        _write_vm_workload(
+            tmp_path,
+            workload_id=10,
+            version_uid="vuid-vm",
+            target_id="VM-uid",
+            meta_dirname="VM_meta",
+            disk_name="disk.img",
+            src_file_path="VM-uid/ActiveBackup_2026-01-01/my-vm/disk.img",
+        )
+
+        repo = await open_vault_repo(tmp_path)
+        try:
+            await verify_reachable(repo, VerifyLevel.QUICK)
+        finally:
+            await repo.close()
+
     async def test_non_dedup_unsupported_and_unresolved_size_objects_are_skipped(self, tmp_path: Path) -> None:
         """A sidecar file (``dedup_object=0``), a dedup object in an
         unreadable data_format (CBT, ``data_format=2``) and a dedup object
@@ -431,7 +454,7 @@ class TestVmExtents:
         async def fake_unit(self: device_module.DeviceProvider, node: Node) -> object:
             raise DataCorruptError("synthetic corruption")
 
-        monkeypatch.setattr(device_module.DeviceProvider, "unit", fake_unit)
+        monkeypatch.setattr(device_module.DeviceProvider, "_open", fake_unit)
 
         repo = await open_vault_repo(tmp_path)
         try:
@@ -568,7 +591,7 @@ class TestPcpsExtents:
         async def fake_unit(self: device_module.DeviceProvider, node: Node) -> SimpleNamespace:
             return SimpleNamespace(content=object())
 
-        monkeypatch.setattr(device_module.DeviceProvider, "unit", fake_unit)
+        monkeypatch.setattr(device_module.DeviceProvider, "_open", fake_unit)
 
         repo = await open_vault_repo(tmp_path)
         try:

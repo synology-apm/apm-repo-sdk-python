@@ -15,7 +15,10 @@ from synology_apm_repo.sdk.presentation.export_report import (
     is_out_of_space,
     leftover_note,
     out_of_space_message,
+    unfinished_folder_note,
 )
+from synology_apm_repo.sdk.presentation.export_target import part_path_for
+from synology_apm_repo.sdk.presentation.format import quote
 
 
 @pytest.mark.parametrize("code", [errno.ENOSPC, errno.EDQUOT])
@@ -43,29 +46,31 @@ def test_leftover_note_states_what_was_left_behind(outcome: AbortOutcome, hint: 
     assert leftover_note(outcome, "out.bin.part", keep_partial_hint=hint) == expected
 
 
-def test_out_of_space_message_names_the_destination_the_reason_and_the_leftover() -> None:
+def test_out_of_space_message_names_the_destination_and_what_was_left() -> None:
     output = Path("/data/out.bin")  # rendered with the platform's own separator
 
-    message = out_of_space_message(
-        output,
-        OSError(errno.ENOSPC, "No space left on device"),
-        AbortOutcome(kept=True, ever_written=True),
-        "out.bin.part",
-    )
+    message = out_of_space_message(output, "partial file kept as out.bin.part")
 
     assert message == (
         f"not enough free space to write {output} (No space left on device) — partial file kept as out.bin.part"
     )
 
 
-def test_out_of_space_message_without_an_os_reason_still_reads_sensibly() -> None:
-    message = out_of_space_message(
-        Path("out.bin"), OSError(errno.ENOSPC), AbortOutcome(kept=False, ever_written=False), "out.bin.part"
+def test_out_of_space_message_without_a_note_names_only_the_destination() -> None:
+    assert out_of_space_message(Path("out.bin")) == snapshot(
+        "not enough free space to write out.bin (No space left on device)"
     )
 
-    assert message == snapshot(
-        "not enough free space to write out.bin (no space left on device) — no output file was ever written"
-    )
+
+def test_an_unfinished_folder_is_named_only_while_its_part_folder_stands_alone(tmp_path: Path) -> None:
+    output = tmp_path / "out"
+    assert unfinished_folder_note(output) is None
+
+    part_path_for(output).mkdir()
+    assert unfinished_folder_note(output) == f"the files exported so far are in {quote(str(part_path_for(output)))}"
+
+    output.mkdir()
+    assert unfinished_folder_note(output) is None
 
 
 @faithful_to(ExportSink)
@@ -85,9 +90,7 @@ async def test_tracker_without_an_item_in_flight_has_no_leftover_and_aborts_noth
 
     assert await tracker.leftover() is None
     assert tracker.files_note() is None
-    assert await tracker.out_of_space(OSError(errno.ENOSPC, "full")) == snapshot(
-        "not enough free space to write out.bin (full)"
-    )
+    assert await tracker.out_of_space() == snapshot("not enough free space to write out.bin (No space left on device)")
 
 
 async def test_tracker_aborts_the_item_in_flight_and_reports_what_it_left() -> None:

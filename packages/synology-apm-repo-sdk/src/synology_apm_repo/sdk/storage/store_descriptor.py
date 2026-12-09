@@ -3,7 +3,9 @@
 ``S3Store``/``AzureStore``/``SmbStore`` holds a client bound to the parent's
 event loop and can't cross a process boundary. Each backend describes
 itself (``descriptor()``) and each descriptor rebuilds its store
-(``build()``); this module is the dispatch over both.
+(``build()``); this module is the dispatch over both. A descriptor also
+names what a ``DiskCache`` keeps its store's data under
+(``cache_identity``), or ``None`` for a store read without one.
 """
 
 from __future__ import annotations
@@ -12,11 +14,15 @@ from typing import Protocol, runtime_checkable
 
 from .azure import AzureStoreDescriptor
 from .base import ObjectStore
+from .block_cache import CachingStoreDescriptor
 from .local import LocalFsStoreDescriptor
 from .s3 import S3StoreDescriptor
 from .smb import SmbStoreDescriptor
 
-StoreDescriptor = LocalFsStoreDescriptor | S3StoreDescriptor | AzureStoreDescriptor | SmbStoreDescriptor
+StoreDescriptor = (
+    LocalFsStoreDescriptor | S3StoreDescriptor | AzureStoreDescriptor | SmbStoreDescriptor | CachingStoreDescriptor
+)
+"""Any store's recipe."""
 
 
 @runtime_checkable
@@ -33,6 +39,7 @@ def describe_store(store: ObjectStore) -> StoreDescriptor | None:
       ``ObjectStore`` without ``descriptor()``: a wrapper observes every
       call, and a worker rebuilt from the bare backend would bypass it.
     - an ``S3Store``/``AzureStore`` built from an injected ``client=``.
+    - a ``CachingStore`` over one of those.
     """
     return store.descriptor() if isinstance(store, _Describable) else None
 

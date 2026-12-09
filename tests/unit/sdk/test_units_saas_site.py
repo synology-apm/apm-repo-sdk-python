@@ -147,10 +147,10 @@ async def provider(tmp_path: Path) -> AsyncIterator[SaasWorkloadProvider[Any]]:
 async def _all_lists(provider: SaasWorkloadProvider[Any]) -> list[Node]:
     """Every List/Library node across the "Document Library"/"List"
     categories (``TestCategorization`` covers that level itself)."""
-    categories = await provider.children(provider.root())
+    categories = (await provider.children(provider.root())).nodes
     lists: list[Node] = []
     for category in categories:
-        lists.extend(await provider.children(category))
+        lists.extend((await provider.children(category)).nodes)
     return lists
 
 
@@ -176,12 +176,19 @@ class TestFolderExport:
     async def test_the_flat_list_category_exports_the_items_of_every_list_below_it(
         self, provider: SaasWorkloadProvider[Any], tmp_path: Path
     ) -> None:
-        from synology_apm_repo.sdk.export import plan_tree_export, preflight_tree, run_tree_export
+        from synology_apm_repo.sdk.export import (
+            Overwrite,
+            ReadyTree,
+            plan_tree_export,
+            preflight_tree,
+            run_tree_export,
+        )
 
-        [category] = [n for n in await provider.children(provider.root()) if (n.role is NodeRole.FLAT_CATEGORY)]
+        [category] = [n for n in (await provider.children(provider.root())).nodes if (n.role is NodeRole.FLAT_CATEGORY)]
         out = tmp_path / "out"
-        plan = await plan_tree_export(provider, category, out)
-        done = await run_tree_export(provider, plan, out, preflight=preflight_tree(plan, out, force=False))
+        ready = preflight_tree(await plan_tree_export(provider, category, out), overwrite=Overwrite.REFUSE)
+        assert isinstance(ready, ReadyTree)
+        done = await run_tree_export(provider, ready)
 
         assert [item.relative for item, _ in done.exported] == ["Tasks/Task A"]
         assert (out / "Tasks" / "Task A").stat().st_size > 0
@@ -189,28 +196,35 @@ class TestFolderExport:
     async def test_a_list_group_node_exports_its_items(
         self, provider: SaasWorkloadProvider[Any], tmp_path: Path
     ) -> None:
-        from synology_apm_repo.sdk.export import plan_tree_export, preflight_tree, run_tree_export
+        from synology_apm_repo.sdk.export import (
+            Overwrite,
+            ReadyTree,
+            plan_tree_export,
+            preflight_tree,
+            run_tree_export,
+        )
 
         [tasks] = [n for n in await _all_lists(provider) if n.role is NodeRole.LIST_OVERVIEW]
         out = tmp_path / "out"
-        plan = await plan_tree_export(provider, tasks, out)
-        done = await run_tree_export(provider, plan, out, preflight=preflight_tree(plan, out, force=False))
+        ready = preflight_tree(await plan_tree_export(provider, tasks, out), overwrite=Overwrite.REFUSE)
+        assert isinstance(ready, ReadyTree)
+        done = await run_tree_export(provider, ready)
 
         assert [item.relative for item, _ in done.exported] == ["Task A"]
 
 
 class TestCategorization:
     async def test_root_lists_the_two_categories(self, provider: SaasWorkloadProvider[Any]) -> None:
-        categories = await provider.children(provider.root())
+        categories = (await provider.children(provider.root())).nodes
         assert {n.name for n in categories} == {"Document Library", "List"}
         assert all(not n.is_leaf for n in categories)
 
     async def test_tasks_is_under_list_docs_is_under_document_library(
         self, provider: SaasWorkloadProvider[Any]
     ) -> None:
-        categories = {n.name: n for n in await provider.children(provider.root())}
-        list_names = {n.name for n in await provider.children(categories["List"])}
-        doc_library_names = {n.name for n in await provider.children(categories["Document Library"])}
+        categories = {n.name: n for n in (await provider.children(provider.root())).nodes}
+        list_names = {n.name for n in (await provider.children(categories["List"])).nodes}
+        doc_library_names = {n.name for n in (await provider.children(categories["Document Library"])).nodes}
         assert list_names == {"Tasks"}
         assert doc_library_names == {"Docs"}
 
@@ -220,7 +234,7 @@ class TestCategorization:
         """The "List" category holds only List group nodes, so it reports
         ``CATEGORY_GROUP`` (Name/Created columns in the browser); Document
         Library keeps the provider's default ``SITE_ITEM``."""
-        categories = {n.name: n for n in await provider.children(provider.root())}
+        categories = {n.name: n for n in (await provider.children(provider.root())).nodes}
         assert (categories["List"]).leaf_kind is UnitKind.CATEGORY_GROUP
         assert (categories["Document Library"]).leaf_kind is UnitKind.SITE_ITEM
 
@@ -250,14 +264,14 @@ class TestCategorization:
     ) -> None:
         # Only the list's own group node (key length 2) takes create_time.
         [docs] = [n for n in await _all_lists(provider) if n.name == "Docs"]
-        subfolder = next(n for n in await provider.children(docs) if n.name == "Subfolder")
+        subfolder = next(n for n in (await provider.children(docs)).nodes if n.name == "Subfolder")
         assert subfolder.mtime is None
 
 
 class TestTree:
     async def test_tasks_list_has_one_plain_row(self, provider: SaasWorkloadProvider[Any]) -> None:
         [tasks] = [n for n in await _all_lists(provider) if n.name == "Tasks"]
-        items = await provider.children(tasks)
+        items = (await provider.children(tasks)).nodes
         assert len(items) == 1
         assert items[0].name == "Task A"
         assert items[0].is_leaf is True
@@ -270,7 +284,7 @@ class TestTree:
         ("root-docs"), and both a file (whose ``title`` is a content title)
         and a folder (whose ``title`` is empty) are named from ``url_path``."""
         [docs] = [n for n in await _all_lists(provider) if n.name == "Docs"]
-        items = await provider.children(docs)
+        items = (await provider.children(docs)).nodes
         names = {n.name for n in items}
         assert names == {"report.docx", "Subfolder"}
         report = next(n for n in items if n.name == "report.docx")
@@ -283,8 +297,8 @@ class TestTree:
 
     async def test_nested_folder_lists_its_own_file(self, provider: SaasWorkloadProvider[Any]) -> None:
         [docs] = [n for n in await _all_lists(provider) if n.name == "Docs"]
-        subfolder = next(n for n in await provider.children(docs) if n.name == "Subfolder")
-        nested = await provider.children(subfolder)
+        subfolder = next(n for n in (await provider.children(docs)).nodes if n.name == "Subfolder")
+        nested = (await provider.children(subfolder)).nodes
         assert [n.name for n in nested] == ["nested.txt"]
         assert nested[0].size == len(b"nested file content")
 
@@ -303,7 +317,7 @@ class TestTree:
             provider = await open_site_provider(repo, _version(), saas_streams)
             try:
                 [docs] = [n for n in await _all_lists(provider) if n.name == "Docs"]
-                items = await provider.children(docs)
+                items = (await provider.children(docs)).nodes
                 assert [n.name for n in items] == ["Subfolder", "aaa-file.docx", "report.docx", "zzz-file.docx"]
             finally:
                 await provider.close()
@@ -322,7 +336,7 @@ class TestTree:
             provider = await open_site_provider(repo, _version(), saas_streams)
             try:
                 [docs] = [n for n in await _all_lists(provider) if n.name == "Docs"]
-                items = await provider.children(docs)
+                items = (await provider.children(docs)).nodes
                 assert [n.name for n in items] == ["Subfolder", "report.docx", "zzzzz-fallback-title"]
             finally:
                 await provider.close()
@@ -343,7 +357,7 @@ class TestTree:
             provider = await open_site_provider(repo, _version(), saas_streams)
             try:
                 [docs] = [n for n in await _all_lists(provider) if n.name == "Docs"]
-                items = await provider.children(docs)
+                items = (await provider.children(docs)).nodes
                 assert [n.name for n in items] == [
                     "Subfolder",
                     "report.docx",
@@ -402,7 +416,7 @@ class TestTree:
             provider = await open_site_provider(repo, _version(), saas_streams)
             try:
                 [docs] = [n for n in await _all_lists(provider) if n.name == "Docs"]
-                garbled = next(n for n in await provider.children(docs) if n.name == "garbled.docx")
+                garbled = next(n for n in (await provider.children(docs)).nodes if n.name == "garbled.docx")
                 assert garbled.size is None
             finally:
                 await provider.close()
@@ -411,7 +425,7 @@ class TestTree:
 class TestContent:
     async def test_plain_row_content_is_its_values_json(self, provider: SaasWorkloadProvider[Any]) -> None:
         [tasks] = [n for n in await _all_lists(provider) if n.name == "Tasks"]
-        [task] = await provider.children(tasks)
+        [task] = (await provider.children(tasks)).nodes
         content = (await provider.unit(task)).content
         # LazyArtifact.size is None until assembled, so read the whole artifact.
         data = await content.read()
@@ -419,15 +433,15 @@ class TestContent:
 
     async def test_file_content_is_a_byte_range_view_not_an_artifact(self, provider: SaasWorkloadProvider[Any]) -> None:
         [docs] = [n for n in await _all_lists(provider) if n.name == "Docs"]
-        report = next(n for n in await provider.children(docs) if n.name == "report.docx")
+        report = next(n for n in (await provider.children(docs)).nodes if n.name == "report.docx")
         content = (await provider.unit(report)).content
         assert isinstance(content, ByteRangeView)
         assert await content.read(0, content.size or 0) == _FILE_CONTENT
 
     async def test_nested_file_content_reads_back_correctly(self, provider: SaasWorkloadProvider[Any]) -> None:
         [docs] = [n for n in await _all_lists(provider) if n.name == "Docs"]
-        subfolder = next(n for n in await provider.children(docs) if n.name == "Subfolder")
-        nested_file = next(n for n in await provider.children(subfolder) if n.name == "nested.txt")
+        subfolder = next(n for n in (await provider.children(docs)).nodes if n.name == "Subfolder")
+        nested_file = next(n for n in (await provider.children(subfolder)).nodes if n.name == "nested.txt")
         content = (await provider.unit(nested_file)).content
         assert await content.read(0, content.size or 0) == b"nested file content"
 
@@ -441,8 +455,8 @@ class TestContent:
             provider = await open_site_provider(repo, _version(), saas_streams)
             try:
                 [docs] = [n for n in await _all_lists(provider) if n.name == "Docs"]
-                no_meta = next(n for n in await provider.children(docs) if n.name == "no-meta.docx")
-                with pytest.raises(NotRestorableError, match="not a restorable unit"):
+                no_meta = next(n for n in (await provider.children(docs)).nodes if n.name == "no-meta.docx")
+                with pytest.raises(NotRestorableError, match="it has no content"):
                     await provider.unit(no_meta)
             finally:
                 await provider.close()
@@ -456,7 +470,7 @@ class TestContent:
             provider = await open_site_provider(repo, _version(), saas_streams)
             try:
                 [docs] = [n for n in await _all_lists(provider) if n.name == "Docs"]
-                bad = next(n for n in await provider.children(docs) if n.name == "bad.docx")
+                bad = next(n for n in (await provider.children(docs)).nodes if n.name == "bad.docx")
                 with pytest.raises(DataCorruptError, match="did not parse as JSON"):
                     await provider.unit(bad)
             finally:
@@ -475,7 +489,7 @@ class TestContent:
             provider = await open_site_provider(repo, _version(), saas_streams)
             try:
                 [docs] = [n for n in await _all_lists(provider) if n.name == "Docs"]
-                stale = next(n for n in await provider.children(docs) if n.name == "stale.docx")
+                stale = next(n for n in (await provider.children(docs)).nodes if n.name == "stale.docx")
                 with pytest.raises(NotRestorableError, match="not a restorable unit"):
                     await provider.unit(stale)
             finally:
@@ -488,7 +502,7 @@ class TestContent:
 
     async def test_unit_on_a_folder_node_raises(self, provider: SaasWorkloadProvider[Any]) -> None:
         [docs] = [n for n in await _all_lists(provider) if n.name == "Docs"]
-        subfolder = next(n for n in await provider.children(docs) if n.name == "Subfolder")
+        subfolder = next(n for n in (await provider.children(docs)).nodes if n.name == "Subfolder")
         with pytest.raises(NotRestorableError, match="not a restorable unit"):
             await provider.unit(subfolder)
 
@@ -497,7 +511,7 @@ class TestContent:
             await provider.unit(provider.root())
 
     async def test_unit_on_a_bare_category_node_raises(self, provider: SaasWorkloadProvider[Any]) -> None:
-        categories = await provider.children(provider.root())
+        categories = (await provider.children(provider.root())).nodes
         with pytest.raises(NotRestorableError, match="not a restorable unit"):
             await provider.unit(categories[0])
 
@@ -519,7 +533,7 @@ class TestDegradation:
     ) -> None:
         # A list_id with no rows in item_version_table.
         phantom_list = Node(ref=provider.root().ref, name="phantom", is_leaf=False, details={"list_id": "no-such-list"})
-        assert await provider.children(phantom_list) == []
+        assert (await provider.children(phantom_list)).nodes == []
 
 
 class TestIsDocumentLibrary:

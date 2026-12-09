@@ -51,8 +51,8 @@ from apm_restore_common import (
     run_main,
     stage,
 )
-from synology_apm_repo.sdk import Session
-from synology_apm_repo.sdk.export import LocalFileSink
+from synology_apm_repo.sdk import Session, Unused
+from synology_apm_repo.sdk.export import Destination, Holes, LocalFileSink
 
 _OVMF = (
     ("/usr/share/OVMF/OVMF_CODE_4M.fd", "/usr/share/OVMF/OVMF_VARS_4M.fd"),  # Debian, Ubuntu
@@ -181,7 +181,7 @@ async def execute_restore(args: argparse.Namespace, plan: RestorePlan, *, ovmf: 
             await asyncio.to_thread(shutil.copyfile, ovmf[1], files.vars)
         for index, disk in enumerate(plan.disks):
             label = f"disk {index + 1}/{len(plan.disks)}"
-            await export_disk(disk, LocalFileSink(files.raw(index), staged=True), label)
+            await export_disk(disk, LocalFileSink(files.raw(index), Destination.replace()), label)
             if args.disk_format == "qcow2":
                 async with stage(f"{label}: converting to {files.disk(index).name}"):
                     await run([args.qemu_img, "convert", "-O", "qcow2", str(files.raw(index)), str(files.disk(index))])
@@ -197,7 +197,9 @@ async def restore(args: argparse.Namespace, _password: str) -> None:
     ref = parse_ref(args.ref)
     async with Session() as session:
         repo = await open_repository(session, ref, profile=args.profile, key=args.key)
-        plan = await plan_restore(repo, ref, firmware=args.firmware)
+        plan = await plan_restore(
+            repo, ref, firmware=args.firmware, holes=Holes(args.holes), unused=Unused(args.unused)
+        )
         describe_plan(plan, requested_firmware=args.firmware)
         if args.dry_run:
             return

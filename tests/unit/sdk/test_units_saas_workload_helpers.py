@@ -14,6 +14,7 @@ import synology_apm_repo.sdk.units.saas.workload_helpers as workload_helpers_mod
 from support.model_factories import make_version
 from support.repo_builders import write_repo_info, write_workload_config
 from support.store_fakes import WrappingStore
+from synology_apm_repo.sdk import Admit
 from synology_apm_repo.sdk.catalog.version import Version
 from synology_apm_repo.sdk.dedup.repository import DedupRepo
 from synology_apm_repo.sdk.errors import StorageBackendError
@@ -88,11 +89,11 @@ class TestGroupDisplayNameResolver:
 class TestMembershipDetail:
     def test_a_member_row_gets_its_names_under_the_detail_name(self) -> None:
         groups = {"7": ["Inbox", "Projects"]}
-        assert membership_detail(groups, 7, "labels") == {"labels": ["Inbox", "Projects"]}
+        assert membership_detail(groups, 7, "labels") == {"labels": ("Inbox", "Projects")}
 
     def test_the_row_id_is_looked_up_by_its_string_form(self) -> None:
         groups = {"7": ["Friends"]}
-        assert membership_detail(groups, "7", "groups") == {"groups": ["Friends"]}
+        assert membership_detail(groups, "7", "groups") == {"groups": ("Friends",)}
 
     def test_a_row_with_no_membership_gets_no_detail(self) -> None:
         assert membership_detail({"7": ["Inbox"]}, 8, "labels") == {}
@@ -150,10 +151,12 @@ class TestOwningAccountUserInfo:
         class _FailingDbStore(WrappingStore):
             """Fails every read of ``db/workload_config`` as a backend would."""
 
-            async def read(self, path: str, offset: int = 0, length: int | None = None) -> bytes:
+            async def read(
+                self, path: str, offset: int = 0, length: int | None = None, *, admit: Admit = Admit.CACHE
+            ) -> bytes:
                 if path.startswith("db/workload_config"):
                     raise StorageBackendError("connection reset", ref=path)
-                return await super().read(path, offset, length)
+                return await super().read(path, offset, length, admit=admit)
 
         async with await _open(_FailingDbStore(LocalFsStore(tmp_path))) as repo:
             with pytest.raises(StorageBackendError, match="connection reset"):

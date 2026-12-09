@@ -13,6 +13,7 @@ from typing import Any, cast
 import pytest
 
 from support.fakes import faithful_to, unchecked_fake
+from synology_apm_repo.sdk import Admit
 from synology_apm_repo.sdk.storage.azure import AzureStore, AzureStoreDescriptor
 from synology_apm_repo.sdk.storage.base import Entry, ObjectStore
 from synology_apm_repo.sdk.storage.local import LocalFsStore, LocalFsStoreDescriptor
@@ -26,7 +27,7 @@ class _UnrecognizedStore:
     """An ``ObjectStore`` without ``descriptor()``, as a ``TracingStore``
     wrapper is."""
 
-    async def read(self, path: str, offset: int = 0, length: int | None = None) -> bytes:
+    async def read(self, path: str, offset: int = 0, length: int | None = None, *, admit: Admit = Admit.CACHE) -> bytes:
         return b""
 
     async def size(self, path: str) -> int:

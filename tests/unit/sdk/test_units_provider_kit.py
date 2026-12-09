@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import re
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 
 import pytest
 
 from synology_apm_repo.sdk.errors import ApmRepoError, NotRestorableError
-from synology_apm_repo.sdk.units.provider_kit import mtime_from_epoch, not_restorable, paginate
+from synology_apm_repo.sdk.units.provider_kit import (
+    cell_detail,
+    mtime_from_epoch,
+    not_restorable,
+    paginate,
+)
 
 
 def test_mtime_from_epoch_is_none_for_none() -> None:
@@ -62,3 +67,12 @@ def test_not_restorable_raises_an_sdk_error() -> None:
 
     assert isinstance(caught.value, ApmRepoError)
     assert not isinstance(caught.value, ValueError)
+
+
+@pytest.mark.parametrize(
+    ("cell", "detail"),
+    [("abc", "abc"), (7, 7), (1.5, 1.5), (None, None), (b"\x01\xff", "01ff"), (date(2026, 1, 2), "2026-01-02")],
+    ids=["text", "integer", "real", "null", "blob", "converted"],
+)
+def test_a_table_cell_becomes_a_plain_detail_value(cell: object, detail: object) -> None:
+    assert cell_detail(cell) == detail

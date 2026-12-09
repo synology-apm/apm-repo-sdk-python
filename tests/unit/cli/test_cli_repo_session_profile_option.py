@@ -34,7 +34,7 @@ class _FakeRepo:
     async def catalogs(self) -> list[object]:
         return []
 
-    async def locate(self, ref: NodeRef, *, raw: object = None) -> Frame:
+    async def locate(self, ref: NodeRef) -> Frame:
         assert ref.segments == ()  # both tests below invoke ``ls`` on a bare, zero-segment ref
         return RootFrame()
 
@@ -79,17 +79,18 @@ _FAKE_REPO_INFO = RepoInfo(
 @faithful_to(Catalog)
 class _FakeCatalog:
     """An ``api.Catalog`` duck-type with what ``doctor``'s ``_catalog_report``
-    reads (``workloads()``, ``connection``, ``catalog_id``, ``info``)."""
+    reads (``workloads()``, ``version_count()``, ``connection``, ``catalog_id``, ``info``)."""
 
     def __init__(self, *, catalog_id: str = "1") -> None:
-        self.connection = make_connection(
-            connection_id="cc-1", display_name="Fake Source", workload_count=0, version_count=0
-        )
+        self.connection = make_connection(connection_id="cc-1", display_name="Fake Source")
         self._catalog_id = catalog_id
         self.info = _FAKE_REPO_INFO
 
     async def workloads(self) -> list[object]:
         return []
+
+    async def version_count(self) -> int:
+        return 0
 
     @property
     def catalog_id(self) -> CatalogId:

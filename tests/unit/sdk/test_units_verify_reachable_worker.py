@@ -32,7 +32,7 @@ from support.repo_builders import (
     write_legacy_bucket,
 )
 from support.store_fakes import LoopCheckingStore
-from synology_apm_repo.sdk import concurrency
+from synology_apm_repo.sdk import Admit, concurrency
 from synology_apm_repo.sdk.dedup import verify_bucket_check as verify_bucket_check_module
 from synology_apm_repo.sdk.dedup.pool import FULL_VERIFY, BucketReader, Pool
 from synology_apm_repo.sdk.dedup.pool_descriptor import PoolDescriptor
@@ -333,7 +333,9 @@ class TestStorageBackendFailure:
         self._write_one_bucket_workload(tmp_path)
         real_read = LocalFsStore.read
 
-        async def failing_read(self: LocalFsStore, path: str, offset: int = 0, length: int | None = None) -> bytes:
+        async def failing_read(
+            self: LocalFsStore, path: str, offset: int = 0, length: int | None = None, *, admit: Admit = Admit.CACHE
+        ) -> bytes:
             if path.endswith("0.buk"):
                 raise StorageBackendError("simulated: connection reset", ref=path)
             return await real_read(self, path, offset, length)

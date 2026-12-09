@@ -15,10 +15,14 @@ from synology_apm_repo.sdk import api, export, presentation, profiles
 _SINK_CONTRACT = [
     "AbortOutcome",
     "BufferedExportSink",
+    "ExportContext",
+    "ExportOptions",
+    "ExportProgressCallback",
     "ExportSink",
     "ExportTuning",
     "ExportWriter",
     "FlushableSegment",
+    "Holes",
     "LocalFileSink",
     "MAX_EXPORT_WORKERS",
     "RandomAccessExportSink",
@@ -30,7 +34,7 @@ _SINK_CONTRACT = [
     "run_export",
 ]
 
-_INTERNAL = ["ExportExecutor", "OffsetWriter", "SharedExportTuning", "needs_zero_fill", "run_sink_export"]
+_INTERNAL = ["ExportExecutor", "OffsetWriter", "WrittenBytesCallback", "needs_zero_fill", "run_sink_export"]
 
 
 @pytest.mark.parametrize("name", _SINK_CONTRACT)

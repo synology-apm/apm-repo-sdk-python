@@ -3,10 +3,11 @@ into bytes on an ``ExportWriter``.
 
 Groups ``DATA`` chunks by ``(stream_id, bucket_id)`` via ``chunk_walk`` and
 fetches each bucket's chunks with merged ``BucketReader.read_chunk_blocks``
-reads instead of one ``Pool.read_chunk`` per chunk, since dedup means
-logical offset order and Pool address order rarely match. By default the
-groups decode in this process, ``ExportTuning.max_concurrent_reads`` at a
-time, which hides a remote store's latency. With ``ExportTuning.workers``
+reads, bucket-major rather than through ``Pool.place_chunks`` in file order,
+since dedup means logical offset order and Pool address order rarely match.
+By default the groups decode in this process,
+``ExportTuning.max_concurrent_reads`` at a time, which hides a remote
+store's latency. With ``ExportTuning.workers``
 set, a store that can be rebuilt in a fresh process
 (``PoolDescriptor.from_pool``) and a writer offering a ``worker_target``,
 each ``DATA`` group's decode+write moves to a ``ProcessPoolExecutor``
@@ -18,9 +19,10 @@ in-process.
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Sequence
-from typing import TYPE_CHECKING
+from collections.abc import Awaitable, Callable, Sequence
+from typing import TYPE_CHECKING, override
 
+from .._util.closing import AsyncClosing
 from ..concurrency import (
     common_descriptor,
     dispatch_to_pool,
@@ -34,13 +36,15 @@ from .chunk_walk import (
 )
 from .export_sink import (
     ExportWriter,
+    Holes,
+    MetadataFacet,
     OffsetWriter,
     WorkerTarget,
     WrittenBytesCallback,
     needs_zero_fill,
 )
 from .export_workers import ExportExecutor, ExportGroupWorkerArgs, export_bucket_group_worker
-from .extent import ExportResult
+from .extent import ExportResult, Spans, spans_within
 from .pool import BucketReaderCache, Pool
 from .pool_descriptor import PoolDescriptor
 
@@ -49,7 +53,7 @@ if TYPE_CHECKING:
 
 
 MAX_EXPORT_WORKERS = 61
-"""The most ``ExportTuning.workers`` an export accepts: what ``ProcessPoolExecutor``
+"""The most ``ExportTuning.workers`` an export accepts, which is what ``ProcessPoolExecutor``
 allows on Windows, so a count valid on one platform is valid on all."""
 
 
@@ -71,30 +75,6 @@ class ExportTuning:
         max_concurrent_reads: Bucket groups read and decoded at once in this
             process (``1``: one at a time); several hide a remote store's
             latency. A worker reads its own groups one at a time.
-
-    Raises:
-        ValueError: ``workers`` is outside ``0..MAX_EXPORT_WORKERS`` or
-            ``max_concurrent_reads`` is less than 1.
-    """
-
-    workers: int = 0
-    max_concurrent_reads: int = 4
-
-    def __post_init__(self) -> None:
-        if not 0 <= self.workers <= MAX_EXPORT_WORKERS:
-            raise ValueError(f"workers must be 0 to {MAX_EXPORT_WORKERS}, got {self.workers}")
-        if self.max_concurrent_reads < 1:
-            raise ValueError(f"max_concurrent_reads must be 1 or more, got {self.max_concurrent_reads}")
-
-
-@dataclasses.dataclass(frozen=True, slots=True)
-class SharedExportTuning(ExportTuning):
-    """``ExportTuning`` plus the planning knobs and the state the calls of one
-    logical export share (its segments, a disk's fragments). The SDK's own
-    callers pass one through ``ContentSource.export_range``, which forwards it
-    like any ``ExportTuning``; ``of`` turns any tuning into one.
-
-    Attributes:
         window_entries: Chunks per planning window (see
             ``plan_chunks_windowed``).
         max_concurrent_opens: Prefetches upcoming bucket headers ahead of
@@ -103,47 +83,169 @@ class SharedExportTuning(ExportTuning):
             reads already overlap their opens, else 2). The prefetch runs
             through the whole window, so past the export cache's size it
             evicts readers it opened and they are opened again.
-        export_cache: A private ``BucketReaderCache`` for in-process reads,
-            kept separate from ``Pool``'s shared one; ``of`` fills it in, so
-            every call handed the same instance keeps bucket-locality reuse
-            across one logical export.
-        executor: The multiprocess workers. ``None`` lets the call build
-            its own when ``workers`` asks for one, and close it afterwards. A
-            caller-supplied one serves every window, is left open, and must
-            match both the file's repository and the writer's destination;
-            ``workers`` is then ignored.
+        read_block: The bytes of each window an export of content without an
+            engine of its own (a guest file, a local file, an assembled
+            artifact; ``range_export``) reads as one vectored read, a multiple
+            of 4096 (default 8 MiB). A window is cut into the content's
+            ``queue_depth`` blocks, at least 1 MiB each.
+
+    Raises:
+        ValueError: ``workers`` is outside ``0..MAX_EXPORT_WORKERS``, or
+            ``max_concurrent_reads``, ``window_entries`` or
+            ``max_concurrent_opens`` is less than 1, or ``read_block`` is not
+            a positive multiple of 4096.
     """
 
+    workers: int = 0
+    max_concurrent_reads: int = 4
     window_entries: int = DEFAULT_WINDOW_ENTRIES
     max_concurrent_opens: int | None = None
-    export_cache: BucketReaderCache | None = None
-    executor: ExportExecutor | None = None
+    read_block: int = 8 << 20
 
-    @classmethod
-    def of(cls, tuning: ExportTuning | None) -> SharedExportTuning:
-        """``tuning`` resolved for an export: a ``SharedExportTuning`` as
-        given, any other its settings (or the defaults), in both cases with
-        an ``export_cache``, a new one when it carried none."""
-        if isinstance(tuning, SharedExportTuning):
-            shared = tuning
-        else:
-            base = tuning or ExportTuning()
-            shared = cls(workers=base.workers, max_concurrent_reads=base.max_concurrent_reads)
-        if shared.export_cache is not None:
-            return shared
-        return dataclasses.replace(shared, export_cache=BucketReaderCache())
+    def __post_init__(self) -> None:
+        if self.read_block <= 0 or self.read_block % 4096:
+            raise ValueError(f"read_block must be a positive multiple of 4096, got {self.read_block}")
+        if not 0 <= self.workers <= MAX_EXPORT_WORKERS:
+            raise ValueError(f"workers must be 0 to {MAX_EXPORT_WORKERS}, got {self.workers}")
+        if self.max_concurrent_reads < 1:
+            raise ValueError(f"max_concurrent_reads must be 1 or more, got {self.max_concurrent_reads}")
+        if self.window_entries < 1:
+            raise ValueError(f"window_entries must be 1 or more, got {self.window_entries}")
+        if self.max_concurrent_opens is not None and self.max_concurrent_opens < 1:
+            raise ValueError(f"max_concurrent_opens must be 1 or more, got {self.max_concurrent_opens}")
+
+
+type ExportProgressCallback = Callable[[int, int], Awaitable[None]]
+"""Receives an export's ``(done, total)`` byte counts as data is written."""
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class ExportOptions:
+    """How one export runs.
+
+    Attributes:
+        holes: How the ranges of the content holding no data are written.
+        progress: Receives ``(done, total)`` byte counts as data is handed to
+            the writer; ``total`` is the content's ``planned_bytes`` over the
+            exported range (``run_export`` counts it), which can be less than
+            its size: only the ranges holding data count.
+        tuning: How dedup-backed content decodes; other content ignores it.
+        metadata: Which parts of an item's metadata an export to a local file
+            (``export_item``, a folder export) writes onto its file or folder; by
+            default all but ``MetadataFacet.ACL`` and ``MetadataFacet.OWNER``, so
+            what is exported stays the current user's. ``run_export`` alone writes
+            none.
+    """
+
+    holes: Holes = Holes.LEAVE
+    progress: ExportProgressCallback | None = None
+    tuning: ExportTuning = dataclasses.field(default_factory=ExportTuning)
+    metadata: frozenset[MetadataFacet] = frozenset(MetadataFacet) - {MetadataFacet.ACL, MetadataFacet.OWNER}
+
+
+class ExportContext(AsyncClosing):
+    """The run state of one export, which every ``ContentSource.export_range``
+    call of it shares (its segments, a disk's fragments): its ``options``, the
+    progress counted so far, the bucket readers it keeps open (a
+    ``BucketReaderCache`` of its own, apart from ``Pool``'s shared one, so the
+    calls keep bucket-locality reuse) and the worker processes its calls
+    share. ``close`` (or ``async with``) shuts down the worker processes it
+    started.
+
+    Args:
+        options: How the export runs.
+        total: The progress total ``options.progress`` receives
+            (``run_export`` counts it).
+        executor: Worker processes the caller owns and leaves open, to use
+            for every call instead of starting any; it must match the
+            content's repository and the writer's destination.
+    """
+
+    def __init__(
+        self, options: ExportOptions | None = None, *, total: int = 0, executor: ExportExecutor | None = None
+    ) -> None:
+        self._options = options if options is not None else ExportOptions()
+        self._total = total
+        self._done = 0
+        self._export_cache = BucketReaderCache()
+        self._executor = executor
+        self._owns_executor = False
+        self._shared: tuple[PoolDescriptor, WorkerTarget] | None = None
 
     @property
-    def builds_workers(self) -> bool:
-        """Whether an export with these settings builds its own worker pool
-        (where its store and writer allow one): ``workers`` asks for one and
-        no ``executor`` was given."""
-        return self.executor is None and self.workers > 0
+    def options(self) -> ExportOptions:
+        """How the export runs."""
+        return self._options
+
+    @property
+    def export_cache(self) -> BucketReaderCache:
+        """The bucket readers the export keeps open across its calls."""
+        return self._export_cache
+
+    @property
+    def executor(self) -> ExportExecutor | None:
+        """The worker processes every call of the export uses, once shared
+        (``share_workers``) or given."""
+        return self._executor
+
+    async def wrote(self, nbytes: int) -> None:
+        """Counts ``nbytes`` more bytes handed to the writer and reports the
+        progress."""
+        self._done += nbytes
+        if self._options.progress is not None:
+            await self._options.progress(self._done, self._total)
+
+    def share_workers(self, pool_descriptor: PoolDescriptor | None, target: WorkerTarget | None) -> None:
+        """Lets every later call of the export share one pool of worker
+        processes for ``pool_descriptor``'s repository and ``target``'s
+        destination (``_WorkerPoolChoice`` decides when it starts), where
+        ``options.tuning.workers`` asks for them, the repository can be rebuilt
+        in a worker (``pool_descriptor``) and the writer takes worker writes
+        (``target``). Call it before an export's first part."""
+        workers = self._options.tuning.workers
+        if self._executor is None and workers > 0 and pool_descriptor is not None and target is not None:
+            self._shared = (pool_descriptor, target)
+
+    def shared_workers(self, pool_descriptor: PoolDescriptor | None, target: WorkerTarget | None) -> ExportExecutor:
+        """The shared pool for ``pool_descriptor`` and ``target``, started now
+        if not yet (``share_workers``).
+
+        Raises:
+            ValueError: They are not what ``share_workers`` was given.
+        """
+        if not self.shares_workers(pool_descriptor, target):
+            raise ValueError("no worker pool is shared for this repository and destination")
+        if self._executor is None:
+            assert self._shared is not None
+            descriptor, shared_target = self._shared
+            workers = self._options.tuning.workers
+            self._executor = ExportExecutor(descriptor, shared_target.descriptor, max_workers=workers)
+            self._owns_executor = True
+        return self._executor
+
+    def shares_workers(self, pool_descriptor: PoolDescriptor | None, target: WorkerTarget | None) -> bool:
+        """Whether ``share_workers`` was given ``pool_descriptor``'s repository
+        and ``target``'s destination."""
+        return (
+            self._shared is not None
+            and pool_descriptor == self._shared[0]
+            and target is not None
+            and target.descriptor == self._shared[1].descriptor
+        )
+
+    @override
+    async def close(self) -> None:
+        """Shuts down the worker processes ``share_workers`` started; a given
+        executor stays open."""
+        executor, self._executor = self._executor, None
+        if self._owns_executor and executor is not None:
+            self._owns_executor = False
+            await executor.close()
 
 
 class _ExportAccounting:
     """Sits between the walk and an ``ExportWriter``: counts the real ``DATA``
-    bytes written and reports them as progress, and applies the sparse
+    bytes written and reports them as progress, and applies the ``Holes``
     policy to gap/zero-fill writes.
 
     ``bytes_written``/``progress`` update on hand-off to the writer, not on
@@ -216,14 +318,16 @@ async def _walk_bucket_major(
     window_start: int,
     window_end: int,
     accounting: _ExportAccounting,
-    tuning: SharedExportTuning,
+    ctx: ExportContext,
     *,
     workers: _WorkerPoolChoice,
     dst_offset: int,
+    within: Spans | None,
 ) -> tuple[int, int]:
     """Feed ``accounting`` every DATA/HOLE/ZERO region in ``[window_start,
-    window_end)``, DATA chunks grouped bucket-major — see ``chunk_walk``
-    for the plan/exec mechanics. Returns ``(holes, zeros)`` byte totals.
+    window_end)``, DATA chunks grouped bucket-major (those outside
+    ``within``, in base-file offsets, as holes) — see ``chunk_walk`` for the
+    plan/exec mechanics. Returns ``(holes, zeros)`` byte totals.
 
     Each window is dispatched to worker processes when ``workers`` picks an
     executor for its plan, else run in-process via ``exec_chunks``. On the
@@ -232,8 +336,7 @@ async def _walk_bucket_major(
     across windows.
     """
     size = window_end - window_start
-    export_cache = tuning.export_cache
-    assert export_cache is not None, "export_to_writer resolves tuning through SharedExportTuning.of"
+    tuning = ctx.options.tuning
     max_concurrent_opens = tuning.max_concurrent_opens
     if max_concurrent_opens is None:
         max_concurrent_opens = 1 if tuning.max_concurrent_reads > 1 else 2
@@ -245,6 +348,7 @@ async def _walk_bucket_major(
         window_start,
         write_zero_fill=accounting.write_gap,
         max_entries=tuning.window_entries,
+        within=within,
     ):
         holes += plan.holes
         zeros += plan.zeros
@@ -264,7 +368,7 @@ async def _walk_bucket_major(
                 size=size,
                 max_concurrent_opens=max_concurrent_opens,
                 max_concurrent_reads=tuning.max_concurrent_reads,
-                export_cache=export_cache,
+                export_cache=ctx.export_cache,
             )
     return holes, zeros
 
@@ -275,31 +379,34 @@ repay the pool's start-up; a window below it runs in-process."""
 
 
 class _WorkerPoolChoice:
-    """Which worker pool, if any, runs each window of one export.
+    """Which worker pool, if any, runs each window of one call.
 
-    A caller-supplied executor serves every window. Otherwise a pool is built by the first
-    window whose plan touches ``_MIN_WORKER_GROUPS`` bucket groups, reused by every later
-    window and closed with the export; a window with fewer groups runs in-process. No pool
-    is built when ``workers`` is ``0``, the store cannot be rebuilt in a worker or the writer
-    takes no worker writes.
+    A pool the export already runs (``ExportContext.executor``: the caller's, or the shared
+    one once started) serves every window. Otherwise a pool is started by the first window
+    whose plan touches ``_MIN_WORKER_GROUPS`` bucket groups and serves every later window:
+    the export's shared pool when it shares one for this repository and destination
+    (``ExportContext.share_workers``), which later calls then use too, else one of this
+    call's own, closed when the call ends. A window with fewer groups before it runs
+    in-process. No pool starts when ``workers`` is ``0``, the store cannot be rebuilt in a
+    worker or the writer takes no worker writes.
 
     Raises:
-        ValueError: ``tuning.executor`` was built for another repository or destination.
+        ValueError: The export's executor was built for another repository or destination.
     """
 
-    def __init__(
-        self, pool_descriptor: PoolDescriptor | None, target: WorkerTarget | None, tuning: SharedExportTuning
-    ) -> None:
-        given = tuning.executor
+    def __init__(self, pool_descriptor: PoolDescriptor | None, target: WorkerTarget | None, ctx: ExportContext) -> None:
+        given = ctx.executor
+        workers = ctx.options.tuning.workers
         if given is not None and not given.accepts(pool_descriptor, target):
             raise ValueError(
                 "executor was not built for this file's own repository/vault, or for this call's own destination: "
                 "its worker processes are bound to one repository and one destination when they spawn, and are "
                 "never re-initialized per task"
             )
-        self._pool_descriptor = pool_descriptor if tuning.builds_workers else None
+        self._ctx = ctx
+        self._pool_descriptor = pool_descriptor if given is None and workers > 0 else None
         self._target = target
-        self._workers = tuning.workers
+        self._workers = workers
         self._executor = given
         self._owned = False
 
@@ -311,63 +418,55 @@ class _WorkerPoolChoice:
             and self._target is not None
             and len(plan.groups) >= _MIN_WORKER_GROUPS
         ):
-            self._executor = ExportExecutor(self._pool_descriptor, self._target.descriptor, max_workers=self._workers)
-            self._owned = True
+            if self._ctx.shares_workers(self._pool_descriptor, self._target):
+                self._executor = self._ctx.shared_workers(self._pool_descriptor, self._target)
+            else:
+                self._executor = ExportExecutor(
+                    self._pool_descriptor, self._target.descriptor, max_workers=self._workers
+                )
+                self._owned = True
         return self._executor
 
     async def close(self) -> None:
-        """Closes the pool this export built; a caller-supplied executor stays open."""
+        """Closes the pool this call built; the export's shared one stays open."""
         if self._owned and self._executor is not None:
             await self._executor.close()
 
 
 async def export_to_writer(
-    file_like: DedupContent,
-    writer: ExportWriter,
-    *,
-    sparse: bool = True,
-    progress: WrittenBytesCallback | None = None,
-    tuning: ExportTuning | None = None,
+    file_like: DedupContent, writer: ExportWriter, ctx: ExportContext, *, within: Spans | None = None
 ) -> ExportResult:
     """The export entry point for a ``DedupFile`` or ``ByteRangeView``:
     writes the range into ``writer``, which the caller has opened at (at least)
     the range's size and will commit or abort.
     ``DedupFile.export_range``/``ByteRangeView.export_range`` delegate here.
 
+    Ranges holding no data (``HOLE``/``ZERO``), and with ``within`` the
+    ``DATA`` outside its ``[a, b)`` spans (offsets in ``file_like``, ascending
+    and disjoint), are holes, written as ``ctx.options.holes`` says; one plan
+    covers the whole range. ``ctx`` counts the real ``DATA`` bytes written as
+    progress, never holes or zeros.
+
     A failure of a concurrent read or of a worker process is raised as itself
     (a further failure is noted on it), never as an ``ExceptionGroup``, and a
     worker that died as ``WorkerProcessError``.
-
-    Args:
-        file_like: The file or view to export.
-        writer: The destination, opened by the caller.
-        sparse: Leave ``ZERO``/``HOLE`` ranges unwritten. Ignored (zeros are
-            written) for a writer whose ``caps.supports_sparse`` is ``False``;
-            a dense export writes nothing for them either when the writer is
-            ``preallocated``.
-        progress: Async callback receiving each newly written count of real
-            ``DATA`` bytes, never holes/zeros.
-        tuning: How the export decodes (default ``ExportTuning()``); a
-            ``SharedExportTuning`` also brings the state it shares with the
-            other calls of one logical export.
 
     Returns:
         The export's byte totals.
 
     Raises:
-        ValueError: A ``SharedExportTuning``'s ``executor`` was not built
-            for this file's repository and this writer's destination.
+        ValueError: ``ctx``'s executor was not built for this file's
+            repository and this writer's destination.
         WorkerProcessError: A worker process died.
     """
-    shared = SharedExportTuning.of(tuning)
     base, window_start, size = file_like.export_window()
     pool = base.pool
 
     window_end = window_start + size
-    accounting = _ExportAccounting(writer, write_zeros=needs_zero_fill(writer, sparse=sparse), progress=progress)
+    accounting = _ExportAccounting(writer, write_zeros=needs_zero_fill(writer, ctx.options.holes), progress=ctx.wrote)
 
     target = writer.worker_target()
-    workers = _WorkerPoolChoice(PoolDescriptor.from_pool(pool), target, shared)
+    workers = _WorkerPoolChoice(PoolDescriptor.from_pool(pool), target, ctx)
     try:
         holes, zeros = await _walk_bucket_major(
             base,
@@ -375,9 +474,10 @@ async def export_to_writer(
             window_start,
             window_end,
             accounting,
-            shared,
+            ctx,
             workers=workers,
             dst_offset=target.base_offset if target is not None else 0,
+            within=[(window_start + a, window_start + b) for a, b in within] if within is not None else None,
         )
     finally:
         await workers.close()
@@ -388,80 +488,66 @@ async def export_to_writer(
 async def export_fragments_to_writer(
     fragments: Sequence[tuple[DedupFile, int, int]],
     writer: ExportWriter,
+    ctx: ExportContext,
     *,
     span: tuple[int, int] | None = None,
-    sparse: bool = True,
-    progress: WrittenBytesCallback | None = None,
-    tuning: ExportTuning | None = None,
+    within: Spans | None = None,
 ) -> ExportResult:
     """Exports each ``(file, start, end)`` fragment, in order, into ``writer``
     (opened by the caller) through ``export_to_writer``, each at its own
-    ``start`` offset. ``tuning``'s concurrency applies within a fragment.
+    ``start`` offset. ``ctx``'s tuning applies within a fragment.
 
-    The fragments share one ``BucketReaderCache`` (a ``SharedExportTuning``'s
-    ``export_cache`` if given) and, when every fragment's file resolves to the identical
-    ``PoolDescriptor`` and the writer takes worker writes, one multiprocess
-    executor, built up front whatever the fragments' size (a
-    ``SharedExportTuning``'s ``executor`` if given, left open; none when
-    ``tuning.workers`` is ``0``); otherwise
-    each fragment's export decides for itself. ``progress`` receives each
-    newly written count of real ``DATA`` bytes.
+    The fragments share ``ctx``'s bucket readers and, when every fragment's file
+    resolves to the identical ``PoolDescriptor`` and the writer takes worker
+    writes, one pool of worker processes (``ExportContext.share_workers``);
+    otherwise each fragment's export decides for itself.
 
     Args:
         fragments: Disjoint ``(file, start, end)`` pieces, each inside ``span``.
         writer: The destination, opened by the caller.
+        ctx: The export's run state.
         span: The ``[start, end)`` range being exported. Offsets written to
             ``writer`` are relative to its start, and the gaps between
-            fragments are holes of the result, zero-filled where
-            ``needs_zero_fill``. ``None`` exports the fragments alone, at
-            their own offsets.
+            fragments are holes of the result, written as ``ctx.options.holes``
+            says. ``None`` exports the fragments alone, at their own offsets.
+        within: Only the fragments' ``DATA`` inside these ``[a, b)`` spans (offsets
+            as the fragments' own) is data; the rest is holes (``export_to_writer``).
 
     Returns:
         The fragments' summed byte totals; ``logical_size`` is ``span``'s
         length, or the fragments' summed length without a ``span``.
 
     Raises:
-        ValueError: A ``SharedExportTuning``'s ``executor`` was not built
-            for a fragment's repository and this writer's destination, or a
-            fragment lies outside ``span``.
+        ValueError: ``ctx``'s executor was not built for a fragment's
+            repository and this writer's destination, or a fragment lies
+            outside ``span``.
     """
     origin = span[0] if span is not None else 0
     if span is not None and any(start < span[0] or end > span[1] for _, start, end in fragments):
         raise ValueError(f"fragments must lie inside span {span}")
-    given = SharedExportTuning.of(tuning)
-    executor = given.executor
-    owns_executor = executor is None
-    if given.builds_workers:
-        pool_descriptor = common_descriptor([PoolDescriptor.from_pool(file.pool) for file, _, _ in fragments])
-        target = writer.worker_target()
-        if pool_descriptor is not None and target is not None:
-            executor = ExportExecutor(pool_descriptor, target.descriptor, max_workers=given.workers)
-    shared = dataclasses.replace(given, executor=executor)
+    if fragments:
+        ctx.share_workers(
+            common_descriptor([PoolDescriptor.from_pool(file.pool) for file, _, _ in fragments]),
+            writer.worker_target(),
+        )
 
     bytes_written = holes = zeros = size = 0
-    try:
-        for file, start, end in fragments:
-            result = await export_to_writer(
-                file.view(start, end - start),
-                OffsetWriter(writer, start - origin),
-                sparse=sparse,
-                progress=progress,
-                tuning=shared,
-            )
-            bytes_written += result.bytes_written
-            holes += result.holes
-            zeros += result.zeros
-            size += result.logical_size
-        if span is not None:
-            gaps = _gaps_within(span, fragments)
-            if gaps and needs_zero_fill(writer, sparse=sparse):
-                for gap_start, gap_end in gaps:
-                    await writer.write_zero(gap_start - origin, gap_end - gap_start)
-            holes += sum(gap_end - gap_start for gap_start, gap_end in gaps)
-            size = span[1] - span[0]
-    finally:
-        if owns_executor and executor is not None:
-            await executor.close()
+    for file, start, end in fragments:
+        mask = [(a - start, b - start) for a, b in spans_within(within, start, end)] if within is not None else None
+        result = await export_to_writer(
+            file.view(start, end - start), OffsetWriter(writer, start - origin), ctx, within=mask
+        )
+        bytes_written += result.bytes_written
+        holes += result.holes
+        zeros += result.zeros
+        size += result.logical_size
+    if span is not None:
+        gaps = _gaps_within(span, fragments)
+        if gaps and needs_zero_fill(writer, ctx.options.holes):
+            for gap_start, gap_end in gaps:
+                await writer.write_zero(gap_start - origin, gap_end - gap_start)
+        holes += sum(gap_end - gap_start for gap_start, gap_end in gaps)
+        size = span[1] - span[0]
     return ExportResult(bytes_written=bytes_written, logical_size=size, holes=holes, zeros=zeros)
 
 

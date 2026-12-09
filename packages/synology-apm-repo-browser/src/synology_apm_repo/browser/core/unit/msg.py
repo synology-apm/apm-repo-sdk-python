@@ -5,27 +5,41 @@ result carries the ``epoch``/``request`` of the ``Cmd`` that started it, so
 from __future__ import annotations
 
 import dataclasses
+import enum
 
-from synology_apm_repo.browser.core.keys import Epoch, ProviderHandle, RequestId
+from synology_apm_repo.browser.core.keys import Epoch, RequestId, ViewsHandle
 from synology_apm_repo.browser.core.unit.model import DetailBody, UnitPurpose
-from synology_apm_repo.sdk import Node, NodeRef, RestorableUnit
+from synology_apm_repo.sdk import ChildPage, DiskUsage, GuestInfo, Node, NodeRef, PagedPath, RestorableUnit
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class RootRequested:
-    """A fresh root/provider load. ``force_raw`` is the app's verbose flag
-    at dispatch time."""
+    """A fresh root load, the version's views reopened, in the view the model says (``update``'s
+    ``_root_view``)."""
 
     invalidate: bool
-    force_raw: bool
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class ViewSwitched:
+    """Read a version of disks in its other view, landing where ``place`` (the
+    selection, if any) is there; nothing for a version with one view."""
+
+    place: Node | None
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class RootLoaded:
+    """The root loaded, read through ``views`` (the version's ``VersionViews``); ``place``
+    is where a switch of view lands, ``None`` for the root; ``switchable`` whether the
+    views switch (``VersionViews.other``)."""
+
     epoch: Epoch
     request: RequestId
-    provider: ProviderHandle
+    views: ViewsHandle
     root: Node
+    place: NodeRef | None = None
+    switchable: bool = False
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -43,39 +57,37 @@ class ChildrenRequested:
     node: Node
 
 
-@dataclasses.dataclass(frozen=True, slots=True)
-class ChildrenLoaded:
-    epoch: Epoch
-    request: RequestId
-    ref: NodeRef
-    children: tuple[Node, ...]
-    exhausted: bool
+class PageDirection(enum.Enum):
+    """Which page ``PageRequested`` turns to."""
+
+    NEXT = enum.auto()
+    PREVIOUS = enum.auto()
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
-class ChildrenLoadFailed:
-    epoch: Epoch
-    request: RequestId
-    ref: NodeRef
-    message: str
+class PageRequested:
+    """The next or previous page of ``node``'s children in place of the one shown."""
 
-
-@dataclasses.dataclass(frozen=True, slots=True)
-class LoadMoreRequested:
     node: Node
+    direction: PageDirection
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
-class MoreChildrenLoaded:
+class PageLoaded:
+    """A page of ``ref``'s children: its first after an expand, or the one a page
+    turn asked for."""
+
     epoch: Epoch
     request: RequestId
     ref: NodeRef
-    more: tuple[Node, ...]
-    exhausted: bool
+    page: ChildPage
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
-class MoreChildrenLoadFailed:
+class PageLoadFailed:
+    """A page fetch's failure: an error leaf under ``ref`` when no page of it is
+    shown yet, a warning toast over the page shown otherwise."""
+
     epoch: Epoch
     request: RequestId
     ref: NodeRef
@@ -91,19 +103,28 @@ class GotoRequested:
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class GotoResolved:
-    """``chain`` is ``(root, ..., target)``; ``children_by_step[i]`` is
-    ``chain[i]``'s complete child list, for every step but the target."""
+    """The goto's target with the page of each ancestor's children on its way."""
 
     epoch: Epoch
     request: RequestId
-    chain: tuple[Node, ...]
-    children_by_step: tuple[tuple[Node, ...], ...]
+    path: PagedPath
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class GotoNotFound:
     epoch: Epoch
     request: RequestId
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class GotoInOtherView:
+    """The goto's target names nothing in the view shown, but ``found`` in the
+    version's other view, as ``message`` says (``other_view_message``)."""
+
+    epoch: Epoch
+    request: RequestId
+    found: NodeRef
+    message: str
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -122,6 +143,13 @@ class UnitOpenRequested:
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
+class ExportRequested:
+    """Export ``node``: one file, or everything below a folder."""
+
+    node: Node
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
 class UnitOpened:
     epoch: Epoch
     request: RequestId
@@ -131,6 +159,44 @@ class UnitOpened:
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class UnitOpenFailed:
+    epoch: Epoch
+    request: RequestId
+    message: str
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class GuestLoaded:
+    """What ``VersionViews.guest`` said; ``None`` when no disk could be read or the disks cannot be interpreted."""
+
+    epoch: Epoch
+    request: RequestId
+    guest: GuestInfo | None
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class GuestLoadFailed:
+    epoch: Epoch
+    request: RequestId
+    message: str
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class FolderSizeRequested:
+    """Sum up what folder ``node`` holds below it."""
+
+    node: Node
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class FolderSized:
+    epoch: Epoch
+    request: RequestId
+    node: Node
+    usage: DiskUsage
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class FolderSizeFailed:
     epoch: Epoch
     request: RequestId
     message: str
@@ -187,21 +253,27 @@ class VerboseSet:
 
 UnitMsg = (
     RootRequested
+    | ViewSwitched
     | RootLoaded
     | RootLoadFailed
     | ChildrenRequested
-    | ChildrenLoaded
-    | ChildrenLoadFailed
-    | LoadMoreRequested
-    | MoreChildrenLoaded
-    | MoreChildrenLoadFailed
+    | PageRequested
+    | PageLoaded
+    | PageLoadFailed
     | GotoRequested
     | GotoResolved
     | GotoNotFound
+    | GotoInOtherView
     | GotoFailed
     | UnitOpenRequested
+    | ExportRequested
     | UnitOpened
     | UnitOpenFailed
+    | GuestLoaded
+    | GuestLoadFailed
+    | FolderSizeRequested
+    | FolderSized
+    | FolderSizeFailed
     | FilterOpened
     | FilterTextChanged
     | FilterClosed

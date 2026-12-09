@@ -10,6 +10,7 @@ from textual.widgets import Input, Tree
 from support.fakes import faithful_to
 from support.model_factories import make_catalog, make_connection, make_workload
 from support.pilot import UI_TIMEOUT, move_cursor_to, wait_until
+from support.refs import version_ref
 from synology_apm_repo.browser.core.browse.model import FilterTree
 from synology_apm_repo.browser.core.browse.msg import (
     CatalogSelected,
@@ -20,13 +21,12 @@ from synology_apm_repo.browser.strings import (
     GOTO_REF_NOT_CANONICAL_WARNING,
 )
 from synology_apm_repo.sdk.api import Catalog, Repository
-from synology_apm_repo.sdk.errors import ApmRepoError
+from synology_apm_repo.sdk.errors import StorageBackendError
 from synology_apm_repo.sdk.identifiers import (
     CatalogId,
     VersionUid,
     WorkloadId,
 )
-from synology_apm_repo.sdk.units.node_ref import NodeRef
 from unit.browser.browse_screen_fakes import (
     CountingCatalog,
     discover,
@@ -121,14 +121,17 @@ async def test_submit_goto_version_lookup_failure_notifies(monkeypatch: pytest.M
 
         repo = fake_repository()
 
-        async def failing_version_for_ref(node_ref: object) -> object:
-            raise ApmRepoError("ref not found")
+        async def failing_locate(node_ref: object) -> object:
+            raise StorageBackendError("ref not found")
 
-        monkeypatch.setattr(repo, "version_for_ref", failing_version_for_ref)
+        monkeypatch.setattr(repo, "locate", failing_locate)
         app.repo_handle = app.resources.put_repo(repo)
 
-        ref = NodeRef.canonical(
-            "repo", catalog_id=CatalogId("1"), workload_id=WorkloadId(1), version_uid=VersionUid("v1")
+        ref = version_ref(
+            "repo",
+            catalog_id=CatalogId("1"),
+            workload_id=WorkloadId(1),
+            version_uid=VersionUid("v1"),
         )
         screen._submit_goto(str(ref))
         await wait_until(pilot, lambda: bool(warnings))

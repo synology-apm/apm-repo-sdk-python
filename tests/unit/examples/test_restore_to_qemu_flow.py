@@ -8,12 +8,21 @@ import json
 import os
 import sys
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import ModuleType
 from typing import Any
 
 import pytest
 
-from unit.examples.hypervisor_restore_fakes import GIB, MIB, ExtentContent, FakeRepo, make_plan, patch_session, vm_tree
+from unit.examples.hypervisor_restore_fakes import (
+    GIB,
+    MIB,
+    ExtentContent,
+    FakeRepo,
+    make_plan,
+    patch_session,
+    source_disk,
+    vm_tree,
+)
 
 
 def _args(dest_dir: Path, **overrides: Any) -> argparse.Namespace:
@@ -30,6 +39,8 @@ def _args(dest_dir: Path, **overrides: Any) -> argparse.Namespace:
         "netdev": "user",
         "nic_model": "e1000e",
         "vnc": None,
+        "holes": "leave",
+        "unused": "omit",
     }
     return argparse.Namespace(**(values | overrides))
 
@@ -122,7 +133,8 @@ def test_find_ovmf_takes_the_given_pair_else_the_first_installed(
 
 def _plan(ex: ModuleType, *contents: ExtentContent, firmware: str = "uefi") -> Any:
     plan = make_plan(ex, *(c.size for c in contents), firmware=firmware)
-    disks = [type(d)(d.label, SimpleNamespace(content=c), c.size) for d, c in zip(plan.disks, contents, strict=True)]
+    common = sys.modules[ex.RestorePlan.__module__]
+    disks = [source_disk(common, d.label, c) for d, c in zip(plan.disks, contents, strict=True)]
     return ex.RestorePlan(disks, firmware)
 
 

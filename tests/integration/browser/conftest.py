@@ -31,7 +31,7 @@ def replay_local_store(
     async def install(fixture_name: str, *, label: str = "vault-plain", allow_content: bool = False) -> None:
         store = await record_target(fixture_name, allow_content=allow_content)
 
-        def build_local_store(self: ConnectDialog) -> tuple[ObjectStore, str]:
+        async def build_local_store(self: ConnectDialog) -> tuple[ObjectStore, str]:
             return WrappingStore(store), label
 
         monkeypatch.setattr(ConnectDialog, "_build_local_store", build_local_store)

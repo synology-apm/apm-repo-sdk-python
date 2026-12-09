@@ -168,7 +168,13 @@ async def store_from_config(config: ProfileConfig, secret_source: Mapping[str, o
         ProfileFieldError: Azure rejected ``account_url`` (missing or
             malformed); S3 and SMB check their settings on first use.
     """
-    return config.open_store(**client_kwargs_with_secrets(config, secret_source))
+    try:
+        return config.descriptor(secret_source).build()
+    except (TypeError, ValueError) as exc:
+        if config.kind is not BackendKind.AZURE:
+            raise
+        # BlobServiceClient validates account_url while constructing.
+        raise ProfileFieldError("account_url", f"invalid Azure account URL: {exc}") from exc
 
 
 async def store_from_fields(kind: BackendKind, fields: Mapping[str, str | bool | int]) -> ObjectStore:

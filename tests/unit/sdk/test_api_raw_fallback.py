@@ -1,4 +1,4 @@
-"""``Session`` → ``Catalog.provider`` falling back to ``RawObjectProvider``
+"""``Session`` → ``Catalog.open_version`` falling back to ``RawObjectProvider``
 end to end, unmocked, on a hand-built repository whose SaaS workload has an
 unrecognized ``sub_type``. Each link has its own faked unit test
 (``test_api_catalog.py``, ``test_units_dispatch_saas.py``,
@@ -106,7 +106,7 @@ def _build_degraded_saas_repo(tmp_path: Path, *, session_id: int = 7) -> None:
     write_bucket(tmp_path / "@data" / "Pool" / str(_STREAM_ID) / "0.buk", plaintexts)
 
 
-async def test_catalog_provider_falls_back_to_raw_object_provider_via_the_object_name_index(
+async def test_a_catalogs_version_falls_back_to_raw_object_provider_via_the_object_name_index(
     tmp_path: Path,
 ) -> None:
     """A SaaS workload with an unrecognized ``sub_type`` resolves to
@@ -121,9 +121,9 @@ async def test_catalog_provider_falls_back_to_raw_object_provider_via_the_object
         [(catalog, workload)] = workload_pairs
         [version] = await catalog.versions(workload)
 
-        provider = await catalog.provider(version)
+        provider = await (await catalog.open_version(version)).provider(api.BrowseView())
         assert isinstance(provider, RawObjectProvider)
-        nodes = await provider.children(provider.root())
+        nodes = (await provider.children(provider.root())).nodes
         assert {n.name for n in nodes} == {"obj_1", "obj_2", "obj_3"}
 
         [obj_1] = [n for n in nodes if n.name == "obj_1"]

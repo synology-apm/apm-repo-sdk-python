@@ -7,9 +7,9 @@ Every ``[`` is escaped, not just tag-shaped ones as ``rich.markup.escape()``
 does: Textual's tokenizer treats any unescaped ``[`` as an open tag and
 crashes on an ordinary bracketed reference like ``"[TICKET-1234]"``.
 
-C0 control characters and DEL (except tab/newline/CR) are stripped, so an
-escape sequence embedded in repository-derived text (a filename, a chat
-message) never reaches the terminal.
+Every character ``format.visible`` escapes is escaped the same way here, except
+a tab and a newline, which lay out multi-line text: an escape sequence embedded in
+repository-derived text (a filename, a chat message) never reaches the terminal.
 
 A value containing a strong right-to-left character is wrapped in a
 zero-width bidi isolate (``FSI``/``PDI``): unisolated, the terminal's bidi
@@ -23,6 +23,8 @@ import re
 import unicodedata
 from re import Match
 
+from .format import invisible, visible
+
 #: U+2068 FIRST STRONG ISOLATE / U+2069 POP DIRECTIONAL ISOLATE, wrapped
 #: around a value containing a strong RTL character (rationale above).
 _RTL_ISOLATE_START = "\u2068"
@@ -32,9 +34,6 @@ _RTL_ISOLATE_END = "\u2069"
 #: (``rich.markup.escape()``'s pattern). Every bracket is escaped; the
 #: second group only tells ``_escape_bracket`` which case applies.
 _BRACKET_RE = re.compile(r"(\\*)\[([a-z#/@][^[]*?\])?")
-
-#: C0 control characters and DEL, excluding tab/newline/CR.
-_CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 
 def _escape_bracket(match: Match[str]) -> str:
@@ -48,6 +47,11 @@ def _escape_bracket(match: Match[str]) -> str:
     return f"{backslashes}\\["
 
 
+def _visible_lines(text: str) -> str:
+    """``text`` made ``visible``, its tabs and newlines kept."""
+    return "\n".join("\t".join(visible(part) for part in line.split("\t")) for line in text.split("\n"))
+
+
 def _contains_rtl(text: str) -> bool:
     """Whether ``text`` has a strong right-to-left character
     (bidirectional category ``R``/``AL``)."""
@@ -58,9 +62,11 @@ def _contains_rtl(text: str) -> bool:
 
 def safe(value: object) -> str:
     """``str(value)`` made safe to interpolate into Rich markup beside
-    literal ``[color]`` tags: every ``[`` escaped, control characters
-    stripped, and an RTL-containing value wrapped in a bidi isolate."""
-    text = _CONTROL_CHAR_RE.sub("", str(value))
+    literal ``[color]`` tags: made ``visible`` but for its tabs and newlines, every
+    ``[`` escaped, and an RTL-containing value wrapped in a bidi isolate."""
+    text = str(value)
+    if any(invisible(ch) for ch in text):
+        text = _visible_lines(text)
     escaped = _BRACKET_RE.sub(_escape_bracket, text)
     # A lone trailing backslash would escape whatever markup follows the
     # interpolated value; rich.markup.escape() doubles it too.

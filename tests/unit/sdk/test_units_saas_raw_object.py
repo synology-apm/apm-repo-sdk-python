@@ -14,7 +14,7 @@ import pytest
 from support.format_builders import (
     build_object_db,
 )
-from support.model_factories import make_version
+from support.model_factories import layout_only_repo, make_version
 from support.repo_builders import (
     write_copy_target_version_db,
 )
@@ -24,12 +24,13 @@ from synology_apm_repo.sdk.dedup.repository import DedupRepo
 from synology_apm_repo.sdk.errors import DataCorruptError, NotFoundError, NotRestorableError
 from synology_apm_repo.sdk.storage.layout import RepoKind, RepoLayout
 from synology_apm_repo.sdk.storage.local import LocalFsStore
-from synology_apm_repo.sdk.units.base import UnitKind
+from synology_apm_repo.sdk.units.base import IndexUnreadable, Page, UnitKind
 from synology_apm_repo.sdk.units.saas.context import SharedIndexObjectDb, SharedSaasContext
 from synology_apm_repo.sdk.units.saas.object_name_index import ObjectNameIndex
 from synology_apm_repo.sdk.units.saas.objectdb import ObjectDb
 from synology_apm_repo.sdk.units.saas.raw_object import RawObjectProvider
 from synology_apm_repo.sdk.units.saas.stream import SaasStreamCache
+from synology_apm_repo.sdk.units.views import ObjectIndexView
 from unit.sdk.saas_fakes import SaasStreamIds, write_saas_obj, write_saas_stream_dbs
 
 _STREAM_UUID = "raw-stream-uuid"
@@ -130,23 +131,23 @@ class TestTree:
         assert root.name == _STREAM_UUID
 
     async def test_root_children_are_the_index_named_entries(self, provider: RawObjectProvider) -> None:
-        nodes = await provider.children(provider.root())
+        nodes = (await provider.children(provider.root())).nodes
         assert {n.name for n in nodes} == {"cat_a", "cat_b"}
         assert all(n.is_leaf for n in nodes)
         assert all(n.kind is UnitKind.RAW_OBJECT for n in nodes)
 
     async def test_a_leaf_has_no_children(self, provider: RawObjectProvider) -> None:
-        [leaf, *_] = await provider.children(provider.root())
-        assert await provider.children(leaf) == []
+        [leaf, *_] = (await provider.children(provider.root())).nodes
+        assert (await provider.children(leaf)).nodes == []
 
     async def test_pagination_on_root_children(self, provider: RawObjectProvider) -> None:
-        all_nodes = await provider.children(provider.root())
-        first_page = await provider.children(provider.root(), offset=0, limit=1)
+        all_nodes = (await provider.children(provider.root())).nodes
+        first_page = (await provider.children(provider.root(), offset=0, limit=1)).nodes
         assert len(first_page) == 1
         assert first_page[0].ref == all_nodes[0].ref
 
     async def test_refs_are_stable_and_scoped_under_the_version(self, provider: RawObjectProvider) -> None:
-        nodes = await provider.children(provider.root())
+        nodes = (await provider.children(provider.root())).nodes
         [cat_a] = [n for n in nodes if n.name == "cat_a"]
         assert str(cat_a.ref).endswith("cat_a")
         assert "cat:1" in str(cat_a.ref)
@@ -163,13 +164,13 @@ class TestTree:
             SaasStreamCache(repo) as saas_streams,
             await RawObjectProvider.create(repo, _version(), saas_streams) as provider,
         ):
-            nodes = await provider.children(provider.root())
+            nodes = (await provider.children(provider.root())).nodes
             assert {n.name for n in nodes} == {"cat_a", "cat_b"}
 
 
 class TestUnit:
     async def test_unit_reads_back_the_real_content(self, provider: RawObjectProvider) -> None:
-        nodes = await provider.children(provider.root())
+        nodes = (await provider.children(provider.root())).nodes
         [node_a] = [n for n in nodes if n.name == "cat_a"]
         [node_b] = [n for n in nodes if n.name == "cat_b"]
 
@@ -179,7 +180,7 @@ class TestUnit:
         assert await content_b.read(0, content_b.size or 0) == b'{"meta": "a2"}'
 
     async def test_unit_carries_every_field_of_its_node(self, provider: RawObjectProvider) -> None:
-        [node, *_] = await provider.children(provider.root())
+        [node, *_] = (await provider.children(provider.root())).nodes
         unit = await provider.unit(node)
         assert (unit.ref, unit.name, unit.kind, unit.size, unit.handle) == (
             node.ref,
@@ -220,7 +221,7 @@ class TestNoObjectNameIndex:
             SaasStreamCache(repo) as saas_streams,
             await RawObjectProvider.create(repo, _version(), saas_streams) as provider,
         ):
-            assert await provider.children(provider.root()) == []
+            assert (await provider.children(provider.root())).nodes == []
         assert content_reads == []  # no ObjectDB was read out of the saas_obj
 
 
@@ -235,10 +236,10 @@ class TestObjectDbIdOverride:
         async with (
             SaasStreamCache(opened_repo) as saas_streams,
             await RawObjectProvider.create(
-                opened_repo, _version(), saas_streams, object_db_id=manual_object_db_id
+                opened_repo, _version(), saas_streams, view=ObjectIndexView(manual_object_db_id)
             ) as manual,
         ):
-            children = await manual.children(manual.root())
+            children = (await manual.children(manual.root())).nodes
             assert {n.name for n in children} == {"b_object_1"}
             assert all(n.is_leaf for n in children)
 
@@ -248,23 +249,25 @@ class TestObjectDbIdOverride:
         async with (
             SaasStreamCache(opened_repo) as saas_streams,
             await RawObjectProvider.create(
-                opened_repo, _version(), saas_streams, object_db_id=manual_object_db_id
+                opened_repo, _version(), saas_streams, view=ObjectIndexView(manual_object_db_id)
             ) as manual,
         ):
-            [node] = await manual.children(manual.root())
+            [node] = (await manual.children(manual.root())).nodes
             content = (await manual.unit(node)).content
             assert await content.read(0, content.size or 0) == b'{"meta": "b1"}'
 
     async def test_mismatched_stream_uuid_raises_not_found(self, opened_repo: DedupRepo) -> None:
         async with SaasStreamCache(opened_repo) as saas_streams:
             with pytest.raises(NotFoundError, match="names stream"):
-                await RawObjectProvider.create(opened_repo, _version(), saas_streams, object_db_id="wrong-stream_0_100")
+                await RawObjectProvider.create(
+                    opened_repo, _version(), saas_streams, view=ObjectIndexView("wrong-stream_0_100")
+                )
 
     async def test_malformed_object_db_id_raises_not_found(self, opened_repo: DedupRepo) -> None:
         async with SaasStreamCache(opened_repo) as saas_streams:
             with pytest.raises(NotFoundError, match="malformed"):
                 await RawObjectProvider.create(
-                    opened_repo, _version(), saas_streams, object_db_id="not-shaped-like-one"
+                    opened_repo, _version(), saas_streams, view=ObjectIndexView("not-shaped-like-one")
                 )
 
     async def test_mismatched_stream_uuid_closes_its_stream_instead_of_leaking_it(
@@ -282,15 +285,17 @@ class TestObjectDbIdOverride:
         monkeypatch.setattr(RawObjectProvider, "close", spy_close)
         async with SaasStreamCache(opened_repo) as saas_streams:
             with pytest.raises(NotFoundError, match="names stream"):
-                await RawObjectProvider.create(opened_repo, _version(), saas_streams, object_db_id="wrong-stream_0_100")
+                await RawObjectProvider.create(
+                    opened_repo, _version(), saas_streams, view=ObjectIndexView("wrong-stream_0_100")
+                )
         assert len(closed_instances) == 1
 
 
 class TestUnreadableIndex:
-    """An index ObjectDB that fails to open degrades the fallback to one
-    diagnostic placeholder instead of failing the whole version."""
+    """An index ObjectDB that fails to open leaves the fallback's root empty with an
+    ``IndexUnreadable`` note instead of failing the whole version."""
 
-    async def test_the_root_lists_one_diagnostic_placeholder(
+    async def test_the_root_lists_nothing_and_notes_the_unreadable_index(
         self, opened_repo: DedupRepo, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         async def failing_load(dedup_file: object, offset: int, length: int) -> None:
@@ -302,14 +307,9 @@ class TestUnreadableIndex:
             SaasStreamCache(opened_repo) as saas_streams,
             await RawObjectProvider.create(opened_repo, _version(), saas_streams) as provider,
         ):
-            [placeholder] = await provider.children(provider.root())
-            assert placeholder.is_diagnostic
-            assert placeholder.name == "(object index unreadable)"
-            assert placeholder.details == {"cause": "synthetic corruption for this test"}
-            assert await provider.children(provider.root(), offset=1) == []
-            with pytest.raises(NotFoundError, match="could not be read") as raised:
-                await provider.unit(placeholder)
-            assert raised.value.ref == str(placeholder.ref)
+            page = await provider.children(provider.root())
+            assert page == Page([], (IndexUnreadable(),))
+            assert provider.root().details == {"cause": "synthetic corruption for this test"}
 
     async def test_a_failed_acquire_leaves_the_shared_hold_count_untouched(
         self, monkeypatch: pytest.MonkeyPatch
@@ -326,6 +326,6 @@ class TestUnreadableIndex:
         hold = SharedIndexObjectDb(dedup_file, object_name_index)
         shared = SharedSaasContext(dedup_file, object_name_index, hold)
 
-        provider = await RawObjectProvider.create(cast(Any, object()), _version(), cast(Any, object()), shared=shared)
+        provider = await RawObjectProvider.create(layout_only_repo(), _version(), cast(Any, object()), shared=shared)
         await provider.close()
         assert hold._holders == 0

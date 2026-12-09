@@ -25,6 +25,7 @@ import synology_apm_repo.sdk.storage.disk_space as disk_space_module
 import synology_apm_repo.sdk.storage.sqlite_source as sqlite_source_module
 from support.fakes import faithful_to
 from support.format_builders import zstd_frame_without_content_size
+from synology_apm_repo.sdk import Admit
 from synology_apm_repo.sdk.errors import DataCorruptError, KeyRequiredError, ResourceLimitExceededError
 from synology_apm_repo.sdk.format.compression import iter_decompressed_zstd
 from synology_apm_repo.sdk.storage.base import Entry, ObjectStore
@@ -709,7 +710,7 @@ class _CountingMemoryStore:
         self._files = files
         self.read_calls = 0
 
-    async def read(self, path: str, offset: int = 0, length: int | None = None) -> bytes:
+    async def read(self, path: str, offset: int = 0, length: int | None = None, *, admit: Admit = Admit.CACHE) -> bytes:
         self.read_calls += 1
         data = self._files[path]
         return data[offset:] if length is None else data[offset : offset + length]

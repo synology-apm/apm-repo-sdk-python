@@ -11,6 +11,9 @@ import typer
 
 from synology_apm_repo.cli.errors import fail_from_apm_error, friendly_message
 from synology_apm_repo.cli.state import CliState, ProgressMode
+from synology_apm_repo.sdk import (
+    StorageBackendError,
+)
 from synology_apm_repo.sdk.errors import ApmRepoError, KeyMismatchError, KeyRequiredError, NotFoundError
 
 
@@ -93,18 +96,18 @@ def test_fail_from_apm_error_respects_the_same_verbose_gate_as_friendly_message(
     assert "/some/internal/path" in buf.getvalue()
 
 
-def test_fail_from_apm_error_applies_its_own_prefix() -> None:
-    exc = ApmRepoError("connection refused")
+def test_fail_from_apm_error_puts_the_message_in_its_context() -> None:
+    exc = StorageBackendError("connection refused")
     buf = io.StringIO()
     with redirect_stderr(buf), pytest.raises(typer.Exit):
-        fail_from_apm_error(exc, CliState(), prefix="connectivity check failed: ")
-    assert "connectivity check failed: connection refused" in buf.getvalue()
+        fail_from_apm_error(exc, CliState(), context=lambda message: f"check failed: {message} — try again")
+    assert "check failed: connection refused — try again" in buf.getvalue()
 
 
 def test_fail_from_apm_error_clears_a_live_progress_line_first() -> None:
     """The clear lands before the error print, so the message doesn't
     share a line with a dangling progress line."""
-    exc = ApmRepoError("boom")
+    exc = StorageBackendError("boom")
     buf = io.StringIO()
     with redirect_stderr(buf), pytest.raises(typer.Exit):
         fail_from_apm_error(exc, CliState(progress=ProgressMode.ALWAYS))

@@ -10,6 +10,7 @@ import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
+from support.refs import browse_ref, human_ref, parse_ref, version_ref
 from synology_apm_repo.sdk.identifiers import CatalogId, VersionUid, WorkloadId, WorkloadUid
 from synology_apm_repo.sdk.units.node_ref import (
     NodeRef,
@@ -22,14 +23,15 @@ from synology_apm_repo.sdk.units.node_ref import (
     disambiguate_workloads,
     match_display_name,
 )
+from synology_apm_repo.sdk.units.views import BackupView, BrowseView, ObjectIndexView
 
 
 class TestStrAndParseRoundTrip:
     def test_simple_human_ref(self) -> None:
-        ref = NodeRef.human("repo/path", "Test-Workload-02", "CORP-PC-001", "2026-08-07 09:00")
+        ref = human_ref("repo/path", "Test-Workload-02", "CORP-PC-001", "2026-08-07 09:00")
         text = str(ref)
         assert text == "repo/path#Test-Workload-02/CORP-PC-001/2026-08-07 09:00"
-        assert NodeRef.parse(text) == ref
+        assert parse_ref(text) == ref
 
     def test_canonical_ref(self) -> None:
         ref = NodeRef.canonical(
@@ -38,101 +40,95 @@ class TestStrAndParseRoundTrip:
             workload_id=WorkloadId(2),
             version_uid=VersionUid("abc-uid"),
             extra=("Inbox", "Subject"),
+            view=BrowseView(),
         )
         text = str(ref)
         assert text == "repo/path#@cat:1/wl:2/ver:abc-uid/Inbox/Subject"
-        assert NodeRef.parse(text) == ref
+        assert parse_ref(text) == ref
 
     def test_raw_ref(self) -> None:
         ref = NodeRef.raw("repo/path", "VM-uid/dir/disk.img")
         assert str(ref) == "repo/path#@raw/VM-uid/dir/disk.img"
-        assert NodeRef.parse(str(ref)) == ref
+        assert parse_ref(str(ref)) == ref
         assert "/".join(ref.extra_segments) == "VM-uid/dir/disk.img"
 
     def test_segment_containing_hash_round_trips(self) -> None:
-        ref = NodeRef.human("repo", "subject with # inside")
+        ref = human_ref("repo", "subject with # inside")
         text = str(ref)
         assert "%23" in text  # '#' is percent-encoded within the segment
-        assert NodeRef.parse(text) == ref
+        assert parse_ref(text) == ref
 
     def test_segment_containing_slash_round_trips(self) -> None:
         # a single logical segment whose *content* happens to contain "/"
         # (e.g. a file_map path) must not be mistaken for multiple
         # segments once encoded and re-split.
-        ref = NodeRef("repo", ("raw", "a/b/c"), RefKind.RAW)
+        ref = NodeRef("repo", ("raw", "a/b/c"), RefKind.RAW, view=BrowseView())
         text = str(ref)
-        assert NodeRef.parse(text) == ref
-        assert NodeRef.parse(text).extra_segments == ("a/b/c",)
+        assert parse_ref(text) == ref
+        assert parse_ref(text).extra_segments == ("a/b/c",)
 
     def test_segment_containing_percent_round_trips(self) -> None:
-        ref = NodeRef.human("repo", "100%done")
-        assert NodeRef.parse(str(ref)) == ref
+        ref = human_ref("repo", "100%done")
+        assert parse_ref(str(ref)) == ref
 
     def test_segment_containing_control_char_round_trips(self) -> None:
-        ref = NodeRef.human("repo", "line1\nline2\ttabbed")
+        ref = human_ref("repo", "line1\nline2\ttabbed")
         text = str(ref)
         assert "\n" not in text
         assert "\t" not in text
-        assert NodeRef.parse(text) == ref
+        assert parse_ref(text) == ref
+
+    def test_c1_and_bidi_controls_are_percent_encoded_and_round_trip(self) -> None:
+        ref = human_ref("repo", "a\x85b\u202ec")
+        text = str(ref)
+        assert text.endswith("a%C2%85b%E2%80%AEc")
+        assert parse_ref(text) == ref
 
     def test_non_ascii_segment_round_trips(self) -> None:
-        ref = NodeRef.human("repo", "日本語のファイル名", "emoji 🎉 name")
-        assert NodeRef.parse(str(ref)) == ref
+        ref = human_ref("repo", "日本語のファイル名", "emoji 🎉 name")
+        assert parse_ref(str(ref)) == ref
 
     def test_empty_segments_round_trip(self) -> None:
-        ref = NodeRef("repo/path", ())
+        ref = browse_ref("repo/path")
         assert str(ref) == "repo/path#"
-        assert NodeRef.parse(str(ref)) == ref
+        assert parse_ref(str(ref)) == ref
 
     def test_parse_without_hash_raises(self) -> None:
         with pytest.raises(ValueError, match="missing '#'"):
-            NodeRef.parse("no-hash-here")
-
-
-class TestCoerce:
-    def test_a_node_ref_is_returned_as_is(self) -> None:
-        ref = NodeRef("repo", ("a", "b"))
-        assert NodeRef.coerce(ref) is ref
-
-    def test_a_string_is_parsed(self) -> None:
-        assert NodeRef.coerce("repo#a/b") == NodeRef("repo", ("a", "b"))
-
-    def test_a_string_that_is_not_a_ref_raises(self) -> None:
-        with pytest.raises(ValueError, match="missing '#'"):
-            NodeRef.coerce("no-hash")
+            parse_ref("no-hash-here")
 
 
 class TestKindClassification:
     def test_canonical(self) -> None:
-        ref = NodeRef.parse("repo#@cat:1/wl:2/ver:x")
+        ref = parse_ref("repo#@cat:1/wl:2/ver:x")
         assert ref.kind is RefKind.CANONICAL
         assert ref.segments == ("cat:1", "wl:2", "ver:x")
 
     def test_raw(self) -> None:
-        ref = NodeRef.parse("repo#@raw/some%2Fpath")
+        ref = parse_ref("repo#@raw/some%2Fpath")
         assert ref.kind is RefKind.RAW
         assert ref.segments == ("raw", "some/path")
 
     @pytest.mark.parametrize("name", ["raw", "cat:1", "@home"])
     def test_a_human_name_that_looks_like_a_keyword_stays_human(self, name: str) -> None:
-        ref = NodeRef.human("repo", name, "wl")
-        assert NodeRef.parse(str(ref)) == ref
-        assert NodeRef.parse(str(ref)).kind is RefKind.HUMAN
+        ref = human_ref("repo", name, "wl")
+        assert parse_ref(str(ref)) == ref
+        assert parse_ref(str(ref)).kind is RefKind.HUMAN
 
     def test_a_human_first_name_starting_with_at_is_escaped(self) -> None:
-        assert str(NodeRef.human("repo", "@home", "@x")) == "repo#%40home/@x"
+        assert str(human_ref("repo", "@home", "@x")) == "repo#%40home/@x"
 
     @pytest.mark.parametrize("text", ["repo#@", "repo#@ver:1", "repo#@Inbox/raw"])
     def test_an_unknown_at_form_is_not_a_ref(self, text: str) -> None:
         with pytest.raises(ValueError, match="'@' must start '@cat:' or '@raw'"):
-            NodeRef.parse(text)
+            parse_ref(text)
 
     def test_human_is_the_default(self) -> None:
-        ref = NodeRef("repo", ("Test-Workload-02", "CORP-PC-001"))
+        ref = browse_ref("repo", "Test-Workload-02", "CORP-PC-001")
         assert ref.kind is RefKind.HUMAN
 
     def test_empty_segments_is_human(self) -> None:
-        assert NodeRef("repo", ()).kind is RefKind.HUMAN
+        assert browse_ref("repo").kind is RefKind.HUMAN
 
 
 class TestCanonicalIds:
@@ -143,20 +139,21 @@ class TestCanonicalIds:
             workload_id=WorkloadId(2),
             version_uid=VersionUid("abc-uid"),
             extra=("Inbox",),
+            view=BrowseView(),
         )
         assert ref.canonical_ids == (CatalogId("1"), 2, "abc-uid")
 
     def test_none_for_a_human_ref(self) -> None:
-        ref = NodeRef.human("repo", "Test-Workload-02")
+        ref = human_ref("repo", "Test-Workload-02")
         assert ref.canonical_ids is None
 
     def test_none_for_a_malformed_canonical_prefix(self) -> None:
         # catalog_id is never int-parsed, so only workload_id can be malformed.
-        ref = NodeRef("repo", ("cat:1", "wl:notanumber", "ver:x"), RefKind.CANONICAL)
+        ref = NodeRef("repo", ("cat:1", "wl:notanumber", "ver:x"), RefKind.CANONICAL, view=BrowseView())
         assert ref.canonical_ids is None
 
     def test_none_when_canonical_prefix_is_truncated(self) -> None:
-        ref = NodeRef("repo", ("cat:1",), RefKind.CANONICAL)
+        ref = NodeRef("repo", ("cat:1",), RefKind.CANONICAL, view=BrowseView())
         assert ref.canonical_ids is None
 
 
@@ -168,7 +165,7 @@ class TestCanonicalRefFor:
         repo = cast(Any, SimpleNamespace(layout=SimpleNamespace(repo_root="myrepo", repo_id=None)))
         version = cast(Any, SimpleNamespace(connection_config_id=7, workload_id=42, version_uid="v-abc"))
 
-        ref = canonical_ref_for(repo, version, extra=("Inbox", "msg-1"))
+        ref = canonical_ref_for(repo, version, extra=("Inbox", "msg-1"), view=BrowseView())
 
         assert ref.canonical_ids == (CatalogId("7"), 42, "v-abc")
         assert ref.extra_segments == ("Inbox", "msg-1")
@@ -178,7 +175,7 @@ class TestCanonicalRefFor:
         repo = cast(Any, SimpleNamespace(layout=SimpleNamespace(repo_root="myrepo", repo_id=None)))
         version = cast(Any, SimpleNamespace(connection_config_id=1, workload_id=1, version_uid="v"))
 
-        ref = canonical_ref_for(repo, version)
+        ref = canonical_ref_for(repo, version, view=BrowseView())
 
         assert ref.extra_segments == ()
 
@@ -191,6 +188,7 @@ class TestExtraSegments:
             workload_id=WorkloadId(2),
             version_uid=VersionUid("x"),
             extra=("Inbox", "Subject"),
+            view=BrowseView(),
         )
         assert ref.extra_segments == ("Inbox", "Subject")
 
@@ -199,31 +197,34 @@ class TestExtraSegments:
         assert ref.extra_segments == ("VM-uid", "disk.img")
 
     def test_human_keeps_everything(self) -> None:
-        ref = NodeRef.human("repo", "a", "b", "c")
+        ref = human_ref("repo", "a", "b", "c")
         assert ref.extra_segments == ("a", "b", "c")
 
 
 class TestChild:
     def test_appends_one_segment(self) -> None:
-        ref = NodeRef.human("repo", "a", "b")
-        assert ref.child("c") == NodeRef.human("repo", "a", "b", "c")
+        ref = human_ref("repo", "a", "b")
+        assert ref.child("c") == human_ref("repo", "a", "b", "c")
 
     def test_appends_several_segments_at_once(self) -> None:
-        ref = NodeRef.human("repo", "a")
-        assert ref.child("b", "c") == NodeRef.human("repo", "a", "b", "c")
+        ref = human_ref("repo", "a")
+        assert ref.child("b", "c") == human_ref("repo", "a", "b", "c")
 
     def test_no_extra_segments_returns_an_equal_ref(self) -> None:
-        ref = NodeRef.human("repo", "a")
+        ref = human_ref("repo", "a")
         assert ref.child() == ref
 
     def test_original_ref_is_untouched(self) -> None:
-        ref = NodeRef.human("repo", "a")
+        ref = human_ref("repo", "a")
         ref.child("b")
-        assert ref == NodeRef.human("repo", "a")
+        assert ref == human_ref("repo", "a")
 
     def test_works_on_a_canonical_ref_the_same_way(self) -> None:
-        ref = NodeRef.canonical(
-            "repo", catalog_id=CatalogId("1"), workload_id=WorkloadId(2), version_uid=VersionUid("x")
+        ref = version_ref(
+            "repo",
+            catalog_id=CatalogId("1"),
+            workload_id=WorkloadId(2),
+            version_uid=VersionUid("x"),
         )
         child = ref.child("fs", "p0")
         assert child.repo_path == "repo"
@@ -402,5 +403,45 @@ _segment_text = st.text(alphabet=st.characters(min_codepoint=0x20, max_codepoint
     segments=st.lists(_segment_text, max_size=6).filter(lambda s: s != [""]),
 )
 def test_str_parse_round_trip_property(repo_path: str, segments: list[str]) -> None:
-    ref = NodeRef(repo_path, tuple(segments))
-    assert NodeRef.parse(str(ref)) == ref
+    ref = NodeRef(repo_path, tuple(segments), view=BrowseView())
+    assert parse_ref(str(ref)) == ref
+
+
+class TestView:
+    def test_a_ref_is_read_in_the_view_parse_is_given(self) -> None:
+        assert parse_ref("repo#a/b/c").view == BrowseView()
+        assert NodeRef.parse("repo#a/b/c", view=BackupView()).view == BackupView()
+
+    def test_parse_names_no_view_of_its_own(self) -> None:
+        with pytest.raises(TypeError, match="view"):
+            NodeRef.parse("repo#a/b/c")  # type: ignore[call-arg]
+
+    def test_the_view_is_part_of_a_refs_identity_but_not_of_its_text(self) -> None:
+        browse = parse_ref("repo#a/b/c")
+        backup = browse.in_view(BackupView())
+        assert browse != backup
+        assert str(browse) == str(backup)
+        assert backup.in_view(BrowseView()) == browse
+        assert len({browse, backup, browse.in_view(ObjectIndexView("x")), browse.in_view(ObjectIndexView())}) == 4
+
+    def test_a_child_keeps_its_parents_view(self) -> None:
+        parent = NodeRef.parse("repo#a/b/c", view=BackupView())
+        assert parent.child("d", "e").view == BackupView()
+        assert parent.child("d", "e").segments == ("a", "b", "c", "d", "e")
+
+    def test_a_canonical_ref_takes_a_view(self) -> None:
+        ref = NodeRef.canonical(
+            "repo",
+            catalog_id=CatalogId("1"),
+            workload_id=WorkloadId(2),
+            version_uid=VersionUid("v"),
+            view=ObjectIndexView("s_0_1"),
+        )
+        assert ref.view == ObjectIndexView("s_0_1")
+        assert NodeRef.parse(str(ref), view=ref.view) == ref
+
+    def test_canonical_ref_for_puts_the_version_in_the_view_given(self) -> None:
+        repo = cast(Any, SimpleNamespace(layout=SimpleNamespace(repo_root="root", repo_id=None)))
+        version = cast(Any, SimpleNamespace(connection_config_id=1, workload_id=2, version_uid="v"))
+        assert canonical_ref_for(repo, version, view=BrowseView()).view == BrowseView()
+        assert canonical_ref_for(repo, version, view=BackupView()).view == BackupView()

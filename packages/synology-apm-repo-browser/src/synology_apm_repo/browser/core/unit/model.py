@@ -1,10 +1,12 @@
-"""``UnitModel``: ``UnitScreen``'s state -- the provider, every expanded
-node's loaded (paginated) children keyed by ``NodeRef``, the selection, the
+"""``UnitModel``: ``UnitScreen``'s state -- the version's views, the page of
+children shown for every expanded node, keyed by ``NodeRef``, the selection, the
 filter, what the detail pane shows (one ``DETAIL_SLOT`` request at a
-time), a ``g`` target being resolved and where it landed, and a leaf being
-opened for an export or a hex preview.
+time), where the guest systems mount a version of disks' volumes, a ``g``
+target being resolved and where it landed, and a leaf being opened for a hex
+preview.
 
-``epoch`` is bumped by every root load (a refresh, a verbose-mode reload),
+``view`` is the view shown. ``epoch`` is bumped by every
+root load (a refresh, a verbose-mode reload, a switch of view),
 invalidating every in-flight fetch; ``inflight`` tracks one ``RequestId``
 per ``Slot``."""
 
@@ -14,10 +16,10 @@ import dataclasses
 import enum
 from collections.abc import Mapping
 
-from synology_apm_repo.browser.core.keys import Epoch, ProviderHandle, RequestId, Slot
-from synology_apm_repo.sdk import Node, NodeRef
+from synology_apm_repo.browser.core.keys import Epoch, RequestId, Slot, ViewsHandle
+from synology_apm_repo.sdk import BrowseView, ChildPage, GuestMount, Node, NodeRef, View
 
-#: The provider fetch's slot; one provider loads at a time.
+#: The root load's slot (``LoadRoot``, ``SwitchView``); one root loads at a time.
 PROVIDER_SLOT = Slot(kind="provider")
 
 
@@ -33,17 +35,27 @@ GOTO_SLOT = Slot(kind="goto")
 #: Worker group of goto resolutions: at most one runs at a time.
 GOTO_GROUP = "unit-goto"
 
+#: Reading where the guest systems mount the volumes (``VersionViews.guest``), once per
+#: views.
+GUEST_SLOT = Slot(kind="guest")
+
 #: Opening a leaf as a ``RestorableUnit``; a newer request supersedes it.
 UNIT_OPEN_SLOT = Slot(kind="unit-open")
 
 #: Worker group of unit opens: at most one runs at a time.
 UNIT_OPEN_GROUP = "unit-open"
 
+#: Summing up a folder's subtree (``sdk.du``); a newer request supersedes it.
+FOLDER_SIZE_SLOT = Slot(kind="folder-size")
+
+#: Worker group of folder sizes: at most one runs at a time.
+FOLDER_SIZE_GROUP = "folder-size"
+
 #: Caps a preview read; ``content_preview`` notes any truncation.
 PREVIEW_READ_LIMIT = 256 * 1024
 
 #: Items a SharePoint List's spreadsheet-style overview fetches. Smaller
-#: than ``update.CHILDREN_PAGE_SIZE`` because each item's content is read.
+#: than the SDK's ``CHILDREN_PAGE_SIZE`` because each item's content is read.
 #: The rendered table says when the cap was hit.
 LIST_OVERVIEW_ITEM_CAP = 50
 
@@ -63,9 +75,9 @@ def has_pending_children(model: UnitModel, ref: NodeRef) -> bool:
 
 
 class UnitPurpose(enum.Enum):
-    """What an opened unit is for: the screen each one pushes."""
+    """What an opened unit is for: the screen each one pushes. An export opens its item
+    itself (``ExportTarget``)."""
 
-    EXPORT = "export"
     HEX_PREVIEW = "hex_preview"
 
 
@@ -110,14 +122,6 @@ class DetailPreview:
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
-class DetailNote:
-    """The content is deliberately unreadable (a cloud-sync placeholder, an
-    EFS-encrypted file) -- shown as a hint, not a failure."""
-
-    message: str
-
-
-@dataclasses.dataclass(frozen=True, slots=True)
 class DetailError:
     message: str
 
@@ -131,7 +135,7 @@ class DetailOverview:
     truncated: bool
 
 
-DetailBody = DetailIdle | DetailLoading | DetailPreview | DetailNote | DetailError | DetailOverview
+DetailBody = DetailIdle | DetailLoading | DetailPreview | DetailError | DetailOverview
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -149,18 +153,12 @@ def detail_loading(model: UnitModel, request: RequestId) -> bool:
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
-class LoadedLevel:
-    """Everything loaded so far for one expanded node: ``children`` as
-    ``provider.children()`` returned them (``select.py`` derives the
-    display), ``exhausted`` once no page remains."""
+class GuestMounts:
+    """Where the guest systems mount the version's volumes (``GuestInfo.mounts``, by
+    volume key), shown beside each volume; ``note`` says why none is, when none can be."""
 
-    children: tuple[Node, ...]
-    exhausted: bool
-
-    @property
-    def next_offset(self) -> int:
-        """The offset a load-more's next page starts at."""
-        return len(self.children)
+    mounts: Mapping[str, GuestMount]
+    note: str | None = None
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -180,17 +178,30 @@ class UnitModel:
     #: the current result lands. A pending slot is never re-dispatched.
     pending: frozenset[Slot] = dataclasses.field(default_factory=frozenset)
     next_request: RequestId = RequestId(1)
-    provider: ProviderHandle | None = None
+    #: The version's ``VersionViews``, held across switches of view; ``None`` until a
+    #: root first loads, and while a refresh reopens them.
+    views: ViewsHandle | None = None
+    #: The view shown, set by every root load.
+    view: View = BrowseView()
+    #: Whether the views switch to a second view, a version of disks' backup items
+    #: (``VersionViews.other``); set by every root load.
+    switchable: bool = False
+    #: Whether the version has an object index (a SaaS version), read in verbose mode.
+    has_object_index: bool = False
     root: Node | None = None
-    #: The root/provider fetch's failure, shown by the detail pane
+    #: The root load's failure, shown by the detail pane
     #: (``detail_view``) so it persists with nothing else on screen.
     root_error: str | None = None
-    loaded: Mapping[NodeRef, LoadedLevel] = dataclasses.field(default_factory=dict)
+    #: The page of children shown for each expanded node the pages above it
+    #: reach: one page per node, never more (``+``/``-`` turn it; whatever only
+    #: the old page reached is dropped), so a folder of tens of thousands of
+    #: entries holds one page of nodes, tree nodes and table rows.
+    loaded: Mapping[NodeRef, ChildPage] = dataclasses.field(default_factory=dict)
     #: Every child ``Node`` in ``loaded``, by ``ref``, kept in lockstep for
     #: ``select.py``'s ``find_node_in_model``.
     node_index: Mapping[NodeRef, Node] = dataclasses.field(default_factory=dict)
     #: Nodes whose first children fetch failed, each rendered with an error
-    #: leaf under it. A load-more failure is a toast instead.
+    #: leaf under it. A failure to turn a page is a toast instead.
     errors: Mapping[NodeRef, str] = dataclasses.field(default_factory=dict)
     filter: FilterState | None = None
     #: The folder whose children the file table shows; ``None`` until the
@@ -199,6 +210,9 @@ class UnitModel:
     #: What the detail pane shows; ``None`` with no selection, including
     #: after a reset.
     detail: DetailState | None = None
+    #: Where the guest systems mount the volumes, read once in the background after a
+    #: version of disks' volumes list; ``None`` until read. Kept across switches of view.
+    guest: GuestMounts | None = None
     #: The app's verbose flag, set by the screen through ``VerboseSet``.
     verbose: bool = False
     #: The ``g`` target not yet landed; ``None`` with none in flight.

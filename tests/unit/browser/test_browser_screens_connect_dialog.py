@@ -1,6 +1,6 @@
 """``Pilot`` tests for ``ConnectDialog``'s core mechanics -- the dialog
 ``BrowseScreen`` opens on launch (and again on ``c``): mounting/tabs, the
-local backend's directory tree, and the scan-and-submit flow every backend
+local backend's path picker, and the scan-and-submit flow every backend
 shares. S3/Azure/SMB field validation and bucket/container browsing live in
 ``test_browser_screens_connect_dialog_remote_backends.py``; saved profiles in
 ``test_browser_screens_profile_manager.py``.
@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
-from textual.widgets import Button, Checkbox, DirectoryTree, Input, OptionList, Select, Static, Tabs, Tree
+from textual.widgets import Button, Checkbox, Input, OptionList, Select, Static, Tabs, Tree
 from textual.worker import Worker
 
 import synology_apm_repo.sdk.api as api
@@ -30,7 +30,6 @@ from support.pilot import (
     SDK_TIMEOUT,
     UI_TIMEOUT,
     focus_widget,
-    move_cursor_to,
     settle,
     wait_for_screen,
     wait_until,
@@ -38,10 +37,10 @@ from support.pilot import (
 from synology_apm_repo.browser.app import ApmRepoBrowserApp
 from synology_apm_repo.browser.screens.browse_screen import BrowseScreen
 from synology_apm_repo.browser.screens.connect_dialog import ConnectDialog, ConnectResult
+from synology_apm_repo.browser.screens.local_path_picker import LocalPathPicker
 from synology_apm_repo.browser.strings import CONNECT_CANCELLING_STATUS
-from synology_apm_repo.browser.widgets.dirs_only_tree import DirsOnlyTree
 from synology_apm_repo.sdk.api import Catalog, Repository
-from synology_apm_repo.sdk.errors import ApmRepoError
+from synology_apm_repo.sdk.errors import StorageBackendError
 from synology_apm_repo.sdk.profiles import BackendKind, form_fields_for
 from synology_apm_repo.sdk.storage.azure import AzureStore
 from synology_apm_repo.sdk.storage.s3 import S3Store
@@ -67,7 +66,12 @@ def _fake_discover(
     stores: list[object] = []
 
     async def discover(
-        self: object, store: object, key: str | None = None, *, progress: object = None, trace: object = None
+        self: object,
+        store: object,
+        key: str | None = None,
+        *,
+        progress: object = None,
+        trace: object = None,
     ) -> AsyncIterator[Repository]:
         stores.append(store)
         if gate is not None:
@@ -211,12 +215,12 @@ class TestDialogMechanics:
                 await focus_widget(pilot, dialog.query_one("#connect-backend-tabs", Tabs))
 
                 await pilot.press("tab")
-                tree = dialog.query_one("#connect-local-tree", DirectoryTree)
-                await wait_until(pilot, lambda: dialog.focused is tree, timeout=UI_TIMEOUT, interval=0.05)
-                return dialog.focused is tree
+                folder_list = dialog.query_one(LocalPathPicker).query_one(OptionList)
+                await wait_until(pilot, lambda: dialog.focused is folder_list, timeout=UI_TIMEOUT, interval=0.05)
+                return dialog.focused is folder_list
 
-        landed_on_tree = asyncio.run(scenario())
-        assert landed_on_tree
+        landed_on_folder_list = asyncio.run(scenario())
+        assert landed_on_folder_list
 
     def test_browse_screen_c_binding_pushes_connect_dialog(
         self,
@@ -296,18 +300,18 @@ class TestLocalBackend:
         self,
         tmp_path: Path,
     ) -> None:
-        """Both are construction-time checks (``_build_local_store()``),
+        """Both are checked when building the store (``local_store``),
         shown inline before any scan starts."""
 
         async def scenario() -> tuple[str, str]:
             async with open_connect_dialog() as (_app, pilot, dialog):
-                dialog.query_one("#connect-local-path", Input).value = ""
+                dialog.query_one(LocalPathPicker).path = ""
                 dialog.query_one("#connect-submit", Button).press()
                 empty_status = await wait_for_status_containing(pilot, dialog, "directory path")
 
                 not_a_dir = tmp_path / "not-a-directory.txt"
                 not_a_dir.write_text("x")
-                dialog.query_one("#connect-local-path", Input).value = str(not_a_dir)
+                dialog.query_one(LocalPathPicker).path = str(not_a_dir)
                 dialog.query_one("#connect-submit", Button).press()
                 not_dir_status = await wait_for_status_containing(pilot, dialog, "not a directory")
                 return empty_status, not_dir_status
@@ -316,162 +320,13 @@ class TestLocalBackend:
         assert "directory path" in empty_status.lower(), empty_status
         assert "not a directory" in not_dir_status.lower(), not_dir_status
 
-    def test_local_directory_tree_hides_files(
-        self,
-        tmp_path: Path,
-    ) -> None:
-        """``DirsOnlyTree`` shows only subdirectories; Textual's
-        ``DirectoryTree`` shows files too."""
-        (tmp_path / "a-file.txt").write_text("x")
-        (tmp_path / "a-subdir").mkdir()
-
-        async def scenario() -> list[str]:
-            async with open_connect_dialog() as (app, pilot, _dialog):
-                tree = app.screen.query_one("#connect-local-tree", DirectoryTree)
-                tree.path = str(tmp_path)
-                await wait_until(pilot, lambda: tree.root.children, timeout=UI_TIMEOUT, interval=0.1)
-                return [str(child.label) for child in tree.root.children]
-
-        labels = asyncio.run(scenario())
-        assert any("a-subdir" in label for label in labels), labels
-        assert not any("a-file" in label for label in labels), labels
-
-    def test_local_directory_tree_dotdot_entry_goes_up_a_level(
-        self,
-        tmp_path: Path,
-    ) -> None:
-        """Selecting the ``".."`` entry re-roots the tree at the parent and
-        syncs the path Input."""
-        child = tmp_path / "child"
-        child.mkdir()
-
-        async def scenario() -> tuple[str, str]:
-            async with open_connect_dialog() as (app, pilot, _dialog):
-                assert len(app.screen.query("#connect-local-up")) == 0, "no separate Up button"
-                tree = app.screen.query_one("#connect-local-tree", DirectoryTree)
-                tree.path = str(child)
-                await wait_until(pilot, lambda: tree.root.children, timeout=UI_TIMEOUT, interval=0.1)
-                assert str(tree.root.children[0].label) == "..", [str(c.label) for c in tree.root.children]
-
-                tree.focus()
-                await move_cursor_to(pilot, tree, tree.root.children[0])
-                await pilot.press("enter")
-                await wait_until(pilot, lambda: str(tree.path) == str(tmp_path), timeout=UI_TIMEOUT, interval=0.1)
-                return str(tree.path), app.screen.query_one("#connect-local-path", Input).value
-
-        tree_path, input_value = asyncio.run(scenario())
-        assert tree_path == str(tmp_path)
-        assert input_value == str(tmp_path)
-
-    def test_local_directory_tree_backspace_jumps_to_parent_node_and_collapses_it(
-        self,
-        tmp_path: Path,
-    ) -> None:
-        """Unlike ``".."``, Backspace (``move_cursor_to_parent``) moves within
-        the current root and never re-roots the tree."""
-        (tmp_path / "parent" / "child").mkdir(parents=True)
-
-        async def scenario() -> tuple[bool, bool, str, str]:
-            async with open_connect_dialog() as (app, pilot, _dialog):
-                tree = app.screen.query_one("#connect-local-tree", DirectoryTree)
-                tree.path = str(tmp_path)
-                await wait_until(pilot, lambda: tree.root.children, timeout=UI_TIMEOUT, interval=0.1)
-                parent_node = next(c for c in tree.root.children if str(c.label) == "parent")
-                await move_cursor_to(pilot, tree, parent_node)
-                await pilot.press("enter")
-                await wait_until(pilot, lambda: parent_node.children, timeout=UI_TIMEOUT, interval=0.1)
-                child_node = parent_node.children[0]
-                await move_cursor_to(pilot, tree, child_node)
-                path_before = str(tree.path)
-
-                await pilot.press("backspace")
-                await wait_until(pilot, lambda: tree.cursor_node is parent_node, timeout=UI_TIMEOUT, interval=0.1)
-                landed_on_parent = tree.cursor_node is parent_node
-                return landed_on_parent, not parent_node.is_expanded, str(tree.path), path_before
-
-        landed_on_parent, collapsed, path_after, path_before = asyncio.run(scenario())
-        assert landed_on_parent
-        assert collapsed
-        assert path_after == path_before, 'Backspace must never re-root the tree — only ".." does that'
-
-    def test_local_directory_tree_typeahead_jumps_to_matching_sibling(
-        self,
-        tmp_path: Path,
-    ) -> None:
-        (tmp_path / "alpha").mkdir()
-        (tmp_path / "beta").mkdir()
-        (tmp_path / "gamma").mkdir()
-
-        async def scenario() -> tuple[str | None, str | None]:
-            async with open_connect_dialog() as (app, pilot, _dialog):
-                tree = app.screen.query_one("#connect-local-tree", DirsOnlyTree)
-                tree.path = str(tmp_path)
-                await wait_until(pilot, lambda: tree.root.children, timeout=UI_TIMEOUT, interval=0.1)
-                await focus_widget(pilot, tree)
-
-                await pilot.press("b")
-                await wait_until(
-                    pilot,
-                    lambda: tree.cursor_node is not None and str(tree.cursor_node.label) == "beta",
-                    timeout=UI_TIMEOUT,
-                    interval=0.1,
-                )
-                matched = str(tree.cursor_node.label) if tree.cursor_node is not None else None
-
-                before = tree.cursor_node
-                # No sibling starts with "z": the handler empties the buffer
-                # once it has found no match, so the keystroke is done then.
-                await pilot.press("z")
-                await wait_until(pilot, lambda: tree._typeahead_buffer == "", timeout=UI_TIMEOUT)
-                unmatched_stayed = str(before.label) if tree.cursor_node is before and before is not None else None
-                return matched, unmatched_stayed
-
-        matched, unmatched_stayed = asyncio.run(scenario())
-        assert matched == "beta", matched
-        assert unmatched_stayed == "beta", "an unmatched keystroke must not move the cursor at all"
-
-    def test_local_directory_tree_typeahead_resets_to_a_single_char_match(
-        self,
-        tmp_path: Path,
-    ) -> None:
-        """ "b" then "g": "bg" matches no sibling, so the buffer resets to
-        "g" and the cursor jumps to "gamma"."""
-        (tmp_path / "alpha").mkdir()
-        (tmp_path / "beta").mkdir()
-        (tmp_path / "gamma").mkdir()
-
-        async def scenario() -> str | None:
-            async with open_connect_dialog() as (app, pilot, _dialog):
-                tree = app.screen.query_one("#connect-local-tree", DirectoryTree)
-                tree.path = str(tmp_path)
-                await wait_until(pilot, lambda: tree.root.children, timeout=UI_TIMEOUT, interval=0.1)
-                await focus_widget(pilot, tree)
-
-                await pilot.press("b")
-                await wait_until(
-                    pilot,
-                    lambda: tree.cursor_node is not None and str(tree.cursor_node.label) == "beta",
-                    timeout=UI_TIMEOUT,
-                    interval=0.1,
-                )
-                await pilot.press("g")
-                await wait_until(
-                    pilot,
-                    lambda: tree.cursor_node is not None and str(tree.cursor_node.label) == "gamma",
-                    timeout=UI_TIMEOUT,
-                    interval=0.1,
-                )
-                return str(tree.cursor_node.label) if tree.cursor_node is not None else None
-
-        assert asyncio.run(scenario()) == "gamma"
-
     def test_build_local_store_with_a_real_directory_returns_a_real_local_fs_store(self, tmp_path: Path) -> None:
         from synology_apm_repo.sdk.storage import LocalFsStore
 
         async def scenario() -> tuple[object, str]:
             async with open_connect_dialog() as (_app, _pilot, dialog):
-                dialog.query_one("#connect-local-path", Input).value = str(tmp_path)
-                return dialog._build_local_store()
+                dialog.query_one(LocalPathPicker).path = str(tmp_path)
+                return await dialog._build_local_store()
 
         store, label = asyncio.run(scenario())
         assert isinstance(store, LocalFsStore)
@@ -492,7 +347,7 @@ class TestLocalBackend:
                     submitted = True
 
                 monkeypatch.setattr(dialog, "_submit", fake_submit)
-                path_input = dialog.query_one("#connect-local-path", Input)
+                path_input = dialog.query_one(LocalPathPicker).query_one(Input)
                 path_input.value = str(tmp_path)
                 await focus_widget(pilot, path_input)
                 await pilot.press("enter")
@@ -626,7 +481,7 @@ class TestScanAndSubmit:
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        _fake_discover(monkeypatch, error=ApmRepoError("repo is locked"))
+        _fake_discover(monkeypatch, error=StorageBackendError("repo is locked"))
 
         async def scenario() -> tuple[bool, str, bool]:
             async with open_connect_dialog() as (app, pilot, dialog):

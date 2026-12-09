@@ -2,60 +2,66 @@
 destination, ``preflight_tree`` checks those destinations against the disk,
 and ``run_tree_export`` writes the items.
 
-Names come from the backup (possibly from a file inside a guest), so every
-destination goes through ``safe_export_join``, which rejects rather than
-renames: an item whose name cannot be one safe path component, or whose
-destination another item already takes, is skipped and reported, never
-written somewhere else. Only a name the SDK synthesizes
-(``Node.export_name``) is sanitized and numbered instead, since the backup
-never promised it as a file name.
+Each output folder's names are given by a ``Namer`` under the plan's
+``NameRule`` (``Namer.names``): a valid name keeps itself; one the rule
+refuses is made safe, and one another entry of its folder already has under
+the rule (``Docs`` beside ``docs`` where case does not matter) is numbered,
+each reported as a ``RenamedItem``. Nothing is merged and no name is skipped.
+
+A planned name found taken when its file is written (a file made since
+preflight, or one it only answers to) gives way to the next name its folder's
+``Namer`` gives, reported as a ``RenamedItem``; only a file under the item's own
+name is overwritten, and only under ``Overwrite.REPLACE``.
+
+A run opens each item as ``export_item`` does and writes each file's and folder's
+metadata (``ExportOptions.metadata``); what is not written is an ``ExportWarning``.
+Files ``UnitProvider.link_key`` says are one are written once and hard linked, or
+written again where a link cannot be made.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import enum
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Hashable, Iterator
+from contextlib import aclosing
 from pathlib import Path
 
-from ..api.export_paths import safe_export_join, safe_file_name
-from ..dedup.export_scheduler import ExportTuning
+from ..dedup.export_scheduler import ExportOptions, ExportProgressCallback
 from ..dedup.extent import ExportResult
-from ..dedup.local_file_sink import LocalFileSink
+from ..dedup.local_file_sink import Destination, LocalFileSink, RenameTaken
 from ..errors import NotRestorableError
-from ..presentation.export_target import destination_state
+from ..names import Namer, NameRule
+from ..presentation.export_target import destination_state, part_path_for
 from ..presentation.format import pluralize
-from ..units.base import Node, UnitKind, UnitProvider
-from .export import ExportProgressCallback, run_export
+from ..presentation.wording import incomplete_text, note_text, unavailable_text
+from ..units.base import (
+    FolderNote,
+    Incomplete,
+    Lack,
+    MissingFragments,
+    Node,
+    RawChatId,
+    Unavailable,
+)
+from ..units.disk_read import DiskReadOptions
+from ..units.unit_provider import UnitProvider
+from .export import run_export
+from .export_item import ExportWarning, ExportWarnings, UnusedFallback, restore_metadata
+
+_NO_CONTENT = Unavailable(Lack.NO_CONTENT)
 
 
-class SkipReason(enum.StrEnum):
-    """Why an item is not exported; ``description`` is how the CLI and the
-    Browser both word it."""
+class Overwrite(enum.Enum):
+    """Whether an export may replace a file already at its destination."""
 
-    MISSING_DATA = "missing_data"
-    """The backup refers to data it could not find (a diagnostic placeholder)."""
-    UNSAFE_NAME = "unsafe_name"
-    """The item's name is not one safe path component on this system."""
-    PATH_TAKEN = "path_taken"
-    """Another item already takes the destination path."""
-    NO_CONTENT = "no_content"
-    """The item has no content to export."""
-
-    @property
-    def description(self) -> str:
-        """How a skipped-item line words this reason, after the item's name."""
-        return _SKIP_REASON_TEXT[self]
-
-
-_SKIP_REASON_TEXT = {
-    SkipReason.MISSING_DATA: "the backup refers to data it could not find",
-    SkipReason.UNSAFE_NAME: "its name is not a safe file name here",
-    SkipReason.PATH_TAKEN: "another item already takes this path",
-    SkipReason.NO_CONTENT: "it has no content to export",
-}
+    #: A file there is left alone.
+    REFUSE = "refuse"
+    #: A file there under the destination's own name is replaced.
+    REPLACE = "replace"
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -69,85 +75,185 @@ class TreeItem:
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class SkippedItem:
-    """An item that will not be exported, and why."""
+    """An item that is not exported: its content cannot be read (its ``Node.access``).
+
+    Attributes:
+        relative: Its path, shown to the user.
+        access: Why it cannot be read.
+    """
 
     relative: str
-    reason: SkipReason
+    access: Unavailable
+
+    @property
+    def description(self) -> str:
+        """How a skipped-item line words why, after the item's path
+        (``wording.unavailable_text``)."""
+        return unavailable_text(self.access)
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class IncompleteItem:
+    """Something exported only in part, and what is missing: an item whose content could
+    only be partly resolved (its unit's ``Node.incomplete``), or a folder whose listing
+    leaves something out (one of its ``Page.notes``), found while planning.
+
+    Attributes:
+        relative: The item's or folder's path, shown to the user (``""`` for the folder
+            exported itself).
+        reason: What is missing.
+    """
+
+    relative: str
+    reason: Incomplete | FolderNote
+
+    @property
+    def left_out(self) -> bool:
+        """Whether ``reason`` is a folder's note, meaning something below it was not
+        exported at all, rather than exported in part."""
+        return not isinstance(self.reason, MissingFragments | RawChatId)
+
+    @property
+    def description(self) -> str:
+        """How an incomplete-item line words ``reason``, after the path
+        (``wording.incomplete_text`` or ``wording.note_text``)."""
+        if isinstance(self.reason, MissingFragments | RawChatId):
+            return incomplete_text(self.reason)
+        return note_text(self.reason)
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class RenamedItem:
+    """An item written under another name than its own: one the ``NameRule`` refused
+    (made safe), one its folder had already under the rule (numbered), or one found
+    taken when it was written.
+
+    Attributes:
+        relative: Its path under its own name, shown to the user.
+        written: Its path as written.
+    """
+
+    relative: str
+    written: str
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class TreePlan:
-    """The items to export, and the ones skipped while planning."""
+    """The items to export below ``output``, and those skipped or numbered while
+    planning; ``preflight_tree`` checks it against the disk.
+
+    Attributes:
+        items: Items, each folder's in the provider's order, a folder's before those of its
+            subfolders.
+        skipped: Skipped while planning.
+        renamed: Renamed while planning: names the ``NameRule`` refused, made safe, and
+            names their folder had already, numbered.
+        incomplete: Folders whose listing leaves something out, each note once.
+        output: The folder the items go below.
+        rule: How stored names became file names.
+        namers: Each output folder's names, from which a run numbers an item whose
+            planned name it finds taken.
+        folders: The folder exported (``relative`` ``""``, at ``output``) and every
+            folder planned below it, each before those below it; a run writes their
+            metadata.
+    """
 
     items: list[TreeItem]
     skipped: list[SkippedItem]
+    renamed: list[RenamedItem]
+    output: Path
+    rule: NameRule
+    namers: dict[Path, Namer] = dataclasses.field(repr=False)
+    incomplete: list[IncompleteItem] = dataclasses.field(default_factory=list)
+    folders: list[TreeItem] = dataclasses.field(default_factory=list)
 
 
-async def plan_tree_export(provider: UnitProvider, folder: Node, output: Path) -> TreePlan:
-    """Every exportable item below ``folder``, depth-first in provider order, with its destination under ``output``.
+@dataclasses.dataclass(frozen=True, slots=True)
+class _Folder:
+    """A folder to plan the children of: ``node`` written to ``path``, shown as ``relative``."""
 
-    A ``DISK_FILESYSTEM`` container (a disk image's "(filesystem)" browse view) is left out
-    without a note: its files are the same bytes as the disk image exported beside it. A
-    diagnostic placeholder (data the backup refers to but could not find) is skipped and reported.
-    Same-named sibling folders merge into one; files that then share a path are skipped and reported,
-    except under a synthesized ``export_name``, which takes the first free `` (2)``, `` (3)``, ...
-    variant — compared case-insensitively, since the destination's filesystem may be.
+    node: Node
+    path: Path
+    relative: str
+
+
+def _own_name(child: Node) -> str:
+    """The name ``child`` is written under before its folder's rule applies."""
+    return child.file_name or child.name
+
+
+def _plan_folder(
+    entries: list[Node], folder: _Folder, namer: Namer, renamed: list[RenamedItem]
+) -> Iterator[SkippedItem | TreeItem | _Folder]:
+    """The plan for ``entries``, the children of ``folder``, in their order: the readable
+    ones named together by ``namer`` (``Namer.names``), the rest skipped."""
+
+    def shown(name: str) -> str:
+        return f"{folder.relative}/{name}" if folder.relative else name
+
+    readable = [child for child in entries if not isinstance(child.access, Unavailable)]
+    own = [_own_name(child) for child in readable]
+    written = dict(zip(map(id, readable), zip(own, namer.names(own), strict=True), strict=True))
+    for child in entries:
+        if isinstance(child.access, Unavailable):
+            yield SkippedItem(shown(_own_name(child)), child.access)
+            continue
+        own_name, name = written[id(child)]
+        if name != own_name:
+            renamed.append(RenamedItem(shown(own_name), shown(name)))
+        path, relative = folder.path / name, shown(name)
+        yield TreeItem(child, path, relative) if child.is_leaf else _Folder(child, path, relative)
+
+
+async def plan_tree_export(
+    provider: UnitProvider, folder: Node, output: Path, *, rule: NameRule | None = None
+) -> TreePlan:
+    """Every exportable item below ``folder``, a folder's items before those of its
+    subfolders (``UnitProvider.walk``), with its destination under ``output``. Nothing is
+    written.
+
+    A child whose content cannot be read (``Node.access``: an unreadable volume, a link,
+    a cloud-only or encrypted file) is skipped, by its metadata alone.
+
+    Args:
+        provider: The provider ``folder`` is from.
+        folder: The folder whose items are exported.
+        output: The folder they go below.
+        rule: How stored names become file names; ``NameRule.export()`` (this host's
+            rules) by default.
+
+    Raises:
+        ApmRepoError: A folder below ``folder`` cannot be listed.
     """
+    rule = rule if rule is not None else NameRule.export()
     items: list[TreeItem] = []
     skipped: list[SkippedItem] = []
-    claimed_files: set[Path] = set()
-    claimed_dirs: set[Path] = set()
-    claimed_folded: set[str] = set()
-
-    def first_free(segments: tuple[str, ...], name: str) -> tuple[str, ...]:
-        below = (*segments, name)
-        number = 1
-        while str(safe_export_join(output, *below)).casefold() in claimed_folded:
-            number += 1
-            below = (*segments, _numbered(name, number))
-        return below
-
-    async def walk(node: Node, segments: tuple[str, ...]) -> None:
-        for child in await provider.children(node):
-            if child.kind is UnitKind.DISK_FILESYSTEM:
-                continue
-            synthesized = child.export_name if child.is_leaf else None
-            below = (*segments, child.name if synthesized is None else safe_file_name(synthesized))
-            relative = "/".join(below)
-            if child.is_diagnostic:
-                skipped.append(SkippedItem(relative, SkipReason.MISSING_DATA))
-                continue
-            try:
-                if synthesized is not None:
-                    below = first_free(segments, below[-1])
-                    relative = "/".join(below)
-                path = safe_export_join(output, *below)
-            except ValueError:
-                skipped.append(SkippedItem(relative, SkipReason.UNSAFE_NAME))
-                continue
-            if (
-                path in claimed_files
-                or (child.is_leaf and path in claimed_dirs)
-                or any(parent in claimed_files for parent in path.parents)
-            ):
-                skipped.append(SkippedItem(relative, SkipReason.PATH_TAKEN))
-                continue
-            claimed_folded.add(str(path).casefold())
-            if child.is_leaf:
-                claimed_files.add(path)
-                items.append(TreeItem(child, path, relative))
-            else:
-                claimed_dirs.add(path)
-                await walk(child, below)
-
-    await walk(folder, ())
-    return TreePlan(items, skipped)
-
-
-def _numbered(name: str, number: int) -> str:
-    """``name`` with `` (number)`` before its extension: ``a.eml`` -> ``a (2).eml``."""
-    stem, dot, extension = name.rpartition(".")
-    return f"{stem} ({number}).{extension}" if dot and stem else f"{name} ({number})"
+    renamed: list[RenamedItem] = []
+    incomplete: list[IncompleteItem] = []
+    namers: dict[Path, Namer] = {}
+    # The folders planned, waiting for their batch; the walk skips every other folder.
+    folders = {folder.ref: _Folder(folder, output, "")}
+    planned_folders = [TreeItem(folder, output, "")]
+    async with aclosing(provider.walk(folder)) as walk:
+        async for batch in walk:
+            target = folders.pop(batch.dir.ref)
+            if batch.failed is not None:
+                raise batch.failed
+            namer = namers.setdefault(target.path, Namer(rule))
+            incomplete.extend(IncompleteItem(target.relative, note) for note in batch.notes)
+            for planned in _plan_folder(batch.entries, target, namer, renamed):
+                match planned:
+                    case SkippedItem():
+                        skipped.append(planned)
+                    case TreeItem():
+                        items.append(planned)
+                    case _Folder():
+                        folders[planned.node.ref] = planned
+                        planned_folders.append(TreeItem(planned.node, planned.path, planned.relative))
+            for entry in batch.entries:
+                if not entry.is_leaf and entry.ref not in folders:
+                    walk.skip(entry)
+    return TreePlan(items, skipped, renamed, output, rule, namers, incomplete, planned_folders)
 
 
 class TreeProblemKind(enum.Enum):
@@ -194,89 +300,113 @@ class TreeProblem:
                 return f"{text} — pass --force to overwrite {pluralize(existing, 'it', 'them')}" if force_hint else text
 
 
-class _ParentCheck:
-    """Finds a file standing where a folder has to be. An existing folder's own parents are folders
-    too, so a folder already seen to exist ends the search for everything below it."""
+@dataclasses.dataclass(frozen=True, slots=True)
+class ReadyTree:
+    """A plan whose destinations passed ``preflight_tree``.
 
-    def __init__(self, known_directories: frozenset[Path] = frozenset()) -> None:
-        self.directories = set(known_directories)
+    Attributes:
+        plan: The plan that passed.
+        replaceable: Destinations a file has under its own name already, which the
+            run replaces (only under ``Overwrite.REPLACE``).
+    """
 
-    def blocker(self, path: Path, output: Path) -> Path | None:
+    plan: TreePlan
+    replaceable: frozenset[Path] = frozenset()
+
+
+class _DiskCheck:
+    """One look at the disk for a plan: each folder's state and listing, read once."""
+
+    def __init__(self, output: Path, rule: NameRule) -> None:
+        self._output = output
+        self._rule = rule
+        self._directories: set[Path] = set()
+        self._listings: dict[Path, frozenset[str]] = {}
+
+    def parent_blocker(self, path: Path) -> Path | None:
+        """A file standing where a parent folder of ``path`` goes. An existing folder's
+        own parents are folders too, so a folder seen to exist ends the search."""
         for parent in path.parents:
-            if parent == output or parent in self.directories:
+            if parent == self._output or parent in self._directories:
                 return None
             state = destination_state(parent)
             if state == "file":
                 return parent
             if state == "directory":
-                self.directories.add(parent)
+                self._directories.add(parent)
                 return None
         return None
 
-
-@dataclasses.dataclass(frozen=True, slots=True)
-class TreePreflight:
-    """The outcome of ``preflight_tree``.
-
-    Attributes:
-        problem: Why the export cannot start, or ``None`` when it can.
-        preexisting: The destinations that were already on disk, which a run
-            with ``force`` replaces.
-        directories: Folders found to exist, so ``run_tree_export`` need not look again.
-    """
-
-    problem: TreeProblem | None
-    preexisting: frozenset[Path] = frozenset()
-    directories: frozenset[Path] = frozenset()
+    def under_own_name(self, path: Path) -> bool:
+        """Whether what ``path`` finds is there under ``path``'s own name, as the rule
+        tells names apart, rather than one it only answers to (a Windows short name, a
+        case variant where the rule tells case apart)."""
+        folder = path.parent
+        if (names := self._listings.get(folder)) is None:
+            try:
+                names = frozenset(self._rule.fold(name) for name in os.listdir(folder))
+            except OSError:
+                names = frozenset()
+            self._listings[folder] = names
+        return self._rule.fold(path.name) in names
 
 
-def preflight_tree(plan: TreePlan, output: Path, *, force: bool) -> TreePreflight:
-    """Checks every destination of ``plan`` against the disk, before the first write.
+def preflight_tree(plan: TreePlan, *, overwrite: Overwrite) -> ReadyTree | TreeProblem:
+    """Checks every destination of ``plan`` against the disk before anything is written.
 
     A directory where an item goes, or a file where one of its parent folders goes,
-    is a problem even with ``force``, which only replaces files. Otherwise an
-    existing destination is a problem unless ``force`` is set.
+    is a problem whatever ``overwrite`` says. A file already there under an item's own
+    name is a problem under ``Overwrite.REFUSE`` and is replaced under
+    ``Overwrite.REPLACE``; one the destination only answers to is left alone (the
+    item is then written under another name).
 
-    Synchronous, with a few ``stat()`` calls per item: call it through
-    ``asyncio.to_thread`` from a UI that must stay responsive on a large plan.
+    Synchronous, with a few ``stat()`` calls per item and one listing of each folder
+    where something is found: call it through ``asyncio.to_thread``.
     """
-    parents = _ParentCheck()
-    preexisting: set[Path] = set()
+    check = _DiskCheck(plan.output, plan.rule)
+    replaceable: set[Path] = set()
     existing: list[Path] = []
     for item in plan.items:
         state = destination_state(item.path)
-        if state == "directory":
-            return TreePreflight(TreeProblem(TreeProblemKind.DIRECTORY_IN_THE_WAY, item.path))
-        if (blocker := parents.blocker(item.path, output)) is not None:
-            return TreePreflight(TreeProblem(TreeProblemKind.FILE_IN_THE_WAY, item.path, blocker))
-        if state == "file":
-            preexisting.add(item.path)
-            if not force:
+        own = state != "missing" and check.under_own_name(item.path)
+        if state == "directory" and own:
+            return TreeProblem(TreeProblemKind.DIRECTORY_IN_THE_WAY, item.path)
+        if (blocker := check.parent_blocker(item.path)) is not None:
+            return TreeProblem(TreeProblemKind.FILE_IN_THE_WAY, item.path, blocker)
+        if state == "file" and own:
+            if overwrite is Overwrite.REPLACE:
+                replaceable.add(item.path)
+            else:
                 existing.append(item.path)
-    directories = frozenset(parents.directories)
     if existing:
-        problem = TreeProblem(TreeProblemKind.EXISTS, existing[0], existing=len(existing), total=len(plan.items))
-        return TreePreflight(problem, frozenset(preexisting), directories)
-    return TreePreflight(None, frozenset(preexisting), directories)
-
-
-@dataclasses.dataclass(frozen=True, slots=True)
-class IncompleteItem:
-    """An exported item whose content could only be partly resolved, and why
-    (its unit's ``degraded``)."""
-
-    relative: str
-    reason: str
+        return TreeProblem(TreeProblemKind.EXISTS, existing[0], existing=len(existing), total=len(plan.items))
+    return ReadyTree(plan, frozenset(replaceable))
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class TreeExport:
-    """What ``run_tree_export`` did: the items written with their results,
-    everything skipped, and which written items are incomplete."""
+    """What ``run_tree_export`` did.
+
+    Attributes:
+        exported: Items written, as written (under another name, if their own was
+            taken), with their results.
+        skipped: Items skipped, the plan's included.
+        renamed: Items written under another name than their own: the plan's, and
+            those whose names were found taken when written.
+        incomplete: Folders whose listing leaves something out (the plan's), then
+            written items that are incomplete.
+        warnings: Metadata that was not written, files' as they are written, then
+            folders'.
+        fallbacks: Disk images exported whole although only their used blocks were
+            asked for, and why.
+    """
 
     exported: list[tuple[TreeItem, ExportResult]]
     skipped: list[SkippedItem]
+    renamed: list[RenamedItem] = dataclasses.field(default_factory=list)
     incomplete: list[IncompleteItem] = dataclasses.field(default_factory=list)
+    warnings: list[ExportWarning] = dataclasses.field(default_factory=list)
+    fallbacks: list[UnusedFallback] = dataclasses.field(default_factory=list)
 
     @property
     def totals(self) -> ExportResult:
@@ -290,80 +420,192 @@ class TreeExport:
         )
 
 
-def _file_identity(path: Path) -> tuple[int, int] | None:
-    try:
-        stat = os.stat(path)
-    except OSError:
+def _staged_folder(output: Path) -> Path | None:
+    """``<output>.part``, made, when ``output`` and it are both missing: the folder a
+    run writes to and renames once it ends."""
+    part = part_path_for(output)
+    if destination_state(output) != "missing" or destination_state(part) != "missing":
         return None
-    return stat.st_dev, stat.st_ino
+    part.mkdir(parents=True)
+    return part
+
+
+def _renaming(namers: dict[Path, Namer], item: TreeItem) -> RenameTaken:
+    """Names ``item``'s file when its planned name is found taken: the next name its
+    folder's ``Namer`` gives for it, in the folder written to."""
+    namer, own = namers[item.path.parent], item.path.name
+    return lambda taken: taken.with_name(namer.name(own))
+
+
+def _destination(
+    ready: ReadyTree, item: TreeItem, staged: Path | None, keep_partial: bool, rename: RenameTaken
+) -> Destination:
+    """How ``item``'s file is written: inside the staged folder when there is one (made
+    only where the output folder did not exist, so nothing there is replaced), else
+    staged as ``<file>.part``, replacing the file preflight found under its own name."""
+    if staged is not None:
+        return Destination.in_staged_folder(rename=rename, keep_partial=keep_partial)
+    if item.path in ready.replaceable:
+        return Destination.replace(keep_partial=keep_partial)
+    return Destination.new_file(rename=rename, keep_partial=keep_partial)
+
+
+def _hard_link(first: Path, to: Path) -> bool:
+    """Links ``to`` to the file already written at ``first``; ``False`` where the link
+    cannot be made (a name there already, a file system without hard links)."""
+    try:
+        to.parent.mkdir(parents=True, exist_ok=True)
+        os.link(first, to)
+    except OSError:
+        return False
+    return True
+
+
+def _folder_at(folder: TreeItem, plan: TreePlan, staged: Path | None) -> Path | None:
+    """Where ``folder`` was written, when it was: the output folder only when the run
+    made it (``staged``), a folder below it only when something below it was written."""
+    if not folder.relative:
+        return staged
+    path = folder.path if staged is None else staged / folder.path.relative_to(plan.output)
+    return path if path.is_dir() else None
+
+
+def _named(item: TreeItem, name: str) -> TreeItem:
+    """``item`` written under ``name`` in its folder."""
+    parent, slash, _ = item.relative.rpartition("/")
+    return TreeItem(item.node, item.path.with_name(name), f"{parent}{slash}{name}")
 
 
 async def run_tree_export(
     provider: UnitProvider,
-    plan: TreePlan,
-    output: Path,
+    ready: ReadyTree,
+    options: ExportOptions | None = None,
     *,
-    preflight: TreePreflight,
-    sparse: bool = True,
+    disk: DiskReadOptions | None = None,
     keep_partial: bool = False,
-    tuning: ExportTuning | None = None,
     on_item_start: Callable[[int, TreeItem, LocalFileSink], ExportProgressCallback | None] | None = None,
     on_item_done: Callable[[TreeItem, ExportResult], None] | None = None,
 ) -> TreeExport:
-    """Exports ``plan``'s items one at a time, each through its own staged ``LocalFileSink``.
+    """Exports a checked plan's items, one at a time, each opened as ``export_item``
+    opens one (``UnitProvider.open_for_export``); the first failure stops the run and
+    propagates (items already written stay). Metadata never fails it (``ExportWarning``).
 
-    Names differing only in case are one path on a case-insensitive filesystem,
-    which the plan cannot see, so an item whose destination appeared during this
-    run (or is a file this run already wrote) is skipped rather than overwritten.
-    The first failure stops the run and propagates; items already written stay.
+    Where the output folder does not exist yet (nor ``<output>.part``), the whole tree
+    is written to ``<output>.part``, its files under their own names, and renamed to
+    the output folder once every item is written: a run that does not finish leaves
+    ``<output>.part`` with what it wrote (no folder, if it wrote nothing), never an
+    output folder that looks complete. Into a folder that exists, each file is staged
+    as ``<file>.part`` instead.
 
     Args:
-        preflight: What ``preflight_tree`` returned for ``plan``.
-        sparse: Leave ``ZERO``/``HOLE`` ranges unwritten where the sink allows it.
-        keep_partial: Keep an item's ``.part`` file when its export fails or is cancelled.
-        tuning: Each item's ``run_export`` ``tuning``; with ``workers`` each
-            item starts and stops its own pool of worker processes.
-        on_item_start: Called with the item's index in ``plan.items``, the item, and its
-            sink before ``provider.unit()`` opens it, so a caller can say what is in flight
-            while that runs; the item may still turn out to have no content and be skipped.
-            May return this item's ``progress`` callback for ``run_export``.
-        on_item_done: Called after each item is written.
+        provider: The provider the plan's items are from.
+        ready: What ``preflight_tree`` returned for the plan.
+        options: Each item's ``run_export`` options (default ``ExportOptions()``): how
+            its ranges holding no data are written, and its tuning (with ``workers``,
+            each item starts and stops its own pool of worker processes). Its
+            ``progress``, when set, is each item's that ``on_item_start`` gives none.
+            Its ``metadata`` is which parts of each file's and folder's metadata are
+            written.
+        disk: How each disk image is read (default ``DiskReadOptions()``); one whose
+            used blocks cannot be told is exported whole and listed in
+            ``TreeExport.fallbacks``.
+        keep_partial: Keep what a failed or cancelled item wrote, as ``<file>.part``.
+        on_item_start: Called with the item's index in the plan's items, the item, and
+            its sink before the item is opened, so a caller can say what is in flight
+            while that runs; the item may still turn out to have no content and be
+            skipped. May return this item's ``progress`` callback for ``run_export``.
+        on_item_done: Called after each item is written, with the item as written.
 
-    Returns:
-        The items written, the items skipped (the plan's included), and the
-        written items that are incomplete.
+    Raises:
+        ApmRepoError: Opening or reading an item failed.
+        OSError: Writing an item failed, or renaming ``<output>.part`` to the output
+            folder did.
     """
-    exported: list[tuple[TreeItem, ExportResult]] = []
-    skipped = list(plan.skipped)
-    incomplete: list[IncompleteItem] = []
-    written: set[tuple[int, int]] = set()
-    parents = _ParentCheck(preflight.directories)
+    run = _TreeRun(provider, ready, options or ExportOptions(), disk, keep_partial, on_item_start, on_item_done)
+    output = ready.plan.output
+    staged = await asyncio.to_thread(_staged_folder, output)
+    if staged is None:
+        return await run.write(staged)
+    try:
+        done = await run.write(staged)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            staged.rmdir()  # only when it holds nothing
+        raise
+    await asyncio.to_thread(os.rename, staged, output)
+    return done
 
-    def path_taken(path: Path) -> bool:
-        state = destination_state(path)
-        taken = state == "directory" or (
-            state != "missing" and (path not in preflight.preexisting or _file_identity(path) in written)
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _TreeRun:
+    """One ``run_tree_export``: what it was asked."""
+
+    provider: UnitProvider
+    ready: ReadyTree
+    options: ExportOptions
+    disk: DiskReadOptions | None
+    keep_partial: bool
+    on_item_start: Callable[[int, TreeItem, LocalFileSink], ExportProgressCallback | None] | None
+    on_item_done: Callable[[TreeItem, ExportResult], None] | None
+
+    async def write(self, staged: Path | None) -> TreeExport:
+        """Writes the plan's items, below ``staged`` (``<output>.part``) when given, then
+        its folders' metadata."""
+        plan = self.ready.plan
+        namers = {folder: namer.copy() for folder, namer in plan.namers.items()}
+        done = TreeExport([], list(plan.skipped), list(plan.renamed), list(plan.incomplete))
+        # Where each file is written that its provider says other items are the same file as.
+        links: dict[Hashable, Path] = {}
+        warnings = ExportWarnings()
+        for index, item in enumerate(plan.items):
+            to = item.path if staged is None else staged / item.path.relative_to(plan.output)
+            sink = LocalFileSink(to, _destination(self.ready, item, staged, self.keep_partial, _renaming(namers, item)))
+            progress = self.on_item_start(index, item, sink) if self.on_item_start is not None else None
+            key = self.provider.link_key(item.node)
+            first = links.get(key) if key is not None else None
+            if first is not None and await asyncio.to_thread(_hard_link, first, to):
+                linked = ExportResult(bytes_written=0, logical_size=item.node.size or 0, holes=0, zeros=0)
+                done.exported.append((item, linked))
+                if self.on_item_done is not None:
+                    self.on_item_done(item, linked)
+                continue
+            try:
+                opened = await self.provider.open_for_export(item.node, self.disk)
+            except NotRestorableError:
+                done.skipped.append(SkippedItem(item.relative, _NO_CONTENT))
+                continue
+            options = self.options if progress is None else dataclasses.replace(self.options, progress=progress)
+            result = await run_export(opened.unit.content, sink, options)
+            written = item if sink.destination.name == to.name else _named(item, sink.destination.name)
+            if written is not item:
+                done.renamed.append(RenamedItem(item.relative, written.relative))
+            done.exported.append((written, result))
+            if key is not None:
+                links.setdefault(key, sink.destination)
+            if opened.fallback is not None:
+                done.fallbacks.append(UnusedFallback(written.relative, opened.fallback))
+            await restore_metadata(
+                self.provider, item.node, sink.destination, self.options.metadata, written.relative, warnings
+            )
+            if opened.unit.incomplete is not None:
+                done.incomplete.append(IncompleteItem(written.relative, opened.unit.incomplete))
+            if self.on_item_done is not None:
+                self.on_item_done(written, result)
+        if self.provider.restores_metadata and self.options.metadata:
+            await self._folders_metadata(staged, warnings)
+        done.warnings.extend(warnings.warnings())
+        return done
+
+    async def _folders_metadata(self, staged: Path | None, warnings: ExportWarnings) -> None:
+        """Each written folder's metadata, written where the folder was, the plan's
+        folders taken in reverse: the plan lists each folder before the folders below it,
+        so each comes after everything below it is written."""
+        plan = self.ready.plan
+        written = await asyncio.to_thread(
+            lambda: [(folder, _folder_at(folder, plan, staged)) for folder in reversed(plan.folders)]
         )
-        return taken or parents.blocker(path, output) is not None
-
-    for index, item in enumerate(plan.items):
-        # Off the loop: a destination on a stalled network mount blocks its stat calls.
-        if await asyncio.to_thread(path_taken, item.path):
-            skipped.append(SkippedItem(item.relative, SkipReason.PATH_TAKEN))
-            continue
-        sink = LocalFileSink(item.path, staged=True, keep_partial=keep_partial)
-        progress = on_item_start(index, item, sink) if on_item_start is not None else None
-        try:
-            unit = await provider.unit(item.node)
-        except NotRestorableError:
-            skipped.append(SkippedItem(item.relative, SkipReason.NO_CONTENT))
-            continue
-        result = await run_export(unit.content, sink, sparse=sparse, progress=progress, tuning=tuning)
-        if (identity := await asyncio.to_thread(_file_identity, item.path)) is not None:
-            written.add(identity)
-        exported.append((item, result))
-        if unit.degraded is not None:
-            incomplete.append(IncompleteItem(item.relative, unit.degraded))
-        if on_item_done is not None:
-            on_item_done(item, result)
-    return TreeExport(exported, skipped, incomplete)
+        for folder, path in written:
+            if path is not None:
+                await restore_metadata(
+                    self.provider, folder.node, path, self.options.metadata, folder.relative, warnings
+                )

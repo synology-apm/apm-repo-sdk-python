@@ -22,6 +22,7 @@ from support.recording.fixture_store import (
     write_fixture_text,
 )
 from support.store_fakes import CloseCountingStore, FailingStore
+from synology_apm_repo.sdk import Admit
 from synology_apm_repo.sdk.errors import NotFoundError, StorageBackendError
 from synology_apm_repo.sdk.storage.base import Entry, ObjectStore
 from synology_apm_repo.sdk.storage.local import LocalFsStore
@@ -42,7 +43,7 @@ async def test_recording_passes_through_to_backing(backing: LocalFsStore) -> Non
     assert await rec.size("a.txt") == 10
     assert await rec.exists("a.txt") is True
     assert await rec.exists("nope") is False
-    assert await rec.listdir("") == [Entry("a.txt", 10), Entry("sub", None)]
+    assert await rec.listdir("") == [Entry("a.txt", 10), Entry("sub", None, is_dir=True)]
 
 
 async def test_recording_close_forwards_to_the_backing_store() -> None:
@@ -70,7 +71,7 @@ async def test_dump_and_replay_round_trip(backing: LocalFsStore) -> None:
     assert await replay.size("a.txt") == 10
     assert await replay.exists("a.txt") is True
     assert await replay.exists("nope") is False
-    assert await replay.listdir("") == [Entry("a.txt", 10), Entry("sub", None)]
+    assert await replay.listdir("") == [Entry("a.txt", 10), Entry("sub", None, is_dir=True)]
 
 
 async def test_replay_raises_for_unrecorded_read(backing: LocalFsStore) -> None:
@@ -82,16 +83,75 @@ async def test_replay_raises_for_unrecorded_read(backing: LocalFsStore) -> None:
         await replay.read("sub/b.txt")  # never recorded
 
 
-async def test_replay_raises_for_unrecorded_read_with_different_offset(backing: LocalFsStore) -> None:
-    # a fixture covering read("a.txt", 0, None) does not automatically
-    # cover read("a.txt", 3, 4) — every distinct call must be recorded.
+async def test_replay_answers_a_read_inside_a_recorded_one(backing: LocalFsStore) -> None:
     rec = RecordingStore(backing)
     await rec.read("a.txt")
     replay = ReplayStore(rec.dump())
 
-    assert await replay.read("a.txt") == b"0123456789"
+    assert await replay.read("a.txt", offset=3, length=4) == await backing.read("a.txt", offset=3, length=4)
+    assert replay.misses == []
+
+
+async def test_replay_answers_a_read_that_recorded_reads_cover_together(backing: LocalFsStore) -> None:
+    # A bucket batch reads a run whole or without the chunks another batch
+    # cached first, depending on which got there first.
+    rec = RecordingStore(backing)
+    await rec.read("a.txt", offset=0, length=4)
+    await rec.read("a.txt", offset=3, length=5)
+    replay = ReplayStore(rec.dump())
+
+    assert await replay.read("a.txt", offset=2, length=6) == b"234567"
+    assert await replay.read("a.txt", offset=1, length=2) == b"12"
+
+
+@pytest.mark.parametrize(
+    ("offset", "length"),
+    [(2, 6), (0, 9), (6, 1)],
+    ids=["across the gap", "past the recorded bytes", "inside the gap"],
+)
+async def test_replay_raises_for_a_read_of_bytes_never_recorded(
+    backing: LocalFsStore, offset: int, length: int
+) -> None:
+    rec = RecordingStore(backing)
+    await rec.read("a.txt", offset=0, length=4)
+    await rec.read("a.txt", offset=7, length=1)
+    replay = ReplayStore(rec.dump())
+
     with pytest.raises(UnrecordedCallError, match="no recorded"):
-        await replay.read("a.txt", offset=3, length=4)
+        await replay.read("a.txt", offset=offset, length=length)
+    assert len(replay.misses) == 1
+
+
+async def test_replay_ends_a_covered_read_where_a_recorded_read_found_the_end(backing: LocalFsStore) -> None:
+    rec = RecordingStore(backing)
+    await rec.read("a.txt", offset=4, length=20)  # short: the object ends at 10
+    replay = ReplayStore(rec.dump())
+
+    assert await replay.read("a.txt", offset=8, length=5) == await backing.read("a.txt", offset=8, length=5)
+    assert await replay.read("a.txt", offset=6) == await backing.read("a.txt", offset=6)
+    # At or past the end, nothing: as the store answers.
+    for offset in (10, 12):
+        assert await replay.read("a.txt", offset=offset, length=3) == await backing.read(
+            "a.txt", offset=offset, length=3
+        )
+        assert await replay.read("a.txt", offset=offset) == b""
+    with pytest.raises(UnrecordedCallError):
+        await replay.read("a.txt", offset=2, length=4)
+
+
+async def test_an_empty_read_past_the_end_does_not_move_it(backing: LocalFsStore) -> None:
+    rec = RecordingStore(backing)
+    await rec.read("a.txt")
+    await rec.read("a.txt", offset=1000, length=10)
+    (backing.root / "empty").write_bytes(b"")
+    await rec.read("empty")
+    replay = ReplayStore(rec.dump())
+
+    assert await replay.read("a.txt") == b"0123456789"
+    assert await replay.read("a.txt", offset=2) == b"23456789", "a read not recorded as made ends at 10"
+    assert await replay.read("a.txt", offset=1000, length=10) == b""
+    assert await replay.read("empty") == b""
+    assert await replay.read("empty", offset=0, length=4) == b""
 
 
 async def test_replay_raises_for_unrecorded_exists_rather_than_defaulting_false(backing: LocalFsStore) -> None:
@@ -240,7 +300,7 @@ async def test_recording_records_a_not_found_read_as_a_miss_not_a_read(backing: 
 class _UnsizedListingStore:
     """An ``ObjectStore`` whose listing reports no size for any entry."""
 
-    async def read(self, path: str, offset: int = 0, length: int | None = None) -> bytes:
+    async def read(self, path: str, offset: int = 0, length: int | None = None, *, admit: Admit = Admit.CACHE) -> bytes:
         raise NotImplementedError
 
     async def size(self, path: str) -> int:
@@ -253,7 +313,7 @@ class _UnsizedListingStore:
         pass
 
     async def listdir(self, path: str) -> list[Entry]:
-        return [Entry("x", None), Entry("y", None)]
+        return [Entry("x", None, is_dir=True), Entry("y", None, is_dir=True)]
 
 
 async def test_recording_a_listing_round_trips_through_the_existing_fixture_sections(
@@ -261,7 +321,7 @@ async def test_recording_a_listing_round_trips_through_the_existing_fixture_sect
 ) -> None:
     rec = RecordingStore(backing)
     assert await rec.listdir("sub") == [Entry("b.txt", 11)]
-    assert await rec.listdir("") == [Entry("a.txt", 10), Entry("sub", None)]
+    assert await rec.listdir("") == [Entry("a.txt", 10), Entry("sub", None, is_dir=True)]
 
     payload = json.loads(rec.dump())
     assert payload["listdirs"] == {"sub": ["b.txt"], "": ["a.txt", "sub"]}
@@ -269,21 +329,23 @@ async def test_recording_a_listing_round_trips_through_the_existing_fixture_sect
 
     replay = ReplayStore(rec.dump())
     assert await replay.listdir("sub") == [Entry("b.txt", 11)]
-    assert await replay.listdir("") == [Entry("a.txt", 10), Entry("sub", None)]
+    assert await replay.listdir("") == [Entry("a.txt", 10), Entry("sub", None, is_dir=True)]
     assert await replay.size("sub/b.txt") == 11  # a size recorded from a listing also answers size()
 
 
 async def test_recording_a_listing_without_sizes_records_names_and_no_sizes() -> None:
     rec = RecordingStore(_UnsizedListingStore())
-    assert await rec.listdir("d") == [Entry("x", None), Entry("y", None)]
+    assert await rec.listdir("d") == [Entry("x", None, is_dir=True), Entry("y", None, is_dir=True)]
 
     payload = json.loads(rec.dump())
     assert payload["listdirs"] == {"d": ["x", "y"]}
     assert payload["sizes"] == {}
-    assert await ReplayStore(rec.dump()).listdir("d") == [Entry("x", None), Entry("y", None)]
+    assert await ReplayStore(rec.dump()).listdir("d") == [Entry("x", None, is_dir=True), Entry("y", None, is_dir=True)]
 
 
-async def test_replay_reports_a_size_only_where_one_was_recorded_and_sorts_by_name(backing: LocalFsStore) -> None:
+async def test_replay_reports_a_size_only_where_one_was_recorded_else_a_directory_sorted_by_name(
+    backing: LocalFsStore,
+) -> None:
     rec = RecordingStore(backing)
     await rec.listdir("sub")
     payload = json.loads(rec.dump())
@@ -292,7 +354,11 @@ async def test_replay_reports_a_size_only_where_one_was_recorded_and_sorts_by_na
 
     replay = ReplayStore(json.dumps(payload))
 
-    assert await replay.listdir("sub") == [Entry("b.txt", 11), Entry("c.txt", None), Entry("nested", None)]
+    assert await replay.listdir("sub") == [
+        Entry("b.txt", 11),
+        Entry("c.txt", None, is_dir=True),
+        Entry("nested", None, is_dir=True),
+    ]
 
 
 async def test_replays_from_one_fixture_file_keep_separate_misses(backing: LocalFsStore, tmp_path: Path) -> None:

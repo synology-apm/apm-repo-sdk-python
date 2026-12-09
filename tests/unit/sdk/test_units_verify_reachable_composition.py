@@ -22,11 +22,12 @@ from support.repo_builders import (
     write_repo_info,
 )
 from support.store_fakes import WrappingStore
+from synology_apm_repo.sdk import Admit
 from synology_apm_repo.sdk.cachemanager import DEFAULT_LIMITS
 from synology_apm_repo.sdk.dedup import verify_walk as verify_walk_module
-from synology_apm_repo.sdk.dedup.composition_reader import CompositionRecord
+from synology_apm_repo.sdk.dedup.dedup_file import DedupFile
 from synology_apm_repo.sdk.dedup.repository import DedupRepo
-from synology_apm_repo.sdk.errors import DataCorruptError, NotFoundError
+from synology_apm_repo.sdk.errors import DataCorruptError, FormatError, NotFoundError
 from synology_apm_repo.sdk.findings import Stage, Symptom, VerifyLevel
 from synology_apm_repo.sdk.format.composition import RecordHead
 from synology_apm_repo.sdk.format.const import REDUNDANCY_COVERAGE_COMPOSITION
@@ -199,14 +200,13 @@ class TestCompositionStageFindings:
     async def test_cache_miss_record_fetch_failure_is_a_finding_not_a_crash(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """A failure in ``extent.dedup_file.cached_record()``, called ahead
+        """A failure in ``extent.dedup_file.record()``, called ahead
         of ``iter_bucket_keys``, is a ``Finding`` too."""
-        from synology_apm_repo.sdk.dedup.dedup_file import DedupFile
 
         async def failing_get_record(self: DedupFile, *, record_head: RecordHead | None = None) -> None:
             raise NotFoundError("synthetic record-fetch failure", ref="synthetic")
 
-        monkeypatch.setattr(DedupFile, "cached_record", failing_get_record)
+        monkeypatch.setattr(DedupFile, "record", failing_get_record)
 
         dedup_img_path = write_fs_workload(
             tmp_path,
@@ -291,14 +291,14 @@ class TestCompositionStageFindings:
 
 
 class TestMapCrcRepairPropagation:
-    """``check_map_and_attr_crc``'s repair is in-memory only; the repaired
-    array must be seeded into the shared ``CompositionRecord``
-    (``seed_pages_from_array``) so every extent's ``iter_bucket_keys`` walk
-    reads the fixed entries, not the corrupted on-disk ones.
+    """``check_map_and_attr_crc``'s repair is in-memory only; every extent's
+    ``iter_bucket_keys`` walk goes through a ``CompositionRecord`` over
+    the repaired array, so it reads the fixed entries, not the corrupted
+    on-disk ones.
 
     Each test corrupts byte 13 of an all-zero ``ChunkAddress`` (inside its
     ``bucket_id`` bits), which decodes to ``bucket_id=255`` without raising:
-    an unseeded walk would claim that nonexistent bucket and report it
+    a walk of the stored record would claim that nonexistent bucket and report it
     ``DATA_MISSING``."""
 
     async def test_both_versions_sharing_the_repaired_record_use_the_fixed_bytes(self, tmp_path: Path) -> None:
@@ -360,8 +360,8 @@ class TestMapCrcRepairPropagation:
 
     async def test_repair_propagation_survives_a_fully_evicted_composition_record_cache(self, tmp_path: Path) -> None:
         """The sibling test with ``composition_records=0``, so version B's
-        visit is a cold refetch of the record: it is still reseeded from
-        ``_record_checks``' ``repaired_map_array``, and the check (with its
+        visit is a cold refetch of the record: it is still walked repaired
+        from ``_record_checks``' ``repaired`` file, and the check (with its
         ``REPAIRED_VIA_PARITY`` finding) still runs once."""
         plaintexts = [bytes([1]) * 4096]
         good_entry = mapping_record(0, 0, 0, map_num=1)
@@ -415,13 +415,13 @@ class TestMapCrcRepairPropagation:
         repaired_findings = [f for f in findings if f.symptom is Symptom.REPAIRED_VIA_PARITY]
         assert len(repaired_findings) == 1  # still memoized once, even though every cache access was a miss
         bucket_findings = [f for f in findings if f.stage is Stage.BUCKET]
-        assert bucket_findings == []  # version B's cold-refetched record was still correctly reseeded
+        assert bucket_findings == []  # version B's cold-refetched record was still walked repaired
 
-    async def test_seeding_overrides_a_page_pcps_open_disk_already_prewarmed(self, tmp_path: Path) -> None:
+    async def test_the_repair_overrides_a_page_pcps_open_disk_already_cached(self, tmp_path: Path) -> None:
         """``PcpsDiskTree.open_disk()`` calls ``CompositionRecord.extent()``,
         caching the first/last page off disk before ``claim_extent``'s repair.
-        For this single-page record, ``seed_pages_from_array`` must replace
-        that already-settled page, not keep the pre-repair one."""
+        For this single-page record, the repaired walk must read the
+        repaired page, not that pre-repair one."""
         plaintexts = [bytes([1]) * 4096]
         src_file_path = "PC-uid/ActiveBackup_2026-01-01/disk0.img"
         good_entry = mapping_record(0, 0, 0, map_num=1)
@@ -460,16 +460,16 @@ class TestMapCrcRepairPropagation:
         assert any(f.symptom is Symptom.REPAIRED_VIA_PARITY for f in findings)
         assert [f for f in findings if f.stage is Stage.BUCKET] == []  # not the phantom bucket_id=255
 
-    async def test_seed_pages_from_array_failure_is_its_own_finding(
+    async def test_a_repaired_array_the_record_refuses_is_its_own_finding(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """``seed_pages_from_array``'s length-mismatch ``ValueError`` is a
+        """A repaired array its file refuses (``FormatError``) is a
         ``Symptom.CORRUPTION`` finding."""
 
-        async def failing_seed(self: CompositionRecord, array_raw: bytes) -> None:
-            raise ValueError("synthetic reseed failure")
+        def failing_repair(*_args: object, **_kwargs: object) -> DedupFile:
+            raise FormatError("synthetic repair failure")
 
-        monkeypatch.setattr(CompositionRecord, "seed_pages_from_array", failing_seed)
+        monkeypatch.setattr(DedupFile, "with_repaired_map", failing_repair)
 
         plaintexts = [bytes([1]) * 4096]
         good_entry = mapping_record(0, 0, 0, map_num=1)
@@ -505,10 +505,10 @@ class TestMapCrcRepairPropagation:
         finally:
             await repo.close()
 
-        reseed_findings = [f for f in findings if "synthetic reseed failure" in f.detail]
-        assert len(reseed_findings) == 1
-        assert reseed_findings[0].symptom is Symptom.CORRUPTION
-        assert reseed_findings[0].stage is Stage.COMPOSITION
+        repair_findings = [f for f in findings if "synthetic repair failure" in f.detail]
+        assert len(repair_findings) == 1
+        assert repair_findings[0].symptom is Symptom.CORRUPTION
+        assert repair_findings[0].stage is Stage.COMPOSITION
 
     async def test_unrelated_valueerror_from_chunk_walk_is_not_absorbed(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -556,9 +556,9 @@ class _RangeRecordingStore(WrappingStore):
         super().__init__(backing)
         self.reads: list[tuple[str, int, int | None]] = []
 
-    async def read(self, path: str, offset: int = 0, length: int | None = None) -> bytes:
+    async def read(self, path: str, offset: int = 0, length: int | None = None, *, admit: Admit = Admit.CACHE) -> bytes:
         self.reads.append((path, offset, length))
-        return await super().read(path, offset, length)
+        return await super().read(path, offset, length, admit=admit)
 
 
 class TestCompositionReadOnce:

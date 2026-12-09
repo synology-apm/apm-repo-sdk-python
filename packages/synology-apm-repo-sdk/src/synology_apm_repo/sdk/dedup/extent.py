@@ -1,12 +1,14 @@
-"""The plain value types a ``DedupFile`` hands out: its extents and an export's
-result. A leaf module (no imports from the rest of ``dedup/``), so ``chunk_walk``
-and ``export_scheduler`` can use them without importing ``dedup_file``, which
-imports both."""
+"""The plain value types a ``DedupFile`` hands out: its extents, an export's
+result and the byte spans an export masks with. A leaf module (no imports from
+the rest of ``dedup/``), so ``chunk_walk`` and ``export_scheduler`` can use them
+without importing ``dedup_file``, which imports both."""
 
 from __future__ import annotations
 
+import bisect
 import dataclasses
 import enum
+from collections.abc import Sequence
 from typing import Literal
 
 from ..format.addressing import ChunkAddress
@@ -66,8 +68,9 @@ class ExportResult:
     Attributes:
         bytes_written: Real ``DATA`` bytes written, excluding any zero-fill.
         logical_size: The exported file's full logical size.
-        holes: Total bytes of ``HOLE`` regions in the range.
-        zeros: Total bytes of ``ZERO`` regions in the range.
+        holes: Total bytes of the range holding no data: ``HOLE`` regions,
+            or what the content's ``data_ranges`` leaves out.
+        zeros: Total bytes of ``ZERO`` regions (recorded zero data) in the range.
         sink_wait_seconds: Seconds a segmented export waited for its sink to
             accept the next segment; ``0.0`` for any other sink.
     """
@@ -77,3 +80,33 @@ class ExportResult:
     holes: int
     zeros: int
     sink_wait_seconds: float = 0.0
+
+
+type Spans = Sequence[tuple[int, int]]
+"""``[a, b)`` byte spans, ascending and disjoint."""
+
+
+def spans_within(spans: Spans, start: int, end: int) -> list[tuple[int, int]]:
+    """The parts of ``spans`` inside ``[start, end)``."""
+    out: list[tuple[int, int]] = []
+    for a, b in spans[bisect.bisect_right([b for _, b in spans], start) :]:
+        if a >= end:
+            break
+        if (lo := max(a, start)) < (hi := min(b, end)):
+            out.append((lo, hi))
+    return out
+
+
+def intersect_spans(left: Spans, right: Spans) -> list[tuple[int, int]]:
+    """The parts of ``left`` that ``right`` covers too."""
+    out: list[tuple[int, int]] = []
+    i = j = 0
+    while i < len(left) and j < len(right):
+        lo, hi = max(left[i][0], right[j][0]), min(left[i][1], right[j][1])
+        if lo < hi:
+            out.append((lo, hi))
+        if left[i][1] < right[j][1]:
+            i += 1
+        else:
+            j += 1
+    return out

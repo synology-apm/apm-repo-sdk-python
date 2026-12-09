@@ -5,6 +5,7 @@ counterpart)."""
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from pathlib import Path
 
@@ -17,9 +18,14 @@ from support.repo_builders import (
     write_vault_link_key,
     write_workload_config,
 )
+from support.store_fakes import WrappingStore
+from synology_apm_repo.sdk import Admit
 from synology_apm_repo.sdk.catalog.connection import connections
+from synology_apm_repo.sdk.catalog.version import version_count
+from synology_apm_repo.sdk.catalog.workload import workloads
 from synology_apm_repo.sdk.dedup.repository import DedupRepo
 from synology_apm_repo.sdk.identifiers import ConnectionConfigId
+from synology_apm_repo.sdk.storage.base import ObjectStore
 from synology_apm_repo.sdk.storage.layout import RepoKind, RepoLayout
 from synology_apm_repo.sdk.storage.local import LocalFsStore
 from unit.sdk.catalog_fakes import write_catalog_repo
@@ -39,7 +45,37 @@ async def repo(repo_root: Path) -> AsyncIterator[DedupRepo]:
         yield opened
 
 
+class _DbReadsInFlight(WrappingStore):
+    """Counts the ``db/`` files read at once, most at any moment, and which were read."""
+
+    def __init__(self, backing: ObjectStore) -> None:
+        super().__init__(backing)
+        self.in_flight = 0
+        self.most = 0
+        self.read_names: set[str] = set()
+
+    async def read(self, path: str, offset: int = 0, length: int | None = None, *, admit: Admit = Admit.CACHE) -> bytes:
+        if not path.startswith("db/"):
+            return await super().read(path, offset, length, admit=admit)
+        self.read_names.add(path.removeprefix("db/"))
+        self.in_flight += 1
+        self.most = max(self.most, self.in_flight)
+        try:
+            await asyncio.sleep(0)
+            return await super().read(path, offset, length, admit=admit)
+        finally:
+            self.in_flight -= 1
+
+
 class TestConnections:
+    async def test_only_its_own_tables_are_read_and_together(self, repo_root: Path) -> None:
+        # Not a LocalFsStore, so each table is read through the store.
+        store = _DbReadsInFlight(LocalFsStore(repo_root))
+        async with await DedupRepo.open(store, RepoLayout(kind=RepoKind.VAULT, repo_root="")) as repo:
+            assert len(await connections(repo)) == 2
+        assert store.read_names == {"connection_config", "vault_link_key"}
+        assert store.most == 2
+
     async def test_returns_both_connections_with_display_names(self, repo: DedupRepo) -> None:
         conns = await connections(repo)
         by_id = {c.connection_config_id: c for c in conns}
@@ -58,13 +94,10 @@ class TestConnections:
             by_id = {c.connection_config_id: c for c in await connections(repo)}
         assert by_id[ConnectionConfigId(2)].display_name == "Test_Workload_01"
 
-    async def test_workload_and_version_counts(self, repo: DedupRepo) -> None:
-        conns = await connections(repo)
-        by_id = {c.connection_config_id: c for c in conns}
-        assert by_id[ConnectionConfigId(1)].workload_count == 2  # VM + FS
-        assert by_id[ConnectionConfigId(1)].version_count == 2
-        assert by_id[ConnectionConfigId(2)].workload_count == 3  # mail + site + group
-        assert by_id[ConnectionConfigId(2)].version_count == 3  # deleted versions are counted, not filtered out
+    async def test_version_count_counts_every_row_of_the_connection(self, repo: DedupRepo) -> None:
+        assert await version_count(repo, ConnectionConfigId(1)) == 2
+        assert await version_count(repo, ConnectionConfigId(2)) == 3  # deleted versions are counted, not filtered out
+        assert await version_count(repo, ConnectionConfigId(9)) == 0
 
     async def test_sorted_by_display_name(self, repo: DedupRepo) -> None:
         conns = await connections(repo)
@@ -72,11 +105,10 @@ class TestConnections:
         # connection_config_id order (2 registered after 1).
         assert [c.display_name for c in conns] == ["Test-Workload-01", "Test-Workload-02"]
 
-    async def test_namespaces_aggregated_and_deduplicated(self, repo: DedupRepo) -> None:
-        conns = await connections(repo)
-        by_id = {c.connection_config_id: c for c in conns}
-        assert by_id[ConnectionConfigId(1)].namespaces == ("ns-a",)
-        assert by_id[ConnectionConfigId(2)].namespaces == ("ns-b",)
+    async def test_a_workloads_namespace_is_its_specs(self, repo: DedupRepo) -> None:
+        by_id = {c.connection_config_id: c for c in await connections(repo)}
+        assert {w.namespace for w in await workloads(repo, by_id[ConnectionConfigId(1)])} == {"ns-a"}
+        assert {w.namespace for w in await workloads(repo, by_id[ConnectionConfigId(2)])} == {"ns-b"}
 
     async def test_unlinked_connection_id_degrades_to_raw_value(self, tmp_path: Path) -> None:
         write_repo_info(tmp_path / "repo_info")

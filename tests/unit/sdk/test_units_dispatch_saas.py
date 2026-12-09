@@ -322,7 +322,7 @@ class TestSaasProviderForUserExchangeMultipleMatches:
             await saas_provider_for(repo, _workload("USER_EXCHANGE"), _version(), saas_streams) as provider,
         ):
             assert isinstance(provider, CompositeSaasProvider)
-            groups = await provider.children(provider.root())
+            groups = (await provider.children(provider.root())).nodes
             assert {g.name for g in groups} == {"Mail", "Calendars"}
 
     async def test_sibling_candidates_load_the_index_object_db_once_and_close_it_with_the_last(
@@ -419,12 +419,12 @@ class TestSaasProviderForUserExchangeMultipleMatches:
             await saas_provider_for(repo, _workload("USER_EXCHANGE"), _version(), saas_streams) as provider,
         ):
             assert isinstance(provider, CompositeSaasProvider)
-            [calendar_group] = [g for g in await provider.children(provider.root()) if g.name == "Calendars"]
+            [calendar_group] = [g for g in (await provider.children(provider.root())).nodes if g.name == "Calendars"]
             # With no calendar_type column, the calendar lands under the
             # sole "My Calendars" category.
-            [my_calendars] = await provider.children(calendar_group)
-            [calendar] = await provider.children(my_calendars)
-            [event] = await provider.children(calendar)
+            [my_calendars] = (await provider.children(calendar_group)).nodes
+            [calendar] = (await provider.children(my_calendars)).nodes
+            [event] = (await provider.children(calendar)).nodes
             unit = await provider.unit(event)
             data = await unit.content.read()
             assert b"Meeting" in data
@@ -486,9 +486,9 @@ class TestSaasProviderForUserExchangeMultipleMatches:
             await saas_provider_for(repo, _workload("USER_EXCHANGE"), _version(), saas_streams) as provider,
         ):
             assert isinstance(provider, CompositeSaasProvider)
-            [mail_group] = [g for g in await provider.children(provider.root()) if g.name == "Mail"]
+            [mail_group] = [g for g in (await provider.children(provider.root())).nodes if g.name == "Mail"]
             phantom = dataclasses.replace(mail_group, handle=_Tagged("no-such-tag", ("x",)))
-            assert await provider.children(phantom) == []
+            assert (await provider.children(phantom)).nodes == []
 
 
 class TestSaasProviderForSingleCandidateSubTypes:

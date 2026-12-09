@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from abc import ABC, abstractmethod
+from typing import Protocol, final
+
 import pytest
 
 from support.fakes import faithful_to, fidelity_problems
@@ -128,3 +131,47 @@ def test_a_fakes_own_init_subclass_still_runs() -> None:
         pass
 
     assert seen == ["Child"]
+
+
+class _Abstract(ABC):
+    @abstractmethod
+    async def fetch(self, key: str) -> str: ...
+
+    @final
+    async def entry(self, key: str) -> str:
+        return await self.fetch(key)
+
+
+class _Shape(Protocol):
+    async def lookup(self, key: str) -> str | None: ...
+
+
+def test_a_fake_of_a_class_with_a_final_method_must_subclass_it() -> None:
+    with pytest.raises(TypeError, match=r"Fake does not subclass _Abstract"):
+
+        @faithful_to(_Abstract)
+        class Fake:
+            async def fetch(self, key: str) -> str:
+                return key
+
+
+def test_a_fake_of_a_protocol_need_not_subclass_it() -> None:
+    @faithful_to(_Abstract, _Shape)
+    class Fake(_Abstract):
+        async def fetch(self, key: str) -> str:
+            return key
+
+        async def lookup(self, key: str) -> str | None:
+            return None
+
+
+def test_a_fake_may_not_redefine_a_final_method() -> None:
+    namespace: dict[str, object] = {"faithful_to": faithful_to, "_Abstract": _Abstract}
+    source = (
+        "@faithful_to(_Abstract)\n"
+        "class Fake(_Abstract):\n"
+        "    async def fetch(self, key): return key\n"
+        "    async def entry(self, key): return key\n"
+    )
+    with pytest.raises(TypeError, match=r"Fake\.entry\(\) overrides the final _Abstract\.entry\(\)"):
+        exec(source, namespace)

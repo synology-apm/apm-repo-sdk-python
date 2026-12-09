@@ -16,6 +16,7 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from ..._util.jsonparse import try_parse_json_object
+from ...asynccache import Admit
 from ...storage.table import Column, Table
 from ...units.provider_kit import mtime_from_raw
 from ..base import ItemColumns, UnitKind
@@ -153,7 +154,7 @@ async def _build_tree(provider: _Provider) -> tuple[CategorizedGroupTree, None]:
     return CategorizedGroupTree(inner, categories=calendar_categories, labels=_CATEGORY_LABELS), None
 
 
-def _export_name(provider: _Provider, row: Row) -> str:
+def _file_name(provider: _Provider, row: Row) -> str:
     del provider  # the name comes from the row alone
     return f"{_event_display_name(row)}.ics"
 
@@ -162,8 +163,8 @@ async def _content(provider: _Provider, row: Row, key: Key) -> LazyArtifact:
     meta_object_id = str(row["meta_object_id"])
     event_id = str(row["event_id"])
 
-    async def _build() -> bytes:
-        return build_ics(await provider.read_object(_EVENT_TABLE, meta_object_id), event_id)
+    async def _build(admit: Admit) -> bytes:
+        return build_ics(await provider.read_object(_EVENT_TABLE, meta_object_id, admit=admit), event_id)
 
     return LazyArtifact(_build)
 
@@ -175,7 +176,7 @@ CALENDAR_CONFIG = SaasWorkloadConfig(
     tables=(_CALENDAR_TABLE, _EVENT_TABLE),
     tree_factory=_build_tree,
     content=_content,
-    leaf_export_name=_export_name,
+    leaf_file_name=_file_name,
     group_extras=_group_extras,
     leaf_extras=_event_extras,
     # The group_* names are GROUP_EXCHANGE's.

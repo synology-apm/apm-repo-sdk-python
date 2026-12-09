@@ -123,9 +123,9 @@ def test_help_screen_orders_equal_length_keys_deterministically() -> None:
     # Equal-length keys must tiebreak alphabetically, not on set iteration
     # order (randomized per process by PYTHONHASHSEED).
     active_bindings = {
-        "plus": ActiveBinding(App(), Binding("plus", "load_more", "Load more", key_display="+"), True, ""),
+        "plus": ActiveBinding(App(), Binding("plus", "page_forward", "Page +", key_display="+"), True, ""),
         "equals_sign": ActiveBinding(
-            App(), Binding("equals_sign", "load_more", "Load more", key_display="="), True, ""
+            App(), Binding("equals_sign", "page_forward", "Page +", key_display="="), True, ""
         ),
     }
     text = HelpScreen(active_bindings)._body_text()

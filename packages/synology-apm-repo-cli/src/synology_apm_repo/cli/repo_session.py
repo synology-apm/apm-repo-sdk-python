@@ -9,21 +9,25 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 from collections.abc import AsyncIterator, Callable
+from pathlib import Path
 
 import typer
 
+from synology_apm_repo.cli.consoles import err_console
 from synology_apm_repo.cli.errors import fail_from_apm_error, require_one_of
 from synology_apm_repo.cli.progress_render import build_progress_meter, finish_live_progress
 from synology_apm_repo.cli.state import CliState
 from synology_apm_repo.cli.trace_render import build_trace_callback
 from synology_apm_repo.sdk import (
     ApmRepoError,
+    DiskCache,
     InvalidArgumentError,
     NotFoundError,
     ObjectStore,
     Repository,
     Session,
     TraceEvent,
+    default_disk_cache_dir,
 )
 from synology_apm_repo.sdk.presentation import ProgressCallback
 from synology_apm_repo.sdk.profiles import store_from_profile
@@ -31,27 +35,38 @@ from synology_apm_repo.sdk.profiles import store_from_profile
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class CliSession:
-    """A ``Session`` with the progress and trace callbacks the CLI's flags select."""
+    """A ``Session`` with the progress and trace callbacks the CLI's flags
+    select, and the ``--profile`` whose store it reads (``None``: a local
+    path)."""
 
     session: Session
     progress: ProgressCallback
     trace: Callable[[TraceEvent], None] | None
+    state: CliState
+    profile: str | None
 
 
 @contextlib.asynccontextmanager
-async def cli_session(state: CliState, *, error_prefix: Callable[[], str] | None = None) -> AsyncIterator[CliSession]:
-    """Yield a ``CliSession``; an ``ApmRepoError`` from the body becomes
-    ``fail_from_apm_error``'s CLI error exit (``error_prefix()``, read at
-    failure time, leads its message), and the live progress line is cleared
-    and the session closed however the body ends."""
-    session = Session()
+async def cli_session(
+    state: CliState, *, profile: str | None = None, error_context: Callable[[str], str] | None = None
+) -> AsyncIterator[CliSession]:
+    """Yield a ``CliSession`` for a command reading ``profile``'s store (or a
+    local path), its session reading through the disk cache the global
+    options give it (``open_disk_cache``); an ``ApmRepoError`` from opening
+    that cache or from the body becomes ``fail_from_apm_error``'s CLI error
+    exit (its message put in ``error_context``, called at failure time), and
+    the live progress line is cleared and the session closed however the
+    body ends."""
+    session: Session | None = None
     try:
-        yield CliSession(session, build_progress_meter(state).update, build_trace_callback(state))
+        session = Session(disk_cache=await open_disk_cache(state, profile))
+        yield CliSession(session, build_progress_meter(state).update, build_trace_callback(state), state, profile)
     except ApmRepoError as exc:
-        fail_from_apm_error(exc, state, prefix=error_prefix() if error_prefix is not None else "")
+        fail_from_apm_error(exc, state, context=error_context)
     finally:
         finish_live_progress(state)
-        await session.close()
+        if session is not None:
+            await session.close()
 
 
 async def open_single_repo(
@@ -89,9 +104,43 @@ async def open_single_repo(
     return repos[0]
 
 
-async def open_repo(cli: CliSession, fs_path: str, key: str | None, *, profile: str | None) -> Repository:
+def disk_cache_dir(state: CliState) -> Path:
+    """``--disk-cache-dir``, else the SDK's default directory."""
+    return state.disk_cache_dir if state.disk_cache_dir is not None else default_disk_cache_dir()
+
+
+async def open_disk_cache(state: CliState, profile: str | None) -> DiskCache | None:
+    """The disk cache the global options give a command reading ``profile``'s
+    store; none under ``--no-disk-cache`` or without a profile. The default
+    directory is skipped, with a warning, if it cannot be used.
+
+    Raises:
+        InvalidArgumentError: ``--disk-cache-dir`` names a directory that
+            cannot be used.
+    """
+    if profile is None or state.no_disk_cache:
+        return None
+    directory = disk_cache_dir(state)
+    try:
+        return await DiskCache.open(directory, max_bytes=state.disk_cache_mib << 20)
+    except OSError as exc:
+        if state.disk_cache_dir is not None:
+            raise InvalidArgumentError(f"--disk-cache-dir {str(directory)!r} cannot be used: {exc}") from exc
+        err_console.print(f"warning: reading without the disk cache {str(directory)!r}: {exc}", markup=False)
+        return None
+
+
+async def open_repo(cli: CliSession, fs_path: str, key: str | None) -> Repository:
     """``open_single_repo`` through ``cli``'s session and callbacks: ``fs_path``
-    is a local path, or with ``profile`` a root within that profile's store."""
+    is a local path, or with ``cli.profile`` a root within that profile's
+    store.
+
+    Raises:
+        InvalidArgumentError: ``--disk-cache-dir`` without ``--profile``.
+    """
+    profile = cli.profile
+    if profile is None and cli.state.disk_cache_dir is not None:
+        raise InvalidArgumentError("--disk-cache-dir caches a remote store; it needs --profile")
     store = await store_from_profile(profile) if profile is not None else None
     return await open_single_repo(cli.session, fs_path, key, store=store, progress=cli.progress, trace=cli.trace)
 
@@ -107,8 +156,8 @@ async def opened_repo(
     Callers needing ``require_one_of(ctx, repo, profile)``-style validation of
     REPO/``--profile`` run it themselves before entering this context
     manager — a bare argument mismatch isn't an ``ApmRepoError``."""
-    async with cli_session(state) as cli:
-        yield await open_repo(cli, fs_path, key, profile=profile)
+    async with cli_session(state, profile=profile) as cli:
+        yield await open_repo(cli, fs_path, key)
 
 
 def opened_repo_or_profile(

@@ -27,13 +27,23 @@ from unit.cli.session_fakes import install_fake_session
 def _alice_catalog() -> FakeCatalog:
     """One backup source holding a supported and an unsupported workload."""
     return FakeCatalog(
-        make_connection(
-            display_name="Alice-Backup-Source", namespaces=("ns-guid-1",), workload_count=2, version_count=3
-        ),
+        make_connection(display_name="Alice-Backup-Source"),
         workloads=[
-            make_workload(workload_id=7, display_name="alice@example.com", subtitle="Windows 10 (64-bit) · alice-pc"),
-            make_workload(workload_id=8, display_name="alice-gw", workload_type="GW", sub_type="UNRECOGNIZED_SUB_TYPE"),
+            make_workload(
+                workload_id=7,
+                display_name="alice@example.com",
+                subtitle="Windows 10 (64-bit) · alice-pc",
+                spec={"namespace": "ns-guid-1"},
+            ),
+            make_workload(
+                workload_id=8,
+                display_name="alice-gw",
+                workload_type="GW",
+                sub_type="UNRECOGNIZED_SUB_TYPE",
+                spec={"namespace": "ns-guid-1"},
+            ),
         ],
+        version_count=3,
     )
 
 
@@ -156,7 +166,9 @@ def test_verbose_json_adds_internal_ids(monkeypatch: pytest.MonkeyPatch, tmp_pat
 
 
 def test_counts_are_pluralized(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    catalog = FakeCatalog(make_connection(display_name="src", workload_count=1, version_count=2))
+    catalog = FakeCatalog(
+        make_connection(display_name="src"), workloads=[make_workload(display_name="vm")], version_count=2
+    )
     out = _doctor(monkeypatch, tmp_path, FakeRepo(catalogs=[catalog]))
     assert out == snapshot("""\
 layout: vault
@@ -164,6 +176,7 @@ key status: not encrypted
 
 1 backup source
   src — 1 workload, 2 versions
+    - vm
 """)
 
 
@@ -172,6 +185,7 @@ def test_bracketed_names_and_subtitles_render_literally(monkeypatch: pytest.Monk
     catalog = FakeCatalog(
         make_connection(display_name="[limitation] deep_hierarchy"),
         workloads=[make_workload(display_name="[archived] my-vm", subtitle="[old] disk")],
+        version_count=1,
     )
     out = _doctor(monkeypatch, tmp_path, FakeRepo(catalogs=[catalog]))
     assert out == snapshot("""\
@@ -237,7 +251,7 @@ class _GatedCatalog(FakeCatalog):
     awaiting and deadlocks under a serial loop."""
 
     def __init__(self, name: str, *, started: list[str], total: int, release: asyncio.Event) -> None:
-        super().__init__(make_connection(display_name=name, workload_count=0, version_count=0))
+        super().__init__(make_connection(display_name=name))
         self._started = started
         self._total = total
         self._release = release

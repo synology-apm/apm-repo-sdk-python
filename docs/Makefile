@@ -20,8 +20,22 @@ clean:
 # `uv run` only auto-syncs the default (dev) dependency group — sphinx/furo live in
 # the non-default "docs" group, so without this, uv run silently falls back to
 # whatever sphinx-build happens to be first on PATH instead of failing loudly.
+# A true UV_NO_SYNC (uv's spellings: 1, true, yes, on, ...) skips the sync, which
+# would remove packages installed outside uv.lock, and only checks the group is installed.
 sync:
-	uv sync --group docs
+	@case "$$(printf '%s' "$$UV_NO_SYNC" | tr '[:upper:]' '[:lower:]')" in \
+	1|y|yes|t|true|on) \
+		echo "UV_NO_SYNC is set: checking the docs group is installed, not syncing"; \
+		uv sync --group docs --frozen --inexact --check >/dev/null 2>&1 || { \
+			echo "error: UV_NO_SYNC is set and the project environment lacks the \"docs\" dependency group." >&2; \
+			echo "Install it with 'uv sync --group docs --inexact' (keeps packages outside uv.lock), or unset UV_NO_SYNC." >&2; \
+			exit 1; }; \
+		;; \
+	*) \
+		echo "uv sync --group docs"; \
+		uv sync --group docs; \
+		;; \
+	esac
 
 # Excluded modules get no page: every class in profiles/errors.py is
 # re-exported, and so documented, on the profiles package's own page.

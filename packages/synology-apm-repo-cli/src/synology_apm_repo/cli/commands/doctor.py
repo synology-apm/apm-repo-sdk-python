@@ -89,17 +89,16 @@ def _workload_report(repo: Repository, wl: Workload, verbose: bool) -> _Workload
 
 
 async def _catalog_report(repo: Repository, catalog: Catalog, verbose: bool) -> _CatalogReport:
-    wls = await catalog.workloads()
-    cat = catalog.connection
+    wls, version_count = await asyncio.gather(catalog.workloads(), catalog.version_count())
     report: _CatalogReport = {
-        "display_name": cat.display_name,
-        "workload_count": cat.workload_count,
-        "version_count": cat.version_count,
+        "display_name": catalog.connection.display_name,
+        "workload_count": len(wls),
+        "version_count": version_count,
         "workloads": [_workload_report(repo, wl, verbose) for wl in wls],
     }
     if verbose:
         report["catalog_id"] = str(catalog.catalog_id)
-        report["namespaces"] = list(cat.namespaces)
+        report["namespaces"] = list(dict.fromkeys(wl.namespace for wl in wls if wl.namespace is not None))
         parsed = catalog.info
         report["repo_uuid"] = parsed.uuid
         report["repo_type"] = parsed.repo_type

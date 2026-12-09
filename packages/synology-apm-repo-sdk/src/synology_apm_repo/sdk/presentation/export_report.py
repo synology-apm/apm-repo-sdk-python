@@ -9,7 +9,8 @@ import errno
 from pathlib import Path
 from typing import Protocol, TypeGuard
 
-from .format import format_bytes, pluralize
+from .export_target import part_path_for
+from .format import format_bytes, pluralize, quote
 
 #: ``errno`` values that mean the destination has no room left, from a
 #: full filesystem or the user's quota on it.
@@ -75,14 +76,21 @@ def leftover_note(outcome: LeftoverOutcome, part_name: str, *, keep_partial_hint
     return "partial file removed (use --keep-partial to keep it)" if keep_partial_hint else "partial file removed"
 
 
-def out_of_space_message(
-    output: Path, exc: OSError, outcome: LeftoverOutcome, part_name: str, *, keep_partial_hint: bool = False
-) -> str:
+def out_of_space_message(output: Path, note: str | None = None) -> str:
     """The message for an export that ran out of room writing ``output``, with
-    what it left behind. ``exc`` satisfies ``is_out_of_space``."""
-    reason = exc.strerror or "no space left on device"
-    note = leftover_note(outcome, part_name, keep_partial_hint=keep_partial_hint)
-    return f"not enough free space to write {output} ({reason}) — {note}"
+    ``note`` saying what it left behind (``leftover_note``)."""
+    message = f"not enough free space to write {output} (No space left on device)"
+    return f"{message} — {note}" if note else message
+
+
+def unfinished_folder_note(output: Path) -> str | None:
+    """Where an unfinished folder export left the files it wrote: a new output folder
+    is written as ``<output>.part`` and renamed once complete. ``None`` unless that
+    folder is there and ``output`` is not. Synchronous: one or two ``stat()`` calls."""
+    part = part_path_for(output)
+    if not part.is_dir() or output.exists():
+        return None
+    return f"the files exported so far are in {quote(str(part))}"
 
 
 @dataclasses.dataclass
@@ -129,12 +137,7 @@ class ExportTracker:
             return None
         return leftover_note(await self.sink.abort(), self.sink.path.name, keep_partial_hint=keep_partial_hint)
 
-    async def out_of_space(self, exc: OSError, *, keep_partial_hint: bool = False) -> str:
-        """``out_of_space_message`` for the current item, aborting its sink; without
-        an item in flight, just the reason. ``exc`` satisfies ``is_out_of_space``."""
-        if self.sink is None:
-            return f"not enough free space to write {self.destination} ({exc.strerror or 'no space left on device'})"
-        outcome = await self.sink.abort()
-        return out_of_space_message(
-            self.destination, exc, outcome, self.sink.path.name, keep_partial_hint=keep_partial_hint
-        )
+    async def out_of_space(self, *, keep_partial_hint: bool = False) -> str:
+        """``out_of_space_message`` for the current item, aborting its sink, with what
+        it left behind (nothing to say without an item in flight)."""
+        return out_of_space_message(self.destination, await self.leftover(keep_partial_hint=keep_partial_hint))

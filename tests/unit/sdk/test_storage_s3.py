@@ -322,13 +322,17 @@ class TestListdirPagination:
 
 
 class TestListdirSizes:
-    async def test_objects_carry_their_size_and_a_common_prefix_has_none(self, client: FakeS3Client) -> None:
+    async def test_objects_carry_their_size_and_etag_and_a_common_prefix_has_none(self, client: FakeS3Client) -> None:
         await client.put_object(Bucket="test-bucket", Key="dir/a.bin", Body=b"12345")
         await client.put_object(Bucket="test-bucket", Key="dir/b.bin", Body=b"")
         await client.put_object(Bucket="test-bucket", Key="dir/sub/nested.bin", Body=b"x")
         store = S3Store("test-bucket", client=client)
 
-        assert await store.listdir("dir") == [Entry("a.bin", 5), Entry("b.bin", 0), Entry("sub", None)]
+        assert await store.listdir("dir") == [
+            Entry("a.bin", 5, version='"827ccb0eea8a706c4c34a16891f84e7b"'),
+            Entry("b.bin", 0, version='"d41d8cd98f00b204e9800998ecf8427e"'),
+            Entry("sub", None, is_dir=True),
+        ]
 
     async def test_every_page_of_a_paginated_listing_carries_sizes(self, client: FakeS3Client) -> None:
         n = 1001

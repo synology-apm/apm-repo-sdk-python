@@ -4,7 +4,8 @@
 ``install_fake_session(monkeypatch, repos)`` patches the ``Session`` the CLI
 constructs; its ``open()`` returns ``repos`` (a fresh list from a callable
 each call, when one is given) or raises ``open_error``, and records each
-call's arguments in ``open_calls``.
+call's arguments, with the ``disk_cache`` the session was built with, in
+``open_calls``.
 """
 
 from __future__ import annotations
@@ -25,10 +26,21 @@ class FakeSession:
     open_calls: ClassVar[list[dict[str, Any]]]
     close_count: ClassVar[int]
 
+    def __init__(self, *, disk_cache: object = None) -> None:
+        self._disk_cache = disk_cache
+
     async def open(
-        self, source: object, key: str | None = None, *, root: str = "", progress: object = None, trace: object = None
+        self,
+        source: object,
+        key: str | None = None,
+        *,
+        root: str = "",
+        progress: object = None,
+        trace: object = None,
     ) -> list[object]:
-        type(self).open_calls.append({"source": source, "key": key, "root": root, "trace": trace is not None})
+        type(self).open_calls.append(
+            {"source": source, "key": key, "root": root, "trace": trace is not None, "disk_cache": self._disk_cache}
+        )
         if self.open_error is not None:
             raise self.open_error
         repos = type(self).repos

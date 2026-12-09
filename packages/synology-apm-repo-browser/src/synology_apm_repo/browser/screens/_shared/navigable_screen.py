@@ -7,23 +7,22 @@ from typing import TYPE_CHECKING
 
 from textual import events
 from textual.css.query import NoMatches
-from textual.screen import Screen
 from textual.widgets import Input, Static, Tree
 
 from synology_apm_repo.browser.widgets.worker_progress import work
+from synology_apm_repo.sdk import BrowseView
 
-from .app_state import AppStateMixin
+from .base import BrowserScreen
 from .breadcrumb import breadcrumb_with_tasks_hint
 from .goto_ref import parse_canonical_ref, resolve_and_open_goto_target
 from .key_delegation import forward_to_focused
-from .prune_release import ReleasesOnPrune
 from .tree_nav import move_cursor_to_parent
 
 if TYPE_CHECKING:
-    from synology_apm_repo.sdk import NodeRef
+    from synology_apm_repo.sdk import NodeRef, View
 
 
-class NavigableScreen(ReleasesOnPrune, AppStateMixin, Screen[None]):
+class NavigableScreen(BrowserScreen[None]):
     """Forwards ``j``/``k``/``l``/Enter to the focused ``DataTable``/
     ``Tree``, and provides Esc (``_go_back``), ``g`` goto, ``v``
     diagnostics and the breadcrumb with its job-count suffix.
@@ -113,9 +112,13 @@ class NavigableScreen(ReleasesOnPrune, AppStateMixin, Screen[None]):
 
     def _submit_goto(self, text: str) -> None:
         self._close_goto()
-        node_ref = parse_canonical_ref(text, notify=self.notify)
+        node_ref = parse_canonical_ref(text, view=self._goto_view(), notify=self.notify)
         if node_ref is not None:
             self._goto(node_ref)
+
+    def _goto_view(self) -> View:
+        """The view a ``g`` target is read in: the one this screen shows."""
+        return BrowseView()
 
     def _goto(self, node_ref: NodeRef) -> None:
         """Opens a parsed canonical ref; by default through the version it

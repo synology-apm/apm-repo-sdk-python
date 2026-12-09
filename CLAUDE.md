@@ -2,24 +2,26 @@
 
 > Read this file in full at the start of every new Claude Code session.
 
+This guide is for anyone changing the code. It holds the rules that cut
+across the packages and a map of where every other topic is documented.
+
 ---
 
 ## Project Background
 
 An offline, read-only reader for Synology ActiveProtect's dedup backup
 repository format (APV/Object-Storage), delivered as three distributions
-in one uv workspace — `synology-apm-repo-sdk`, `-cli`, `-browser`. See
-[`ARCHITECTURE.md`](ARCHITECTURE.md)'s "What this project is" for
-the full picture (audience, scope, per-distribution role); this file holds
-only cross-cutting rules and pointers, not a second copy of it.
+in one uv workspace: `synology-apm-repo-sdk`, `-cli`, `-browser`. See
+[`ARCHITECTURE.md`](ARCHITECTURE.md)'s "What this project is" for the
+audience, scope and each distribution's role.
 
 ---
 
 ## Key Documents
 
-See [`README.md`](README.md)'s Documentation Index for `ARCHITECTURE.md`,
-`FORMAT-SPEC.md`, `CONTRIBUTING.md`, and `tests/CLAUDE.md` — not repeated
-here. The rest are for development and don't appear there:
+[`README.md`](README.md)'s Documentation index lists `ARCHITECTURE.md`,
+`FORMAT-SPEC.md`, `CONTRIBUTING.md` and `tests/CLAUDE.md`. The documents
+below are for development only:
 
 | Document | Description | Priority |
 |---|---|---|
@@ -31,16 +33,19 @@ here. The rest are for development and don't appear there:
 | [`scripts/check_sdk_layers.py`](scripts/check_sdk_layers.py) | Verifies SDK-internal imports only point downward through `ARCHITECTURE.md`'s layers (leaf packages import no layered package) and form no import cycle (for cycles only, `TYPE_CHECKING` imports are excluded). Run by `make test`, not invoked directly in normal workflow. | consult when a new cross-layer import or cycle isn't caught by `make test` |
 | [`scripts/check_lock_sources.py`](scripts/check_lock_sources.py) | Verifies every package in `uv.lock` comes from PyPI or the workspace. Run by `make audit` (CI's `audit` job), not invoked directly in normal workflow. | consult when a new dependency source is rejected |
 | [`scripts/check_browser_layers.py`](scripts/check_browser_layers.py) | Verifies each browser layer below `screens/` imports only what it builds on (the browser README's "MVU" section), `TYPE_CHECKING` imports included. Run by `make test`, not invoked directly in normal workflow. | consult when a new cross-layer browser import isn't caught by `make test` |
+| [`scripts/check_actions_versions.py`](scripts/check_actions_versions.py) | Checks that every `uses:` in `.github/workflows/` is pinned to a commit SHA with a tag comment, and flags a pin behind its highest upstream version tag; `--write` rewrites those pins. Run by `make bump-external-versions`. | consult when changing an action pin (see `.github/CLAUDE.md`) |
 | [`.github/CLAUDE.md`](.github/CLAUDE.md) | GitHub Actions conventions: action-pin verification, what `make github-act-simulation` covers (build/test jobs, not deploy/publish), the PyPI trusted-publishing setup `release.yml` needs. | required when touching `.github/workflows/` |
 | `docs/` | Sphinx build of `synology-apm-repo-sdk`'s API reference from its own Google-style docstrings (`make docs`). See the SDK README's "Docstring Conventions" before adding an SDK module or docstring. | required when adding an SDK module |
 
-New details belong in the closest document, not here — implementation
-rationale goes in source docstrings/comments, layer conventions in
-`ARCHITECTURE.md` or the relevant package README, investigation history
-in commit messages. Each of the three package READMEs states up front that
-it covers only what `ARCHITECTURE.md` doesn't already say — if you're
-adding a convention that applies to more than one package, it belongs in
-`ARCHITECTURE.md`, not repeated in each README.
+New details belong in the closest document, not here:
+
+- implementation rationale in source docstrings and comments;
+- layer conventions in `ARCHITECTURE.md` or the relevant package README;
+- investigation results in commit messages.
+
+Each package README covers only what `ARCHITECTURE.md` does not. A
+convention that applies to more than one package belongs in
+`ARCHITECTURE.md`, not in each README.
 
 ---
 
@@ -78,33 +83,34 @@ Every model/data class is `@dataclass(frozen=True, slots=True)` — `Connection`
 and so on; a plain `@dataclass` without `frozen=True` is usually one of
 these instead. Computed/derived attributes are exposed via `@property`.
 
-Code outside the SDK — the CLI, the TUI, `examples/`, any third party —
-imports it only through the public modules `ARCHITECTURE.md`'s "The SDK's
-public surface" lists. The CLI and TUI are the SDK's reference consumers,
-so a name they need is exported there rather than reached through an
-internal module; tests are white-box and exempt.
-`scripts/check_sdk_import_boundary.py` enforces it. `__all__` marks a
-genuine aggregation point — a module that gathers names imported from
-elsewhere into one surface (`sdk/__init__.py`, `sdk/api/__init__.py`,
-`sdk/export.py`, `sdk/presentation/__init__.py`, `sdk/storage/__init__.py`,
-`sdk/profiles/__init__.py`, `sdk/dedup/pool/__init__.py`,
-`sdk/units/content/disk_fs/__init__.py`,
+Code outside the SDK (the CLI, the TUI, `examples/`, any third party)
+imports it only through the public modules listed in `ARCHITECTURE.md`'s
+"The SDK's public surface". The CLI and TUI are the SDK's reference
+consumers, so a name they need is exported there rather than reached through
+an internal module. Tests are white-box and exempt.
+`scripts/check_sdk_import_boundary.py` enforces it.
+
+`__all__` marks an aggregation point: a module that gathers names imported
+from elsewhere into one surface. These modules have one: `sdk/__init__.py`,
+`sdk/api/__init__.py`, `sdk/export.py`, `sdk/presentation/__init__.py`,
+`sdk/storage/__init__.py`, `sdk/profiles/__init__.py`,
+`sdk/dedup/pool/__init__.py`, `sdk/units/content/guestfs/__init__.py`,
 `sdk/units/saas/tree_strategy/__init__.py`,
-`browser/screens/_shared/__init__.py` and `browser/content_preview/__init__.py`
-today, also the one case mypy's `no_implicit_reexport` requires it for); a module's own locally-defined
-names are already public without one, and a lone pass-through name in a
-module that doesn't otherwise aggregate anything uses the narrower `from
-x import Y as Y` idiom instead (`api/repository.py`'s
+`browser/screens/_shared/__init__.py` and
+`browser/content_preview/__init__.py`. It is also the one case mypy's
+`no_implicit_reexport` requires it for. A module's own names are public
+without `__all__`. A single pass-through name in a module that aggregates
+nothing else uses `from x import Y as Y` instead (`api/repository.py`'s
 `KeyStatus`).
 
 A wrapper earns its place by transforming something; code with nothing to
 transform calls the underlying function directly.
 
-`raw.get(key) or default` for nested-JSON fields (e.g.
-`catalog/workload.py`'s `workload_spec`, `units/content/saas_calendar.py`/
-`saas_contact.py`'s `client_metadata`): a key can be present with a JSON
-`null` or empty string, a case `.get(key, default)`'s default alone
-doesn't cover.
+Read an optional nested-JSON field with `raw.get(key) or default`
+(`units/content/saas_calendar.py`/`saas_contact.py`'s `client_metadata`), or
+`_util/jsonparse.py`'s `json_object()` for a JSON object. A key can be
+present with a JSON `null` or an empty string, which `.get(key, default)`'s
+default does not cover.
 
 ### Docstring/comment discipline
 
@@ -163,6 +169,6 @@ See [`tests/CLAUDE.md`](tests/CLAUDE.md).
 
 ---
 
-See [`CONTRIBUTING.md`](CONTRIBUTING.md) — [`README.md`](README.md)'s
-Documentation Index lists what it covers.
+Commit conventions, the pre-commit gate and CI are in
+[`CONTRIBUTING.md`](CONTRIBUTING.md).
 

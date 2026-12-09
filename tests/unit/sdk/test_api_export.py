@@ -6,13 +6,16 @@ import asyncio
 import types
 from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import Self
 
 import pytest
 
+from support.content_fakes import ReadsThroughRead
 from support.fakes import faithful_to
 from synology_apm_repo.sdk.api import export as api_export_mod
+from synology_apm_repo.sdk.asynccache import Admit
 from synology_apm_repo.sdk.dedup.buffered_export_sink import BufferedExportSink, FlushableSegment
-from synology_apm_repo.sdk.dedup.export_scheduler import ExportTuning, SharedExportTuning
+from synology_apm_repo.sdk.dedup.export_scheduler import ExportTuning
 from synology_apm_repo.sdk.dedup.export_sink import (
     AbortOutcome,
     ExportWriter,
@@ -21,8 +24,8 @@ from synology_apm_repo.sdk.dedup.export_sink import (
     SinkCaps,
 )
 from synology_apm_repo.sdk.dedup.extent import ExportResult
-from synology_apm_repo.sdk.dedup.pool import BucketReaderCache
-from synology_apm_repo.sdk.export import LocalFileSink, run_export
+from synology_apm_repo.sdk.errors import NotRestorableError
+from synology_apm_repo.sdk.export import Destination, ExportContext, ExportOptions, Holes, LocalFileSink, run_export
 from synology_apm_repo.sdk.units.base import ContentSource
 from synology_apm_repo.sdk.units.content.saas_artifact import LazyArtifact
 
@@ -36,8 +39,8 @@ class _RecordingSink(RandomAccessExportSink):
     def __init__(self) -> None:
         self.calls: list[tuple[str, object]] = []
 
-    async def open(self, logical_size: int, *, sparse: bool) -> None:
-        self.calls.append(("open", (logical_size, sparse)))
+    async def open(self, logical_size: int, *, holes: Holes) -> None:
+        self.calls.append(("open", (logical_size, holes)))
 
     async def write_at(self, offset: int, data: bytes | memoryview) -> None:
         self.calls.append(("write_at", (offset, bytes(data))))
@@ -61,7 +64,7 @@ class _SizedContent:
     def __init__(self, size: int, *, fail_with: BaseException | None = None) -> None:
         self.size = size
         self._fail_with = fail_with
-        self.received_sparse: bool | None = None
+        self.received_holes: Holes | None = None
 
     async def read(self, offset: int = 0, length: int | None = None) -> bytes:
         assert length == 0, "only run_export's zero-length size probe may read"
@@ -73,21 +76,15 @@ class _SizedContent:
     async def planned_bytes(self, start: int, end: int) -> int:
         return end - start
 
-    async def export_range(
-        self,
-        sink: ExportWriter,
-        start: int,
-        end: int,
-        *,
-        sparse: bool = True,
-        progress: object = None,
-        tuning: object = None,
-    ) -> ExportResult:
-        self.received_sparse = sparse
+    async def export_range(self, sink: ExportWriter, start: int, end: int, ctx: ExportContext, /) -> ExportResult:
+        self.received_holes = ctx.options.holes
         await sink.write_at(0, b"abc")
         if self._fail_with is not None:
             raise self._fail_with
         return ExportResult(bytes_written=3, logical_size=self.size, holes=0, zeros=0)
+
+    def once(self) -> Self:
+        return self
 
 
 class TestRunExport:
@@ -95,11 +92,11 @@ class TestRunExport:
         sink = _RecordingSink()
         content = _SizedContent(10)
 
-        result = await run_export(content, sink, sparse=False)  # type: ignore[arg-type]
+        result = await run_export(content, sink, ExportOptions(holes=Holes.ZERO))  # type: ignore[arg-type]
 
         assert [name for name, _ in sink.calls] == ["open", "write_at", "commit"]
-        assert sink.calls[0] == ("open", (10, False))
-        assert content.received_sparse is False
+        assert sink.calls[0] == ("open", (10, Holes.ZERO))
+        assert content.received_holes is Holes.ZERO
         assert (result.bytes_written, result.logical_size) == (3, 10)
 
     async def test_forwards_progress_to_the_content(self) -> None:
@@ -108,22 +105,22 @@ class TestRunExport:
         async def _progress(done: int, total: int) -> None:
             seen.append((done, total))
 
-        async def build() -> bytes:
+        async def build(_: Admit) -> bytes:
             return b"hello"
 
-        await run_export(LazyArtifact(build), _RecordingSink(), progress=_progress)
+        await run_export(LazyArtifact(build), _RecordingSink(), ExportOptions(progress=_progress))
 
         assert seen == [(5, 5)]
 
     async def test_assembles_a_lazily_built_source_to_learn_its_size(self, tmp_path: Path) -> None:
-        async def build() -> bytes:
+        async def build(_: Admit) -> bytes:
             return b"assembled bytes"
 
         artifact = LazyArtifact(build)
         assert artifact.size is None
         dst = tmp_path / "out.eml"
 
-        result = await run_export(artifact, LocalFileSink(dst, staged=False))
+        result = await run_export(artifact, LocalFileSink(dst, Destination.in_place()))
 
         assert dst.read_bytes() == b"assembled bytes"
         assert result.bytes_written == len(b"assembled bytes")
@@ -146,7 +143,7 @@ class TestRunExport:
 
     async def test_a_staged_local_sink_is_renamed_on_success_and_removed_on_failure(self, tmp_path: Path) -> None:
         ok = tmp_path / "ok.bin"
-        await run_export(_SizedContent(3), LocalFileSink(ok, staged=True))  # type: ignore[arg-type]
+        await run_export(_SizedContent(3), LocalFileSink(ok))  # type: ignore[arg-type]
         assert ok.read_bytes() == b"abc"
         assert not (tmp_path / "ok.bin.part").exists()
 
@@ -154,7 +151,7 @@ class TestRunExport:
         with pytest.raises(RuntimeError, match="boom"):
             await run_export(
                 _SizedContent(3, fail_with=RuntimeError("boom")),  # type: ignore[arg-type]
-                LocalFileSink(bad, staged=True),
+                LocalFileSink(bad),
             )
         assert not bad.exists()
         assert not (tmp_path / "bad.bin.part").exists()
@@ -163,7 +160,7 @@ class TestRunExport:
         content = _SizedContent(0)
         content.size = None  # type: ignore[assignment]
 
-        with pytest.raises(ValueError, match="size is unknown"):
+        with pytest.raises(NotRestorableError, match="size is not recorded"):
             await run_export(content, _RecordingSink())  # type: ignore[arg-type]
 
 
@@ -171,14 +168,14 @@ _SEG = 4096
 
 
 @faithful_to(ContentSource)
-class _RangeContent:
+class _RangeContent(ReadsThroughRead):
     """In-memory content whose ``export_range`` writes its own bytes and records each call."""
 
     def __init__(self, data: bytes, *, fail_at: int | None = None) -> None:
         self.data = data
         self.size = len(data)
         self.calls: list[tuple[int, int]] = []
-        self.tunings: list[ExportTuning | None] = []
+        self.contexts: list[ExportContext] = []
         self._fail_at = fail_at
 
     async def read(self, offset: int = 0, length: int | None = None) -> bytes:
@@ -190,23 +187,13 @@ class _RangeContent:
     async def planned_bytes(self, start: int, end: int) -> int:
         return end - start
 
-    async def export_range(
-        self,
-        writer: ExportWriter,
-        start: int,
-        end: int,
-        *,
-        sparse: bool = True,
-        progress: object = None,
-        tuning: ExportTuning | None = None,
-    ) -> ExportResult:
+    async def export_range(self, writer: ExportWriter, start: int, end: int, ctx: ExportContext, /) -> ExportResult:
         self.calls.append((start, end))
-        self.tunings.append(tuning)
+        self.contexts.append(ctx)
         if start == self._fail_at:
             raise RuntimeError(f"synthetic failure at {start}")
         await writer.write_at(0, self.data[start:end])
-        if callable(progress):
-            await progress(end - start)
+        await ctx.wrote(end - start)
         return ExportResult(bytes_written=end - start, logical_size=end - start, holes=1, zeros=2)
 
 
@@ -218,7 +205,7 @@ class _CollectingSink(BufferedExportSink):
         self.output = bytearray()
         self.events: list[str] = []
 
-    async def create_destination(self, logical_size: int, *, sparse: bool) -> None:
+    async def create_destination(self, logical_size: int, *, holes: Holes) -> None:
         self.events.append("create")
 
     async def flush_segment(self, segment: FlushableSegment) -> None:
@@ -294,27 +281,19 @@ class TestRunExportSegmented:
         async def _progress(done: int, total: int) -> None:
             seen.append((done, total))
 
-        await run_export(content, _CollectingSink(), progress=_progress)
+        await run_export(content, _CollectingSink(), ExportOptions(progress=_progress))
 
         assert seen == [(4096, 10240), (8192, 10240), (10240, 10240)]
 
-    async def test_every_segment_shares_one_reader_cache_and_keeps_the_callers_other_knobs(self) -> None:
+    async def test_every_segment_shares_one_context_with_the_callers_options(self) -> None:
         content = _RangeContent(b"x" * 10240)
+        options = ExportOptions(holes=Holes.ZERO, tuning=ExportTuning(max_concurrent_reads=2))
 
-        await run_export(content, _CollectingSink(), tuning=ExportTuning(max_concurrent_reads=4))
+        await run_export(content, _CollectingSink(), options)
 
-        shared = [tuning for tuning in content.tunings if isinstance(tuning, SharedExportTuning)]
-        assert len(shared) == 3 and shared[0].export_cache is not None
-        assert all(tuning.export_cache is shared[0].export_cache for tuning in shared)
-        assert {tuning.max_concurrent_reads for tuning in shared} == {4}
-
-    async def test_a_cache_the_caller_supplied_is_the_one_shared(self) -> None:
-        content = _RangeContent(b"x" * 8192)
-        mine = BucketReaderCache()
-
-        await run_export(content, _CollectingSink(), tuning=SharedExportTuning(export_cache=mine))
-
-        assert all(isinstance(tuning, SharedExportTuning) and tuning.export_cache is mine for tuning in content.tunings)
+        assert len(content.contexts) == 3
+        assert all(ctx is content.contexts[0] for ctx in content.contexts)  # one reader cache for the export
+        assert content.contexts[0].options == options
 
     async def test_time_spent_waiting_for_the_sink_is_reported(self, monkeypatch: pytest.MonkeyPatch) -> None:
         content = _RangeContent(b"x" * 12288)
@@ -370,10 +349,61 @@ class TestRunExportSegmented:
         assert sink.calls == []
 
     async def test_a_lazily_sized_content_is_sized_before_the_segments_are_cut(self) -> None:
-        async def build() -> bytes:
+        async def build(_: Admit) -> bytes:
             return b"y" * 5000
 
         sink = _CollectingSink()
         await run_export(LazyArtifact(build), sink)
 
         assert bytes(sink.output) == b"y" * 5000
+
+
+class TestRunExportRange:
+    async def test_a_range_is_exported_segment_by_segment_at_offsets_relative_to_its_start(self) -> None:
+        data = bytes(range(256)) * 40
+        content = _RangeContent(data)
+        sink = _CollectingSink()
+
+        result = await run_export(content, sink, start=4096, end=10000)
+
+        assert content.calls == [(4096, 8192), (8192, 10000)]
+        assert bytes(sink.output) == data[4096:10000]
+        assert result.logical_size == 10000 - 4096
+
+    async def test_a_range_into_a_random_access_sink_opens_it_at_the_ranges_size(self) -> None:
+        sink = _RecordingSink()
+        content = _RangeContent(b"x" * 10240)
+
+        await run_export(content, sink, start=4096, end=5000)
+
+        assert content.calls == [(4096, 5000)]
+        assert sink.calls[0] == ("open", (904, Holes.LEAVE))
+
+    async def test_an_end_past_the_content_is_its_end(self) -> None:
+        content = _RangeContent(b"x" * 5000)
+        sink = _CollectingSink()
+
+        await run_export(content, sink, start=4096, end=1 << 40)
+
+        assert content.calls == [(4096, 5000)]
+
+    async def test_progress_totals_the_range(self) -> None:
+        content = _RangeContent(b"x" * 10240)
+        seen: list[tuple[int, int]] = []
+
+        async def _progress(done: int, total: int) -> None:
+            seen.append((done, total))
+
+        await run_export(content, _CollectingSink(), ExportOptions(progress=_progress), start=8192)
+
+        assert seen == [(2048, 2048)]
+
+    @pytest.mark.parametrize(("start", "end"), [(100, None), (12288, None), (8192, 4096)])
+    async def test_a_start_off_4096_past_the_content_or_after_end_is_refused(self, start: int, end: int | None) -> None:
+        content = _RangeContent(b"x" * 10240)
+        sink = _CollectingSink()
+
+        with pytest.raises(ValueError, match="start"):
+            await run_export(content, sink, start=start, end=end)
+
+        assert content.calls == []

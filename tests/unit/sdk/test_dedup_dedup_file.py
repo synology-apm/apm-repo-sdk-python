@@ -6,12 +6,13 @@ from __future__ import annotations
 
 import asyncio
 import os
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Buffer, Callable, Iterable, Sequence
 from pathlib import Path
+from typing import Any, Self, cast
 
 import pytest
 
-from support.fakes import faithful_to
+from support.composition import composition_root
 from support.format_builders import (
     chunk_map_record_bytes,
     composition_header_bytes,
@@ -24,6 +25,7 @@ from support.repo_builders import (
     write_composition_entries,
 )
 from support.store_fakes import CountingStore, WrappingStore
+from synology_apm_repo.sdk import Admit
 from synology_apm_repo.sdk.dedup import chunk_walk
 from synology_apm_repo.sdk.dedup import dedup_file as dedup_file_mod
 from synology_apm_repo.sdk.dedup.composition_reader import CompositionReader
@@ -31,22 +33,22 @@ from synology_apm_repo.sdk.dedup.dedup_file import (
     MAX_SINGLE_READ_SIZE,
     ByteRangeView,
     DedupFile,
-    read_blocks,
+    ReadIntoContent,
     validate_export_range,
     validate_read_args,
 )
 from synology_apm_repo.sdk.dedup.export_sink import run_sink_export
 from synology_apm_repo.sdk.dedup.extent import DataExtent, ExportResult, ExtentKind, GapExtent
-from synology_apm_repo.sdk.dedup.local_file_sink import LocalFileSink
-from synology_apm_repo.sdk.dedup.pool import BucketReader, Pool
-from synology_apm_repo.sdk.errors import NotFoundError, ResourceLimitExceededError
+from synology_apm_repo.sdk.dedup.local_file_sink import Destination, LocalFileSink
+from synology_apm_repo.sdk.dedup.pool import BucketReader, ChunkBlockCallback, Pool
+from synology_apm_repo.sdk.errors import DataMissingError, ResourceLimitExceededError
+from synology_apm_repo.sdk.export import Holes
 from synology_apm_repo.sdk.format import addressing
 from synology_apm_repo.sdk.format.chunkmap import ChunkMapKind
 from synology_apm_repo.sdk.identifiers import BucketId, ChunkIdx, StreamId
 from synology_apm_repo.sdk.storage.base import ObjectStore
 from synology_apm_repo.sdk.storage.dircache import DirCache
 from synology_apm_repo.sdk.storage.local import LocalFsStore
-from synology_apm_repo.sdk.units.base import ContentSource
 from unit.sdk.dedup_export_fakes import (
     CHUNK_PLAINTEXTS,
     HEAD_OFF,
@@ -55,24 +57,24 @@ from unit.sdk.dedup_export_fakes import (
     STREAM_ID,
     build_blocking_dedup_file,
     dedup_file_at,
+    export_context,
     standard_entries,
 )
-from unit.sdk.pool_fakes import chunk_address
+from unit.sdk.pool_fakes import chunk_address, read_chunk
 
 
 async def _export_to(
     file_like: DedupFile | ByteRangeView,
     dst: Path,
     *,
-    sparse: bool = True,
+    holes: Holes = Holes.LEAVE,
     progress: Callable[[int], Awaitable[None]] | None = None,
 ) -> ExportResult:
     """``export_range`` into an unstaged ``LocalFileSink`` at ``dst``, driven by ``run_sink_export``."""
     _, _, size = file_like.export_window()
-    sink = LocalFileSink(dst, staged=False)
-    return await run_sink_export(
-        sink, size, sparse=sparse, body=lambda: file_like.export_range(sink, 0, size, sparse=sparse, progress=progress)
-    )
+    sink = LocalFileSink(dst, Destination.in_place())
+    ctx = export_context(holes=holes, progress=progress)
+    return await run_sink_export(sink, size, holes=holes, body=lambda: file_like.export_range(sink, 0, size, ctx))
 
 
 @pytest.fixture
@@ -113,7 +115,7 @@ class TestExtents:
         write_bucket(tmp_path / "Pool" / "0" / "0.buk", CHUNK_PLAINTEXTS)
         store = LocalFsStore(tmp_path)
         dir_cache = DirCache(store)
-        comp_reader = CompositionReader(store, dir_cache, "Composition", STREAM_ID, SESSION_ID)
+        comp_reader = CompositionReader(composition_root(store, dir_cache), STREAM_ID, SESSION_ID)
         pool = Pool(store, "Pool", dir_cache)
         exact_size_file = DedupFile(comp_reader, pool, HEAD_OFF, size=40960)
         extents = [e async for e in exact_size_file._extents()]
@@ -133,7 +135,7 @@ class TestExtents:
 
         store = LocalFsStore(tmp_path)
         dir_cache = DirCache(store)
-        comp_reader = CompositionReader(store, dir_cache, "Composition", STREAM_ID, SESSION_ID)
+        comp_reader = CompositionReader(composition_root(store, dir_cache), STREAM_ID, SESSION_ID)
         pool = Pool(store, "Pool", dir_cache)
         file = DedupFile(comp_reader, pool, HEAD_OFF, size=8192)
 
@@ -222,11 +224,11 @@ class TestRead:
         assert await dedup_file.read(50000, 10) == b""
 
     async def test_negative_offset_raises(self, dedup_file: DedupFile) -> None:
-        with pytest.raises(ValueError, match="offset must be non-negative"):
+        with pytest.raises(ValueError, match="offset/length must be non-negative"):
             await dedup_file.read(-1)
 
     async def test_negative_length_raises(self, dedup_file: DedupFile) -> None:
-        with pytest.raises(ValueError, match="length must be non-negative"):
+        with pytest.raises(ValueError, match="offset/length must be non-negative"):
             await dedup_file.read(0, -1)
 
     async def test_read_without_length_raises_when_size_unknown(self, tmp_path: Path) -> None:
@@ -236,7 +238,7 @@ class TestRead:
         write_bucket(tmp_path / "Pool" / "0" / "0.buk", CHUNK_PLAINTEXTS)
         store = LocalFsStore(tmp_path)
         dir_cache = DirCache(store)
-        comp_reader = CompositionReader(store, dir_cache, "Composition", STREAM_ID, SESSION_ID)
+        comp_reader = CompositionReader(composition_root(store, dir_cache), STREAM_ID, SESSION_ID)
         pool = Pool(store, "Pool", dir_cache)
         unsized = DedupFile(comp_reader, pool, HEAD_OFF, size=None)
         with pytest.raises(ValueError, match="size is unknown"):
@@ -250,7 +252,7 @@ class TestRead:
         write_bucket(tmp_path / "Pool" / "0" / "0.buk", CHUNK_PLAINTEXTS)
         store = LocalFsStore(tmp_path)
         dir_cache = DirCache(store)
-        comp_reader = CompositionReader(store, dir_cache, "Composition", STREAM_ID, SESSION_ID)
+        comp_reader = CompositionReader(composition_root(store, dir_cache), STREAM_ID, SESSION_ID)
         pool = Pool(store, "Pool", dir_cache)
         oversized = DedupFile(comp_reader, pool, HEAD_OFF, size=MAX_SINGLE_READ_SIZE + 1)
         with pytest.raises(ResourceLimitExceededError, match="single-read safety ceiling"):
@@ -263,7 +265,7 @@ class TestRead:
         write_bucket(tmp_path / "Pool" / "0" / "0.buk", CHUNK_PLAINTEXTS)
         store = LocalFsStore(tmp_path)
         dir_cache = DirCache(store)
-        comp_reader = CompositionReader(store, dir_cache, "Composition", STREAM_ID, SESSION_ID)
+        comp_reader = CompositionReader(composition_root(store, dir_cache), STREAM_ID, SESSION_ID)
         pool = Pool(store, "Pool", dir_cache)
         # Declared size exactly at the ceiling (the check is ``>``, not ``>=``),
         # read within the small real data.
@@ -283,7 +285,7 @@ class _GatedBucketStore(WrappingStore):
         self.arrived = asyncio.Event()
         self.release = asyncio.Event()
 
-    async def read(self, path: str, offset: int = 0, length: int | None = None) -> bytes:
+    async def read(self, path: str, offset: int = 0, length: int | None = None, *, admit: Admit = Admit.CACHE) -> bytes:
         if path.endswith(".buk"):
             self.in_flight += 1
             self.peak = max(self.peak, self.in_flight)
@@ -292,7 +294,7 @@ class _GatedBucketStore(WrappingStore):
                 await self.release.wait()
             finally:
                 self.in_flight -= 1
-        return await self._backing.read(path, offset, length)
+        return await self._backing.read(path, offset, length, admit=admit)
 
 
 def _bucket_per_chunk_file(
@@ -308,16 +310,16 @@ def _bucket_per_chunk_file(
         write_bucket(tmp_path / "Pool" / "0" / f"{b}.buk", [bytes([b]) * 4096])
     store = wrap(LocalFsStore(tmp_path))
     dir_cache = DirCache(store)
-    comp_reader = CompositionReader(store, dir_cache, "Composition", STREAM_ID, SESSION_ID)
+    comp_reader = CompositionReader(composition_root(store, dir_cache), STREAM_ID, SESSION_ID)
     pool = Pool(store, "Pool", dir_cache)
     content = b"".join(bytes([b]) * 4096 for b in range(num_buckets))
     return DedupFile(comp_reader, pool, HEAD_OFF, size=num_buckets * 4096), store, content
 
 
 class TestReadAcrossBuckets:
-    """``DedupFile.read()``'s batch path via ``_resolve_bucket_group()``: several
-    distinct chunks in one ``read()`` are fetched with one
-    ``BucketReader.read_chunks()`` per bucket, still using ``Pool``'s chunk cache."""
+    """``DedupFile.read()`` across buckets: several distinct chunks in one
+    ``read()`` are fetched with one ``Pool.place_chunks()`` per bucket, through
+    ``Pool``'s chunk cache."""
 
     async def test_read_spanning_two_buckets_via_a_single_extents_carry(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -338,28 +340,17 @@ class TestReadAcrossBuckets:
 
         store = LocalFsStore(tmp_path)
         dir_cache = DirCache(store)
-        comp_reader = CompositionReader(store, dir_cache, "Composition", STREAM_ID, SESSION_ID)
+        comp_reader = CompositionReader(composition_root(store, dir_cache), STREAM_ID, SESSION_ID)
         pool = Pool(store, "Pool", dir_cache)
         file = DedupFile(comp_reader, pool, HEAD_OFF, size=2 * 4096)
 
-        calls: list[int] = []
-        real_read_chunk = Pool.read_chunk
-
-        async def counting_read_chunk(self: Pool, addr: object, **kwargs: object) -> bytes:
-            calls.append(1)
-            return await real_read_chunk(self, addr, **kwargs)  # type: ignore[arg-type]
-
-        monkeypatch.setattr(Pool, "read_chunk", counting_read_chunk)
-
         result = await file.read(0, 2 * 4096)
         assert result == CHUNK_PLAINTEXTS[1] + bucket_1_chunk0
-        # The batch path was used, not Pool.read_chunk().
-        assert calls == []
-        # Both fetched chunks were backfilled into Pool's cache.
+        # Both fetched chunks were cached in Pool.
         assert pool._chunks[(StreamId(0), BucketId(0), ChunkIdx(1))] == CHUNK_PLAINTEXTS[1]
         assert pool._chunks[(StreamId(0), BucketId(1), ChunkIdx(0))] == bucket_1_chunk0
 
-        # A later Pool.read_chunk() for one of them is a cache hit.
+        # A later read of one of them is a cache hit.
         store_reads: list[int] = []
         real_store_read = LocalFsStore.read
 
@@ -368,15 +359,15 @@ class TestReadAcrossBuckets:
             return await real_store_read(self, *args, **kwargs)  # type: ignore[arg-type]
 
         monkeypatch.setattr(LocalFsStore, "read", counting_store_read)
-        again = await pool.read_chunk(chunk_address(0, 0, 1))
+        again = await read_chunk(pool, chunk_address(0, 0, 1))
         assert again == CHUNK_PLAINTEXTS[1]
         assert store_reads == []
 
-    async def test_a_release_caches_racing_the_fetch_skips_the_backfill(
+    async def test_a_release_caches_racing_the_fetch_keeps_its_chunks_out(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """A ``release_caches()`` during the batch fetch (``Pool.release_epoch`` guard)
-        must not backfill entries into the emptied ``Pool``."""
+        """A ``release_caches()`` during the batch fetch must not put the
+        fetched chunks into the emptied ``Pool``."""
         monkeypatch.setattr(addressing, "BUCKET_MAX_CHUNK_NUM", 2)
         monkeypatch.setattr(chunk_walk, "BUCKET_MAX_CHUNK_NUM", 2)
         entries = mapping_record(0, 0, 1, map_num=2)
@@ -390,24 +381,25 @@ class TestReadAcrossBuckets:
 
         store = LocalFsStore(tmp_path)
         dir_cache = DirCache(store)
-        comp_reader = CompositionReader(store, dir_cache, "Composition", STREAM_ID, SESSION_ID)
+        comp_reader = CompositionReader(composition_root(store, dir_cache), STREAM_ID, SESSION_ID)
         pool = Pool(store, "Pool", dir_cache)
         file = DedupFile(comp_reader, pool, HEAD_OFF, size=2 * 4096)
 
-        real_read_chunks = BucketReader.read_chunks
+        real_blocks = BucketReader.read_chunk_blocks
 
-        async def releasing_read_chunks(
+        async def releasing_blocks(
             self: BucketReader,
             stream_id: StreamId,
             bucket_id: BucketId,
             ranges: Sequence[tuple[int, int]],
-        ) -> dict[int, bytes | memoryview]:
+            on_block: ChunkBlockCallback,
+            **kwargs: Any,
+        ) -> None:
             # Simulates a concurrent release_caches() landing mid-fetch.
-            result = await real_read_chunks(self, stream_id, bucket_id, ranges)
+            await real_blocks(self, stream_id, bucket_id, ranges, on_block, **kwargs)
             pool.release_caches()
-            return result
 
-        monkeypatch.setattr(BucketReader, "read_chunks", releasing_read_chunks)
+        monkeypatch.setattr(BucketReader, "read_chunk_blocks", releasing_blocks)
 
         result = await file.read(0, 2 * 4096)
 
@@ -429,7 +421,7 @@ class TestReadAcrossBuckets:
 
         store = LocalFsStore(tmp_path)
         dir_cache = DirCache(store)
-        comp_reader = CompositionReader(store, dir_cache, "Composition", STREAM_ID, SESSION_ID)
+        comp_reader = CompositionReader(composition_root(store, dir_cache), STREAM_ID, SESSION_ID)
         pool = Pool(store, "Pool", dir_cache)
         file = DedupFile(comp_reader, pool, HEAD_OFF, size=8192)
 
@@ -457,7 +449,7 @@ class TestReadAcrossBuckets:
     async def test_a_failing_bucket_raises_its_own_error_not_a_group(self, tmp_path: Path) -> None:
         file, _store, _content = _bucket_per_chunk_file(tmp_path, 3)
         (tmp_path / "Pool" / "0" / "1.buk").unlink()
-        with pytest.raises(NotFoundError, match=r"1\.buk"):
+        with pytest.raises(DataMissingError, match=r"1\.buk"):
             await file.read(0, 3 * 4096)
 
     async def test_one_buckets_groups_are_read_in_order_so_a_later_one_hits_the_cache(self, tmp_path: Path) -> None:
@@ -477,14 +469,16 @@ class TestReadAcrossBuckets:
         bucket_0_reads: list[tuple[int, int | None]] = []
 
         class _Bucket0Log(WrappingStore):
-            async def read(self, path: str, offset: int = 0, length: int | None = None) -> bytes:
+            async def read(
+                self, path: str, offset: int = 0, length: int | None = None, *, admit: Admit = Admit.CACHE
+            ) -> bytes:
                 if path.endswith("/0.buk"):
                     bucket_0_reads.append((offset, length))
-                return await self._backing.read(path, offset, length)
+                return await self._backing.read(path, offset, length, admit=admit)
 
         store = _Bucket0Log(LocalFsStore(tmp_path))
         dir_cache = DirCache(store)
-        comp_reader = CompositionReader(store, dir_cache, "Composition", STREAM_ID, SESSION_ID)
+        comp_reader = CompositionReader(composition_root(store, dir_cache), STREAM_ID, SESSION_ID)
         file = DedupFile(comp_reader, Pool(store, "Pool", dir_cache), HEAD_OFF, size=20480)
 
         result = await file.read(0, 20480)
@@ -505,15 +499,17 @@ class TestReadAcrossBuckets:
         bucket_reads: list[int] = []
 
         class _BucketLog(WrappingStore):
-            async def read(self, path: str, offset: int = 0, length: int | None = None) -> bytes:
+            async def read(
+                self, path: str, offset: int = 0, length: int | None = None, *, admit: Admit = Admit.CACHE
+            ) -> bytes:
                 if path.endswith(".buk"):
                     bucket_reads.append(offset)
-                return await self._backing.read(path, offset, length)
+                return await self._backing.read(path, offset, length, admit=admit)
 
         def open_file() -> DedupFile:
             store = _BucketLog(LocalFsStore(tmp_path))
             dir_cache = DirCache(store)
-            comp_reader = CompositionReader(store, dir_cache, "Composition", STREAM_ID, SESSION_ID)
+            comp_reader = CompositionReader(composition_root(store, dir_cache), STREAM_ID, SESSION_ID)
             return DedupFile(comp_reader, Pool(store, "Pool", dir_cache), HEAD_OFF, size=8192)
 
         await open_file().read(0, 8192)
@@ -533,15 +529,44 @@ class TestReadAcrossBuckets:
         real_fill_groups = dedup_file_mod._fill_groups
 
         async def logged_fill_groups(
-            pool: Pool, groups: list[dedup_file_mod._BucketGroup], out: memoryview, out_base: int
+            pool: Pool,
+            groups: list[tuple[dedup_file_mod._BucketGroup, memoryview, int]],
+            *,
+            zero_tails: bool,
+            admit: Admit,
         ) -> None:
             batches.append(len(groups))
-            await real_fill_groups(pool, groups, out, out_base)
+            await real_fill_groups(pool, groups, zero_tails=zero_tails, admit=admit)
 
         monkeypatch.setattr(dedup_file_mod, "_fill_groups", logged_fill_groups)
         file, _store, content = _bucket_per_chunk_file(tmp_path, 5)
         assert await file.read(0, 5 * 4096) == content
         assert batches == [2, 2, 1]
+
+
+class TestOnce:
+    """``once()``: the same content, its chunks read with ``Pool.place_chunks``' ``Admit.PASS``."""
+
+    async def test_a_file_read_once_reads_the_same_bytes_and_caches_no_chunk(self, dedup_file: DedupFile) -> None:
+        once = dedup_file.once()
+        assert (once.size, once.stream_id, once.comp_offset) == (
+            dedup_file.size,
+            dedup_file.stream_id,
+            dedup_file.comp_offset,
+        )
+        whole = await once.read(0, SIZE)
+        assert len(dedup_file.pool._chunks) == 0
+        assert await dedup_file.read(0, SIZE) == whole
+        assert len(dedup_file.pool._chunks) > 0
+
+    async def test_a_view_read_once_is_the_files_read_once(self, dedup_file: DedupFile) -> None:
+        view = dedup_file.view(4096, 8192)
+        once = view.once()
+        assert (once.offset, once.size) == (view.offset, view.size)
+        assert await once.read() == (await dedup_file.read(0, SIZE))[4096 : 4096 + 8192]
+        dedup_file.pool.release_caches()
+        await once.read()
+        assert len(dedup_file.pool._chunks) == 0
 
 
 class TestStream:
@@ -574,7 +599,7 @@ class TestStream:
         write_bucket(tmp_path / "Pool" / "0" / "0.buk", CHUNK_PLAINTEXTS)
         store = LocalFsStore(tmp_path)
         dir_cache = DirCache(store)
-        comp_reader = CompositionReader(store, dir_cache, "Composition", STREAM_ID, SESSION_ID)
+        comp_reader = CompositionReader(composition_root(store, dir_cache), STREAM_ID, SESSION_ID)
         pool = Pool(store, "Pool", dir_cache)
         unsized = DedupFile(comp_reader, pool, HEAD_OFF, size=None)
         with pytest.raises(ValueError, match="known size"):
@@ -584,7 +609,7 @@ class TestStream:
 class TestExportTo:
     async def test_sparse_export_matches_read_content(self, dedup_file: DedupFile, tmp_path: Path) -> None:
         dst = tmp_path / "out.bin"
-        result = await _export_to(dedup_file, dst, sparse=True)
+        result = await _export_to(dedup_file, dst, holes=Holes.LEAVE)
         assert dst.stat().st_size == SIZE
         assert dst.read_bytes() == await dedup_file.read(0, SIZE)
         assert result.logical_size == SIZE
@@ -594,7 +619,7 @@ class TestExportTo:
 
     async def test_non_sparse_export_matches_read_content(self, dedup_file: DedupFile, tmp_path: Path) -> None:
         dst = tmp_path / "out.bin"
-        result = await _export_to(dedup_file, dst, sparse=False)
+        result = await _export_to(dedup_file, dst, holes=Holes.ZERO)
         assert dst.stat().st_size == SIZE
         assert dst.read_bytes() == await dedup_file.read(0, SIZE)
         assert result.bytes_written == 3 * 4096 + 4 * 4096
@@ -659,7 +684,7 @@ class TestExportTo:
         write_bucket(tmp_path / "Pool" / "0" / "0.buk", CHUNK_PLAINTEXTS)
         store = LocalFsStore(tmp_path)
         dir_cache = DirCache(store)
-        comp_reader = CompositionReader(store, dir_cache, "Composition", STREAM_ID, SESSION_ID)
+        comp_reader = CompositionReader(composition_root(store, dir_cache), STREAM_ID, SESSION_ID)
         pool = Pool(store, "Pool", dir_cache)
         file = DedupFile(comp_reader, pool, HEAD_OFF, size=truncated_size)
 
@@ -682,7 +707,7 @@ class TestExportTo:
         write_bucket(tmp_path / "Pool" / "0" / "0.buk", CHUNK_PLAINTEXTS)
         store = LocalFsStore(tmp_path)
         dir_cache = DirCache(store)
-        comp_reader = CompositionReader(store, dir_cache, "Composition", STREAM_ID, SESSION_ID)
+        comp_reader = CompositionReader(composition_root(store, dir_cache), STREAM_ID, SESSION_ID)
         pool = Pool(store, "Pool", dir_cache)
         unsized = DedupFile(comp_reader, pool, HEAD_OFF, size=None)
         with pytest.raises(ValueError, match="known size"):
@@ -690,12 +715,13 @@ class TestExportTo:
 
 
 async def _export_range_to(
-    file_like: DedupFile | ByteRangeView, dst: Path, start: int, end: int, *, sparse: bool = True
+    file_like: DedupFile | ByteRangeView, dst: Path, start: int, end: int, *, holes: Holes = Holes.LEAVE
 ) -> ExportResult:
     """``export_range`` of ``[start, end)`` into an unstaged ``LocalFileSink`` at ``dst``."""
-    sink = LocalFileSink(dst, staged=False)
+    sink = LocalFileSink(dst, Destination.in_place())
+    ctx = export_context(holes=holes)
     return await run_sink_export(
-        sink, end - start, sparse=sparse, body=lambda: file_like.export_range(sink, start, end, sparse=sparse)
+        sink, end - start, holes=holes, body=lambda: file_like.export_range(sink, start, end, ctx)
     )
 
 
@@ -704,7 +730,7 @@ class TestExportRange:
         self, dedup_file: DedupFile, tmp_path: Path
     ) -> None:
         dst = tmp_path / "out.bin"
-        result = await _export_range_to(dedup_file, dst, 4096, 24576, sparse=False)
+        result = await _export_range_to(dedup_file, dst, 4096, 24576, holes=Holes.ZERO)
         assert dst.read_bytes() == await dedup_file.read(4096, 24576 - 4096)
         assert result.logical_size == 24576 - 4096
 
@@ -713,7 +739,7 @@ class TestExportRange:
     ) -> None:
         view = dedup_file.view(8192, 24576)
         dst = tmp_path / "out.bin"
-        result = await _export_range_to(view, dst, 4096, 12288, sparse=False)
+        result = await _export_range_to(view, dst, 4096, 12288, holes=Holes.ZERO)
         assert dst.read_bytes() == await view.read(4096, 12288 - 4096)
         assert result.logical_size == 12288 - 4096
 
@@ -728,7 +754,9 @@ class TestExportRange:
         self, dedup_file: DedupFile, tmp_path: Path, start: int, end: int
     ) -> None:
         with pytest.raises(ValueError, match="is not inside"):
-            await dedup_file.export_range(LocalFileSink(tmp_path / "out.bin", staged=False), start, end)
+            await dedup_file.export_range(
+                LocalFileSink(tmp_path / "out.bin", Destination.in_place()), start, end, export_context()
+            )
 
     @pytest.mark.parametrize(("start", "end"), [(-1, 4096), (8192, 4096), (0, 16385)])
     async def test_a_range_outside_the_view_is_rejected(
@@ -736,16 +764,20 @@ class TestExportRange:
     ) -> None:
         view = dedup_file.view(8192, 16384)
         with pytest.raises(ValueError, match="is not inside"):
-            await view.export_range(LocalFileSink(tmp_path / "out.bin", staged=False), start, end)
+            await view.export_range(
+                LocalFileSink(tmp_path / "out.bin", Destination.in_place()), start, end, export_context()
+            )
 
     async def test_a_range_not_starting_on_a_chunk_boundary_is_rejected(
         self, dedup_file: DedupFile, tmp_path: Path
     ) -> None:
-        sink = LocalFileSink(tmp_path / "out.bin", staged=False)
+        sink = LocalFileSink(tmp_path / "out.bin", Destination.in_place())
         with pytest.raises(ValueError, match="multiple of 4096"):
-            await dedup_file.export_range(sink, 100, 8192)
+            await dedup_file.export_range(sink, 100, 8192, export_context())
         with pytest.raises(ValueError, match="multiple of 4096"):
-            await dedup_file.view(100, 20000).export_range(sink, 0, 4096)  # the view itself starts mid-chunk
+            await dedup_file.view(100, 20000).export_range(
+                sink, 0, 4096, export_context()
+            )  # the view itself starts mid-chunk
         await _export_range_to(dedup_file.view(4096, 20000), tmp_path / "ok.bin", 0, 4096)  # aligned in the base file
 
     async def test_planned_bytes_counts_the_real_data_in_the_range(self, dedup_file: DedupFile) -> None:
@@ -774,30 +806,67 @@ class TestExportRangeHelpers:
         with pytest.raises(ValueError, match="is not inside"):
             validate_export_range(start, end, size)
 
-    async def test_read_blocks_yields_range_relative_offsets_in_block_sized_reads(self) -> None:
-        reads: list[tuple[int, int | None]] = []
 
-        @faithful_to(ContentSource)
-        class _Source:
-            size = 100
+class _Bytes(ReadIntoContent):
+    """A ``ReadIntoContent`` over bytes, logging its reads; ``short`` makes
+    each read fill one byte only."""
 
-            async def read(self, offset: int = 0, length: int | None = None) -> bytes:
-                reads.append((offset, length))
-                return b"x" * (length or 0)
+    def __init__(self, data: bytes, *, short: bool = False) -> None:
+        self.data = data
+        self.short = short
+        self.reads: list[tuple[int, int]] = []
 
-        blocks = [(offset, len(data)) async for offset, data in read_blocks(_Source(), 10, 35, block=10)]
-        assert blocks == [(0, 10), (10, 10), (20, 5)]
-        assert reads == [(10, 10), (20, 10), (30, 5)]
+    @property
+    def size(self) -> int:
+        return len(self.data)
 
-    async def test_read_blocks_advances_by_the_requested_length_when_a_read_comes_back_short(self) -> None:
-        @faithful_to(ContentSource)
-        class _Source:
-            size = 100
+    def once(self) -> Self:
+        return self
 
-            async def read(self, offset: int = 0, length: int | None = None) -> bytes:
-                return b"x"
+    async def read_into(self, offset: int, buf: Buffer, /) -> int:
+        view = memoryview(buf)
+        n = 1 if self.short else max(0, min(len(view), len(self.data) - offset))
+        self.reads.append((offset, len(view)))
+        view[:n] = self.data[offset : offset + n]
+        return n
 
-        assert [offset async for offset, _ in read_blocks(_Source(), 0, 25, block=10)] == [0, 10, 20]
+
+class TestReadIntoContent:
+    async def test_views_cover_the_content_in_blocks_through_two_reused_buffers(self) -> None:
+        src = _Bytes(bytes(range(25)))
+        got: list[tuple[int, bytes]] = []
+        buffers: set[int] = set()
+        async for offset, view in src.views(block=10):
+            got.append((offset, bytes(view)))
+            buffers.add(id(view.obj))
+        assert got == [(0, bytes(range(10))), (10, bytes(range(10, 20))), (20, bytes(range(20, 25)))]
+        assert len(buffers) == 2
+        assert src.reads == [(0, 10), (10, 10), (20, 5)]
+
+    async def test_the_next_block_is_read_while_the_caller_holds_one(self) -> None:
+        src = _Bytes(bytes(30))
+        blocks = cast("AsyncGenerator[tuple[int, memoryview]]", src.views(block=10))
+        await anext(blocks)
+        await asyncio.sleep(0)
+        assert src.reads == [(0, 10), (10, 10)]
+        await blocks.aclose()
+
+    async def test_stream_hands_each_block_its_own_buffer(self) -> None:
+        src = _Bytes(bytes(range(25)))
+        got = [(offset, block) async for offset, block in src.stream(block=10)]
+        assert b"".join(block for _, block in got) == bytes(range(25))
+        assert len({id(block) for _, block in got}) == 3
+
+    async def test_a_short_read_advances_by_the_requested_length(self) -> None:
+        src = _Bytes(bytes(25), short=True)
+        assert [offset async for offset, _ in src.views(block=10)] == [0, 10, 20]
+
+    async def test_read_trims_a_short_read_and_checks_its_arguments(self) -> None:
+        assert await _Bytes(bytes(range(10))).read(8, 5) == bytes([8, 9])
+        with pytest.raises(ValueError, match="non-negative"):
+            await _Bytes(b"").read(-1)
+        with pytest.raises(ValueError, match="positive"):
+            await anext(_Bytes(b"x").views(block=0))
 
 
 class TestValidateReadArgs:
@@ -872,7 +941,7 @@ class TestByteRangeView:
     async def test_export_to_writes_the_view_window_only(self, dedup_file: DedupFile, tmp_path: Path) -> None:
         view = dedup_file.view(24576, 4 * 4096)
         dst = tmp_path / "view.bin"
-        result = await _export_to(view, dst, sparse=False)
+        result = await _export_to(view, dst, holes=Holes.ZERO)
         assert dst.stat().st_size == 4 * 4096
         assert dst.read_bytes() == await view.read(0, 4 * 4096)
         assert result.logical_size == 4 * 4096
@@ -911,7 +980,7 @@ class TestBinarySearchPerformance:
         store = LocalFsStore(tmp_path)
         counting_store = CountingStore(store)
         dir_cache = DirCache(counting_store)
-        comp_reader = CompositionReader(counting_store, dir_cache, "Composition", STREAM_ID, SESSION_ID)
+        comp_reader = CompositionReader(composition_root(counting_store, dir_cache), STREAM_ID, SESSION_ID)
         pool = Pool(counting_store, "Pool", dir_cache)
         file = DedupFile(comp_reader, pool, HEAD_OFF, size=n * 4096)
 
@@ -920,3 +989,75 @@ class TestBinarySearchPerformance:
         await file.read(target_offset, 4096)
         reads_after = counting_store.read_count
         assert reads_after - reads_before < 25
+
+
+async def test_a_record_nested_inside_an_earlier_one_leaves_a_target_past_it_untouched(tmp_path: Path) -> None:
+    """A chunk map whose second record lies inside the first (malformed, but nothing
+    rejects it): a target past the nested record's end, still pending from the first,
+    is read only from the records that reach it."""
+    entries = (
+        mapping_record(0, 0, 0, map_num=2)  # [0, 8192) from bucket 0
+        + mapping_record(0, 1, 0, map_num=1)  # [0, 4096) from bucket 1, inside the first
+        + mapping_record(8192, 2, 0, map_num=1)  # [8192, 12288) from bucket 2
+    )
+    comp_path = tmp_path / "Composition" / str(STREAM_ID) / f"{SESSION_ID}.com" / "c0"
+    comp_path.parent.mkdir(parents=True, exist_ok=True)
+    comp_path.write_bytes(composition_header_bytes() + record_head_bytes(map_num=3) + entries)
+    write_bucket(tmp_path / "Pool" / "0" / "0.buk", CHUNK_PLAINTEXTS[:2])
+    write_bucket(tmp_path / "Pool" / "0" / "1.buk", [bytes([1]) * 4096])
+    write_bucket(tmp_path / "Pool" / "0" / "2.buk", [bytes([2]) * 4096])
+    store = LocalFsStore(tmp_path)
+    dir_cache = DirCache(store)
+    comp_reader = CompositionReader(composition_root(store, dir_cache), STREAM_ID, SESSION_ID)
+    file = DedupFile(comp_reader, Pool(store, "Pool", dir_cache), HEAD_OFF, size=12288)
+    buf = bytearray(b"\xaa" * 12288)
+    view = memoryview(buf)
+
+    await file.read_ranges([(0, view[:1]), (5000, view[5000:])])
+
+    assert buf[:1] == CHUNK_PLAINTEXTS[0][:1]
+    assert buf[1:5000] == b"\xaa" * 4999  # outside every read
+    assert buf[5000:] == CHUNK_PLAINTEXTS[1][5000 - 4096 :] + bytes([2]) * 4096
+
+
+async def test_a_vectored_read_fetches_each_bucket_its_reads_need_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Chunks alternating between two buckets, read as four scattered reads given out of
+    order: one ``Pool.place_chunks`` per bucket for the whole call."""
+    entries = b"".join(mapping_record(i * 4096, i % 2, i // 2, map_num=1) for i in range(4))
+    comp_path = tmp_path / "Composition" / str(STREAM_ID) / f"{SESSION_ID}.com" / "c0"
+    comp_path.parent.mkdir(parents=True, exist_ok=True)
+    comp_path.write_bytes(composition_header_bytes() + record_head_bytes(map_num=4) + entries)
+    buckets = [[bytes([10 + b * 2 + c]) * 4096 for c in range(2)] for b in range(2)]
+    for b in range(2):
+        write_bucket(tmp_path / "Pool" / "0" / f"{b}.buk", buckets[b])
+    store = LocalFsStore(tmp_path)
+    dir_cache = DirCache(store)
+    comp_reader = CompositionReader(composition_root(store, dir_cache), STREAM_ID, SESSION_ID)
+    file = DedupFile(comp_reader, Pool(store, "Pool", dir_cache), HEAD_OFF, size=4 * 4096)
+    fetched: list[tuple[int, list[int]]] = []
+    real_place_chunks = Pool.place_chunks
+
+    async def counting_place_chunks(
+        self: Pool,
+        stream_id: StreamId,
+        bucket_id: BucketId,
+        chunk_indices: Iterable[int],
+        on_chunk: Callable[[int, bytes], None],
+        *,
+        admit: Admit = Admit.CACHE,
+    ) -> None:
+        indices = list(chunk_indices)
+        fetched.append((bucket_id, sorted(indices)))
+        await real_place_chunks(self, stream_id, bucket_id, indices, on_chunk, admit=admit)
+
+    monkeypatch.setattr(Pool, "place_chunks", counting_place_chunks)
+    ranges = [(3 * 4096 + 7, 9), (10, 20), (2 * 4096, 4096), (4096 + 100, 50)]
+    bufs = [bytearray(length) for _, length in ranges]
+
+    await file.read_ranges([(offset, buf) for (offset, _), buf in zip(ranges, bufs, strict=True)])
+
+    whole = buckets[0][0] + buckets[1][0] + buckets[0][1] + buckets[1][1]
+    assert bufs == [whole[offset : offset + length] for offset, length in ranges]
+    assert sorted(fetched) == [(0, [0, 1]), (1, [0, 1])]

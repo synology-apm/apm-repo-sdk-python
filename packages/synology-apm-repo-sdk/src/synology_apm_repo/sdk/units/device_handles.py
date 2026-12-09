@@ -1,17 +1,11 @@
-"""``Node.handle`` types of the VM/PC/PS device axis. ``units/device.py``
-(VM), ``units/device_pcps.py`` (PC/PS listing) and
-``units/device_disk_fs.py`` (the "(filesystem)" sibling axis) each build
-nodes carrying one, and ``DeviceProvider``'s ``children()``/``unit()``
-dispatch on its class.
+"""``Node.handle`` types of a VM/PC/PS version's ``BackupView``. ``units/device.py``
+(VM) and ``units/device_pcps.py`` (PC/PS listing) each build nodes carrying one, and
+``DeviceProvider``'s ``children()``/``unit()`` dispatch on its class.
 """
 
 from __future__ import annotations
 
 import dataclasses
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from .base import Node
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -62,45 +56,3 @@ class PcpsDisk:
     disk_uuid: str
     disk_index: str
     fragments: tuple[PcpsFragment, ...]
-
-
-@dataclasses.dataclass(frozen=True, slots=True)
-class PcpsDiagnostic:
-    """The placeholder for registered fragments missing from ``file_meta``."""
-
-    missing_fids: tuple[int, ...]
-
-
-DiskKey = tuple[str, int] | tuple[str, str, str]
-"""Identifies one disk for its filesystem cache — ``("object", object_id)``
-for a VM disk, ``("pcps", disk_uuid, disk_index)`` for a PC/PS one."""
-
-
-@dataclasses.dataclass(frozen=True, slots=True)
-class DiskFsRoot:
-    """A disk image's "(filesystem)" sibling. ``source_node`` is the disk
-    image's own node, opened through ``DeviceProvider.unit`` to parse it;
-    every node below carries it forward, so a canonical ref resolved in a
-    fresh provider can still reach the disk."""
-
-    disk_key: DiskKey
-    source_node: Node
-
-
-@dataclasses.dataclass(frozen=True, slots=True)
-class DiskFsEntry:
-    """A partition, directory or file inside a disk image's filesystem."""
-
-    disk_key: DiskKey
-    source_node: Node
-    partition_addr: int
-    path: str
-
-
-@dataclasses.dataclass(frozen=True, slots=True)
-class DiskFsDiagnostic:
-    """The placeholder for a disk on which no filesystem was recognized.
-    ``raw_reason`` is the underlying error (possibly an internal path),
-    kept out of user-facing text."""
-
-    raw_reason: str | None

@@ -10,7 +10,8 @@ from typing import Literal
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class Notify:
-    """``title`` is set only for a job's terminal outcome."""
+    """``message`` is plain text (``ApmRepoBrowserApp.notify``); ``title`` is set only
+    for a job's terminal outcome."""
 
     message: str
     severity: Literal["information", "warning", "error"] = "information"

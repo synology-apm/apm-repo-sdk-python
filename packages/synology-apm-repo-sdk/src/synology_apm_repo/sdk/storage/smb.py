@@ -44,6 +44,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any, override
 
 from .._util.closing import AsyncClosing
+from ..asynccache import Admit
 from ..errors import ApmRepoError, NotFoundError, PermissionDeniedError, StorageBackendError
 from .base import NETWORK_CONNECT_TIMEOUT, NETWORK_READ_TIMEOUT, Entry, join_path
 
@@ -119,13 +120,17 @@ def _import_smbclient() -> Any:
     return smbclient
 
 
-def _smb_entry_size(entry: Any) -> int | None:
-    """A file entry's size in bytes from its ``scandir`` stat; ``None`` for a
-    directory or when the stat is unavailable."""
+def _smb_entry(entry: Any) -> Entry:
+    """A ``scandir`` entry as listed: a file's size in bytes and its change
+    time as its version, from its stat (``None`` when the stat is
+    unavailable), and whether it is a directory."""
     try:
-        return None if entry.is_dir() else int(entry.stat().st_size)
+        if entry.is_dir():
+            return Entry(entry.name, None, is_dir=True)
+        stat = entry.stat()
+        return Entry(entry.name, int(stat.st_size), version=f"{int(stat.st_chgtime_ns):x}")
     except OSError:
-        return None
+        return Entry(entry.name, None)
 
 
 def _mapped_os_error(exc: OSError, path: str) -> ApmRepoError:
@@ -214,6 +219,11 @@ class SmbStoreDescriptor:
             f"SmbStoreDescriptor(share={self.share!r}, server={self.server!r}, port={self.port!r}, "
             f"username={self.username!r}, password={password_repr})"
         )
+
+    @property
+    def cache_identity(self) -> str:
+        """Its server, port and share, which name its data in a ``DiskCache``."""
+        return f"smb {self.server}:{self.port} {self.share}"
 
     def build(self) -> SmbStore:
         return SmbStore(self.share, server=self.server, port=self.port, username=self.username, password=self.password)
@@ -378,7 +388,7 @@ class SmbStore(AsyncClosing):
             for _ in self._slots:
                 self._pool_semaphore.release()
 
-    async def read(self, path: str, offset: int = 0, length: int | None = None) -> bytes:
+    async def read(self, path: str, offset: int = 0, length: int | None = None, *, admit: Admit = Admit.CACHE) -> bytes:
         return await self._call_with_retry(
             lambda slot: self._read_sync(_import_smbclient(), path, offset, length, slot)
         )
@@ -461,10 +471,7 @@ class SmbStore(AsyncClosing):
     def _listdir_sync(self, smbclient: _smbclient_module, path: str, connection_cache: dict[Any, Any]) -> list[Entry]:
         unc = self._unc(path)
         try:
-            entries = [
-                Entry(entry.name, _smb_entry_size(entry))
-                for entry in smbclient.scandir(unc, connection_cache=connection_cache)
-            ]
+            entries = [_smb_entry(entry) for entry in smbclient.scandir(unc, connection_cache=connection_cache)]
         except OSError as exc:
             raise _mapped_os_error(exc, path) from exc
         return sorted(entries, key=lambda entry: entry.name)

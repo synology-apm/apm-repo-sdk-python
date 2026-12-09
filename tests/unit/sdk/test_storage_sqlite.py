@@ -14,6 +14,7 @@ import pytest
 
 from support.fakes import faithful_to
 from support.store_fakes import WrappingStore
+from synology_apm_repo.sdk import Admit
 from synology_apm_repo.sdk.errors import NotFoundError, ResourceLimitExceededError
 from synology_apm_repo.sdk.storage import sqlite_source as sqlite_source_mod
 from synology_apm_repo.sdk.storage.base import Entry, ObjectStore
@@ -237,7 +238,9 @@ async def test_a_fast_failing_main_read_does_not_race_a_slower_sidecars_write(
 
     @faithful_to(ObjectStore)
     class _RacyStore:
-        async def read(self, path: str, offset: int = 0, length: int | None = None) -> bytes:
+        async def read(
+            self, path: str, offset: int = 0, length: int | None = None, *, admit: Admit = Admit.CACHE
+        ) -> bytes:
             if path.endswith("-wal"):
                 sidecar_reading.set()
                 await main_failed.wait()  # in flight when the main read below raises
@@ -304,7 +307,9 @@ async def test_a_cancelled_slow_path_open_removes_its_temp_directory(tmp_path: P
     tmp_root.mkdir()
 
     class _CancellingStore(_NonLocalStub):
-        async def read(self, path: str, offset: int = 0, length: int | None = None) -> bytes:
+        async def read(
+            self, path: str, offset: int = 0, length: int | None = None, *, admit: Admit = Admit.CACHE
+        ) -> bytes:
             raise asyncio.CancelledError
 
     with pytest.raises(asyncio.CancelledError):
@@ -320,7 +325,7 @@ class _NonLocalStub:
     def __init__(self, root: Path) -> None:
         self._root = root
 
-    async def read(self, path: str, offset: int = 0, length: int | None = None) -> bytes:
+    async def read(self, path: str, offset: int = 0, length: int | None = None, *, admit: Admit = Admit.CACHE) -> bytes:
         data = (self._root / path).read_bytes()
         return data[offset:] if length is None else data[offset : offset + length]
 

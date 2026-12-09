@@ -27,9 +27,9 @@ class RepoHandle:
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
-class ProviderHandle:
-    """Opaque handle for a live, closable ``UnitProvider``, minted by
-    ``ResourceTable.put_provider``."""
+class ViewsHandle:
+    """Opaque handle for a live, closable ``VersionViews``, minted by
+    ``ResourceTable.put_views``."""
 
     id: int
 
@@ -40,8 +40,8 @@ result whose ``request`` doesn't match ``inflight[slot]`` is stale."""
 
 Epoch = NewType("Epoch", int)
 """Per-domain generation counter, coarser than ``RequestId``: bumped by
-anything that invalidates every slot at once (a rescan, provider reset,
-verbose-mode reload). A stale ``epoch`` is dropped regardless of ``RequestId``."""
+anything that invalidates every slot at once (a rescan, a root reload, a
+switch of view). A stale ``epoch`` is dropped regardless of ``RequestId``."""
 
 JobId = NewType("JobId", int)
 """Identifies one backgroundable job in ``AppModel.jobs``, minted

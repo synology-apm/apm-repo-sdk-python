@@ -20,22 +20,16 @@ import aiosqlite
 from .._util.closing import RESOURCE_CLOSE_TIMEOUT, AsyncClosing, close_each, leaf_exceptions, run_to_completion
 from ..asynccache import AsyncKeyedCache
 from ..cachemanager import DEFAULT_LIMITS, CacheLimits, CacheManager
-from ..errors import DataCorruptError, KeyRequiredError, NotFoundError
+from ..errors import DataCorruptError, DataMissingError, KeyRequiredError, NotFoundError
 from ..format.repo_info import RepoInfo, parse_repo_info
 from ..identifiers import CompOffset, SessionId, StreamId
 from ..storage.base import ObjectStore, join_path
 from ..storage.dircache import DirCache
-from ..storage.generations import (
-    PHYSICAL_NAME_ALIASES,
-    REPO_TRANSACTIONS_DIR,
-    SUPPL_TRANSACTION_IDS_DIR,
-)
-from ..storage.generations import resolve_generation as _resolve_generation
-from ..storage.layout import REPO_INFO_NAME, RepoKind, RepoLayout
-from ..storage.seqid import resolve_seq_path
+from ..storage.generations import PHYSICAL_NAME_ALIASES, Generations
+from ..storage.layout import REPO_INFO_NAME, RepoLayout
 from ..storage.sqlite_source import SqliteSource
 from ..storage.table import Column, Table
-from .composition_reader import CompositionReader, CompositionRecord
+from .composition_reader import PAGE_BYTES, CompositionReader, CompositionRoot
 from .dedup_file import DedupFile
 from .keys import KeyMaterial
 from .pool import NO_VERIFY, Pool, VerifyPolicy
@@ -58,28 +52,6 @@ DB_SOURCE_NAMES = frozenset(
         "workload_config",
     }
 )
-
-
-async def _resolve_versioned(
-    store: ObjectStore, dir_cache: DirCache, layout: RepoLayout, dir_path: str, logical_name: str
-) -> str:
-    """The generation-aware counterpart to ``resolve_seq_path``, for the two
-    logical names FORMAT-SPEC.md: Generation selection governs
-    (``repo_info``, ``db/<name>``). ``VAULT`` layouts have no
-    ``.<N>``-suffixed files, so only ``RepoKind.OBJECT_STORE`` takes the
-    generation path. ``dir_cache`` is the fixed-directory ``DirCache``, so
-    every listing either path needs is shared across resolutions.
-    """
-    if layout.kind is not RepoKind.OBJECT_STORE:
-        return await resolve_seq_path(dir_cache, dir_path, logical_name)
-    return await _resolve_generation(
-        store,
-        dir_path,
-        logical_name,
-        transactions_dir=join_path(layout.repo_root, REPO_TRANSACTIONS_DIR),
-        suppl_dir=join_path(layout.repo_root, SUPPL_TRANSACTION_IDS_DIR),
-        listdir=dir_cache.listdir,
-    )
 
 
 #: The ``db/file_map.status`` of a complete file, the only one
@@ -106,8 +78,9 @@ class FileLocation:
 
 class DedupRepo(AsyncClosing):
     """One opened repository: its ``Pool``, a cache of read-only ``db/<name>``
-    sqlite connections, and a repo-wide ``CompositionRecord`` cache shared by
-    every ``CompositionReader`` it builds. Hands back a ``DedupFile`` via
+    sqlite connections, and a ``CompositionRoot`` (the repo-wide caches of
+    composition records and chunk-map pages) shared by every
+    ``CompositionReader`` it builds. Hands back a ``DedupFile`` via
     ``open_file``/``open_composition``. Async context manager; ``close()``
     releases the connections and caches.
 
@@ -122,8 +95,8 @@ class DedupRepo(AsyncClosing):
         layout: RepoLayout,
         info: RepoInfo,
         dir_cache: DirCache,
+        generations: Generations,
         *,
-        fixed_dir_cache: DirCache | None = None,
         vault_key: bytes | None = None,
         limits: CacheLimits = DEFAULT_LIMITS,
         verify: VerifyPolicy = NO_VERIFY,
@@ -132,9 +105,7 @@ class DedupRepo(AsyncClosing):
         self.layout = layout
         self.info = info
         self._dir_cache = dir_cache
-        self._fixed_dir_cache = (
-            fixed_dir_cache if fixed_dir_cache is not None else DirCache(store, maxsize=limits.dir_fixed)
-        )
+        self._generations = generations
         self._limits = limits
         #: Every cache this repository owns, by name; see ``CacheManager``.
         self.caches = CacheManager()
@@ -143,12 +114,11 @@ class DedupRepo(AsyncClosing):
         )
         self.caches.register(
             "dir_fixed",
-            self._fixed_dir_cache.invalidate,
-            lambda: {"dir_fixed": self._fixed_dir_cache.stats()},
+            generations.invalidate,
+            lambda: {"dir_fixed": generations.dir_cache.stats()},
             bounded_by="maxsize (LRU)",
         )
         self._vault_key = vault_key
-        self._comp_root = join_path(layout.repo_root, COMPOSITION_ROOT)
         self._db_root = join_path(layout.repo_root, DB_ROOT)
         self._pool_root = join_path(layout.repo_root, POOL_ROOT)
         self._pool = Pool(
@@ -174,8 +144,12 @@ class DedupRepo(AsyncClosing):
             "file_meta_table", self._build_file_meta_table, maxsize=1
         )
         self._closed = False
-        self._composition_records: AsyncKeyedCache[tuple[StreamId, SessionId, int], CompositionRecord] = (
-            self.caches.keyed("composition_records", maxsize=limits.composition_records)
+        self._composition = CompositionRoot(
+            store,
+            dir_cache,
+            join_path(layout.repo_root, COMPOSITION_ROOT),
+            records=self.caches.keyed("composition_records", maxsize=limits.composition_records),
+            pages=self.caches.keyed("composition_pages", maxsize=limits.composition_page_bytes // PAGE_BYTES),
         )
 
     @property
@@ -207,9 +181,7 @@ class DedupRepo(AsyncClosing):
         Raises:
             NotFoundError: No usable ``repo_info`` exists.
         """
-        return await _resolve_versioned(
-            self._store, self._fixed_dir_cache, self.layout, self.layout.repo_root, REPO_INFO_NAME
-        )
+        return await self._generations.resolve(self.layout.repo_root, REPO_INFO_NAME)
 
     def new_pool(self, *, verify: VerifyPolicy) -> Pool:
         """A separate ``Pool`` over this repository's chunks, with its own
@@ -252,8 +224,8 @@ class DedupRepo(AsyncClosing):
                 VaultKey on record.
         """
         dir_cache = DirCache(store, maxsize=limits.dir_scan)
-        fixed_dir_cache = DirCache(store, maxsize=limits.dir_fixed)
-        info_path = await _resolve_versioned(store, fixed_dir_cache, layout, layout.repo_root, REPO_INFO_NAME)
+        generations = Generations(store, layout, DirCache(store, maxsize=limits.dir_fixed))
+        info_path = await generations.resolve(layout.repo_root, REPO_INFO_NAME)
         info = parse_repo_info(await store.read(info_path))
 
         vault_key: bytes | None = None
@@ -269,7 +241,7 @@ class DedupRepo(AsyncClosing):
             layout,
             info,
             dir_cache,
-            fixed_dir_cache=fixed_dir_cache,
+            generations,
             vault_key=vault_key,
             limits=limits,
             verify=verify,
@@ -288,7 +260,7 @@ class DedupRepo(AsyncClosing):
         file), so both names share one connection.
 
         On a ``RepoKind.OBJECT_STORE`` layout the generation is chosen by
-        FORMAT-SPEC.md: Generation selection (``resolve_generation``),
+        FORMAT-SPEC.md: Generation selection (``Generations``),
         not the largest ``.<N>`` suffix, since a generation can exist on disk
         before its transaction commits. ``db/<name>`` is always raw (never
         ``aHlT``/zstd-enveloped).
@@ -320,14 +292,14 @@ class DedupRepo(AsyncClosing):
         after ``close()`` would never be closed."""
         if self._closed:
             raise RuntimeError("DedupRepo is closed")
-        path = await _resolve_versioned(self._store, self._fixed_dir_cache, self.layout, self._db_root, name)
+        path = await self._generations.resolve(self._db_root, name)
         # Resolving the generation listed db/ already: it answers for the sidecars.
-        listing = await self._fixed_dir_cache.entry_sizes(self._db_root)
+        listing = await self._generations.dir_cache.entry_sizes(self._db_root)
         try:
             return await SqliteSource.from_raw_store(self._store, path, listing=listing)
         except NotFoundError as exc:
             # Listed, so it must open: gone now is damage (an absent db is
-            # the NotFoundError _resolve_versioned raised above).
+            # the NotFoundError resolving it raised above).
             raise DataCorruptError.from_missing(exc) from exc
 
     async def locate_file(self, path: str) -> FileLocation:
@@ -337,7 +309,7 @@ class DedupRepo(AsyncClosing):
         match.
 
         Raises:
-            NotFoundError: no row for ``path`` at all, or its ``status`` is
+            DataMissingError: no row for ``path`` at all, or its ``status`` is
                 Initialized/Written/Compacted (0/1/3) — not yet, or no
                 longer, resolvable content (FORMAT-SPEC.md: db/file_map).
             DataCorruptError: the row's ``status`` is Corrupted/Tainted
@@ -350,7 +322,7 @@ class DedupRepo(AsyncClosing):
         )
         row = await cursor.fetchone()
         if row is None:
-            raise NotFoundError(f"no file_map entry for path {path!r}", ref=path)
+            raise DataMissingError(f"no file_map entry for path {path!r}", ref=path)
         stream_id, session_id, comp_offset, block, status = row
         if status != FILE_MAP_STATUS_COMPLETE:
             if status in _FILE_MAP_STATUS_KNOWN_BAD:
@@ -358,7 +330,7 @@ class DedupRepo(AsyncClosing):
                     f"file_map row for path {path!r} has status={status} (Corrupted/Tainted)",
                     ref=path,
                 )
-            raise NotFoundError(
+            raise DataMissingError(
                 f"file_map row for path {path!r} has status={status}, not Complete",
                 ref=path,
             )
@@ -428,7 +400,7 @@ class DedupRepo(AsyncClosing):
         ``fallback_size`` when ``file_meta`` records none for it.
 
         Raises:
-            NotFoundError: see ``locate_file``.
+            DataMissingError: see ``locate_file``.
             DataCorruptError: see ``locate_file``.
         """
         location = await self.locate_file(path)
@@ -439,25 +411,13 @@ class DedupRepo(AsyncClosing):
         self, stream_id: StreamId, session_id: SessionId, comp_offset: CompOffset, size: int | None = None
     ) -> DedupFile:
         """A ``DedupFile`` for a ``(stream_id, session_id, comp_offset)``
-        triple, with ``size`` as its known size (``None``: unknown). Its
-        ``CompositionReader`` shares this repository's composition-record
-        cache."""
-        comp_reader = self.composition_reader(stream_id, session_id, shared_cache=True)
-        return DedupFile(comp_reader, self._pool, comp_offset, size=size)
+        triple, with ``size`` as its known size (``None``: unknown)."""
+        return DedupFile(self.composition_reader(stream_id, session_id), self._pool, comp_offset, size=size)
 
-    def composition_reader(
-        self, stream_id: StreamId, session_id: SessionId, *, shared_cache: bool = False
-    ) -> CompositionReader:
-        """A ``CompositionReader`` for one session's Composition, caching its
-        records in this repository's shared cache only with ``shared_cache``."""
-        return CompositionReader(
-            self._store,
-            self._dir_cache,
-            self._comp_root,
-            stream_id,
-            session_id,
-            composition_cache=self._composition_records if shared_cache else None,
-        )
+    def composition_reader(self, stream_id: StreamId, session_id: SessionId) -> CompositionReader:
+        """A ``CompositionReader`` for one session's Composition, sharing this
+        repository's ``CompositionRoot``."""
+        return CompositionReader(self._composition, stream_id, session_id)
 
     async def _close_db_sources(self, cache: AsyncKeyedCache[str, SqliteSource]) -> None:
         """``db_sources``' invalidate hook: settle in-flight fetches, clear the
@@ -466,19 +426,17 @@ class DedupRepo(AsyncClosing):
         unless ``close()`` is what's running.
 
         Raises:
-            ExceptionGroup: One or more sources failed to settle or close.
+            ExceptionGroup: One or more sources failed to close.
         """
-        sources, errors = await cache.settle_all()
+        sources = await cache.settle_all()
         # No await before the clears (settle_all's contract). A Table is bound
         # to a connection about to be closed, so it goes too, even when only
         # db_sources was named.
         self._file_meta_table_cache.invalidate()
         cache.invalidate()
         # Already cleared: a cancelled sweep must still close them all.
-        errors.extend(
-            await run_to_completion(
-                close_each((s.close for s in sources.values()), per_close_timeout=RESOURCE_CLOSE_TIMEOUT)
-            )
+        errors = await run_to_completion(
+            close_each((s.close for s in sources.values()), per_close_timeout=RESOURCE_CLOSE_TIMEOUT)
         )
         if errors:
             raise ExceptionGroup("db source close failed", errors)

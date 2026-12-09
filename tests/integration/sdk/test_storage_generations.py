@@ -2,8 +2,7 @@
 samples. Each fixture's one test is its recording recipe.
 
 - ``storage_generations_objstore_encrypted_transactions.json.gz`` — recorded against
-  ``objstore-encrypted``: ``latest_transaction_id``/
-  ``resolve_generation`` resolving the ``BikXpRbFNGI1`` repository's
+  ``objstore-encrypted``: ``Generations`` resolving the ``BikXpRbFNGI1`` repository's
   ``file_map``/``connection_config`` generations. No key needed;
   opening that repository end to end with its key is covered by
   ``test_dedup_repository.py``'s
@@ -22,33 +21,38 @@ from support.recording.sample_constants import OBJSTORE_M365_ENCRYPTED_KEY_STRIN
 from synology_apm_repo.sdk.dedup.keys import KeyMaterial
 from synology_apm_repo.sdk.dedup.repository import DedupRepo
 from synology_apm_repo.sdk.storage.base import ObjectStore
-from synology_apm_repo.sdk.storage.generations import latest_transaction_id, resolve_generation
-from synology_apm_repo.sdk.storage.layout import catalog_repo_layouts, iter_repository_layouts
+from synology_apm_repo.sdk.storage.dircache import DirCache
+from synology_apm_repo.sdk.storage.generations import Generations
+from synology_apm_repo.sdk.storage.layout import (
+    RepoKind,
+    RepoLayout,
+    catalog_repo_layouts,
+    iter_repository_layouts,
+)
 
-_DB_DIR = "@ActiveProtectData/BikXpRbFNGI1/db"
-_TXN_DIR = "@ActiveProtectData/BikXpRbFNGI1/repo_transactions"
-_SUPPL_DIR = "@ActiveProtectData/BikXpRbFNGI1/suppl_transaction_ids"
+_REPO_ROOT = "@ActiveProtectData/BikXpRbFNGI1"
+_DB_DIR = f"{_REPO_ROOT}/db"
 
 
 async def test_replayed_latest_txn_and_file_map_generation_match_real_objstore_encrypted(
     record_target: Callable[[str], Awaitable[ObjectStore]],
 ) -> None:
     store = await record_target("storage_generations_objstore_encrypted_transactions.json.gz")
+    layout = RepoLayout(kind=RepoKind.OBJECT_STORE, repo_root=_REPO_ROOT)
+    generations = Generations(store, layout, DirCache(store))
 
     # repo_transaction.98 (the largest filename) embeds transaction_id=100:
     # the filename and the embedded id differ.
-    assert await latest_transaction_id(store, _TXN_DIR) == 100
+    assert await generations.latest_transaction_id() == 100
 
     # file_map's real generations are 73,75,78,81,84,86,89,91,93,96,98 —
     # the largest one strictly less than 100 is 98 itself.
-    path = await resolve_generation(store, _DB_DIR, "file_map", transactions_dir=_TXN_DIR, suppl_dir=_SUPPL_DIR)
+    path = await generations.resolve(_DB_DIR, "file_map")
     assert path == f"{_DB_DIR}/file_map.98"
 
     # connection_config is a supplemental table with markers 0..10 — must
     # resolve independently of file_map's own, unrelated numbering.
-    path2 = await resolve_generation(
-        store, _DB_DIR, "connection_config", transactions_dir=_TXN_DIR, suppl_dir=_SUPPL_DIR
-    )
+    path2 = await generations.resolve(_DB_DIR, "connection_config")
     assert path2 == f"{_DB_DIR}/connection_config.10"
 
 

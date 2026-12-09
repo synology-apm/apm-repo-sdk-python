@@ -11,6 +11,7 @@ import pytest
 
 from support.fakes import faithful_to
 from synology_apm_repo.cli import browse as browse_module
+from synology_apm_repo.sdk import Page
 from synology_apm_repo.sdk.api import (
     Catalog,
     Connection,
@@ -19,6 +20,7 @@ from synology_apm_repo.sdk.api import (
     KeyVerification,
     Repository,
     Version,
+    VersionFrame,
     Workload,
 )
 from synology_apm_repo.sdk.api.key_manager import KeyManager
@@ -26,8 +28,11 @@ from synology_apm_repo.sdk.api.provider_registry import ProviderRegistry
 from synology_apm_repo.sdk.dedup.repository import DedupRepo
 from synology_apm_repo.sdk.format.repo_info import RepoInfo
 from synology_apm_repo.sdk.storage.layout import RepoKind, RepoLayout, RepositoryLayout
-from synology_apm_repo.sdk.units.base import Node, UnitProvider
+from synology_apm_repo.sdk.units.base import FolderNote, GuestInfo, Node
+from synology_apm_repo.sdk.units.node_ref import NodeRef
 from synology_apm_repo.sdk.units.saas.stream import SaasStreamCache
+from synology_apm_repo.sdk.units.unit_provider import ClosableUnitProvider, UnitProvider
+from synology_apm_repo.sdk.units.version_views import Located, VersionViews
 
 
 class FakeDedupRepo:
@@ -53,8 +58,8 @@ class FakeDedupRepo:
 
 class FakeCatalog(Catalog):
     """A real ``Catalog`` (so ``isinstance(obj, Catalog)`` checks still
-    hold) with its ``workloads()``/``versions()`` overridden to return
-    fixed lists instead of reading a ``DedupRepo``."""
+    hold) with its ``workloads()``/``versions()``/``version_count()``
+    overridden to return fixed answers instead of reading a ``DedupRepo``."""
 
     def __init__(
         self,
@@ -62,6 +67,7 @@ class FakeCatalog(Catalog):
         *,
         workloads: list[Workload] | None = None,
         versions: list[Version] | None = None,
+        version_count: int = 0,
     ) -> None:
         dedup_repo = cast(DedupRepo, FakeDedupRepo())
         super().__init__(
@@ -73,12 +79,16 @@ class FakeCatalog(Catalog):
         )
         self._fake_workloads = workloads or []
         self._fake_versions = versions or []
+        self._fake_version_count = version_count
 
     async def workloads(self) -> list[Workload]:
         return self._fake_workloads
 
     async def versions(self, workload: Workload, *, include_deleted: bool = False) -> list[Version]:
         return self._fake_versions
+
+    async def version_count(self) -> int:
+        return self._fake_version_count
 
 
 @faithful_to(Repository)
@@ -111,7 +121,7 @@ class FakeRepo:
     def workload_is_supported(self, workload: Workload) -> bool:
         return workload.workload_type in self._supported_types
 
-    async def locate(self, ref: object, *, raw: object = None) -> Frame:
+    async def locate(self, ref: object) -> Frame:
         assert self.frame is not None, "this test never set the frame its REF lands on"
         return self.frame
 
@@ -137,19 +147,49 @@ def patch_walked_frame(monkeypatch: pytest.MonkeyPatch, frame: Frame, repo: Fake
 
 
 @faithful_to(UnitProvider)
-class FlatProvider:
-    """``root`` with ``children`` directly below it and nothing deeper;
+class FlatProvider(UnitProvider):
+    """``root`` with ``children`` (and ``notes``) directly below it and nothing deeper;
     ``unit`` is never expected."""
 
-    def __init__(self, root_node: Node, children: list[Node]) -> None:
+    def __init__(
+        self,
+        root_node: Node,
+        children: list[Node],
+        notes: tuple[FolderNote, ...] = (),
+    ) -> None:
         self._root_node = root_node
         self._children = children
+        self._notes = notes
 
     def root(self) -> Node:
         return self._root_node
 
-    async def children(self, node: Node, offset: int = 0, limit: int | None = None) -> list[Node]:
-        return self._children if node == self._root_node else []
+    async def children(self, node: Node, offset: int = 0, limit: int | None = None) -> Page:
+        return Page(self._children, self._notes) if node == self._root_node else Page([])
 
-    async def unit(self, node: Node) -> Any:
+    async def _open(self, node: Node) -> Any:
         raise NotImplementedError
+
+
+@faithful_to(VersionViews)
+class DiskVersionViews:
+    """A version of disks' views: one provider, and what its disks hold as a machine
+    (``guest_calls`` counts the asks)."""
+
+    def __init__(self, provider: FlatProvider, guest: GuestInfo | None) -> None:
+        self._provider = provider
+        self._guest = guest
+        self.guest_calls = 0
+
+    def provider_for(self, ref: NodeRef) -> ClosableUnitProvider:
+        return cast(ClosableUnitProvider, self._provider)
+
+    async def guest(self) -> GuestInfo | None:
+        self.guest_calls += 1
+        return self._guest
+
+
+def located_in(views: DiskVersionViews, node: Node) -> VersionFrame:
+    """A ref that went into a version of disks and landed on ``node``."""
+    unused: Any = None
+    return VersionFrame(unused, unused, unused, cast(Any, views), Located(cast(Any, views), node))

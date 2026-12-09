@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+from support.composition import composition_root
 from support.format_builders import (
     encode_size_store,
     redundancy_blob_bytes,
@@ -22,6 +23,7 @@ from support.format_builders import (
     sizestore_region_pad,
 )
 from support.repo_builders import write_bucket, write_repo_info
+from synology_apm_repo.sdk import Admit
 from synology_apm_repo.sdk.dedup import verify_checks
 from synology_apm_repo.sdk.dedup.composition_reader import CompositionReader
 from synology_apm_repo.sdk.dedup.pool import BucketReader
@@ -45,6 +47,7 @@ from synology_apm_repo.sdk.format.const import REDUNDANCY_COVERAGE_COMPOSITION
 from synology_apm_repo.sdk.format.repo_info import RepoInfo
 from synology_apm_repo.sdk.identifiers import SessionId, StreamId
 from synology_apm_repo.sdk.storage.dircache import DirCache
+from synology_apm_repo.sdk.storage.generations import Generations
 from synology_apm_repo.sdk.storage.layout import RepoKind, RepoLayout
 from synology_apm_repo.sdk.storage.local import LocalFsStore
 from unit.sdk.pool_fakes import write_bucket_with_real_size_store_redundancy
@@ -66,7 +69,7 @@ class TestCheckCompositionHeaderMissing:
         """No ``c0`` sub-file at all (a ``c0`` that fails to parse is
         covered by ``test_units_verify_reachable_composition.py``)."""
         store = LocalFsStore(tmp_path)
-        reader = CompositionReader(store, DirCache(store), "Composition", StreamId(7), SessionId(3))
+        reader = CompositionReader(composition_root(store, DirCache(store)), StreamId(7), SessionId(3))
         finding = await check_composition_header(reader, path="some/path")
         assert finding is not None
         assert finding.stage is Stage.COMPOSITION
@@ -76,7 +79,7 @@ class TestCheckCompositionHeaderMissing:
 class TestCheckMapAndAttrCrcEmpty:
     async def test_zero_map_num_short_circuits_with_no_read(self, tmp_path: Path) -> None:
         store = LocalFsStore(tmp_path)  # empty -- any real read would raise NotFoundError
-        reader = CompositionReader(store, DirCache(store), "Composition", StreamId(7), SessionId(3))
+        reader = CompositionReader(composition_root(store, DirCache(store)), StreamId(7), SessionId(3))
         record_head = RecordHead(
             status=CompositionStatus.COMPLETE, map_num=0, map_crc=0, mode=0, attr_leng=0, attr_crc=0
         )
@@ -100,7 +103,14 @@ class TestCheckChunkCiphertextCrcErrors:
 
         real_read = LocalFsStore.read
 
-        async def flaky_read(self: LocalFsStore, read_path: str, offset: int = 0, length: int | None = None) -> bytes:
+        async def flaky_read(
+            self: LocalFsStore,
+            read_path: str,
+            offset: int = 0,
+            length: int | None = None,
+            *,
+            admit: Admit = Admit.CACHE,
+        ) -> bytes:
             if read_path.endswith("0.buk") and offset == 16384:  # the chunk-data read, not header/SizeStore/trailer
                 raise NotFoundError("simulated race: bucket file disappeared", ref=read_path)
             return await real_read(self, read_path, offset, length)
@@ -125,7 +135,12 @@ class TestCheckChunkCiphertextCrcErrors:
         real_read = LocalFsStore.read
 
         async def truncating_read(
-            self: LocalFsStore, read_path: str, offset: int = 0, length: int | None = None
+            self: LocalFsStore,
+            read_path: str,
+            offset: int = 0,
+            length: int | None = None,
+            *,
+            admit: Admit = Admit.CACHE,
         ) -> bytes:
             result = await real_read(self, read_path, offset, length)
             if read_path.endswith("0.buk") and offset > 16384:  # the ChunkCrcStore trailer read
@@ -154,7 +169,14 @@ class TestCheckChunkCiphertextCrcsErrors:
 
         real_read = LocalFsStore.read
 
-        async def flaky_read(self: LocalFsStore, read_path: str, offset: int = 0, length: int | None = None) -> bytes:
+        async def flaky_read(
+            self: LocalFsStore,
+            read_path: str,
+            offset: int = 0,
+            length: int | None = None,
+            *,
+            admit: Admit = Admit.CACHE,
+        ) -> bytes:
             if read_path.endswith("0.buk") and offset == 16384:  # the chunk-data read, not header/SizeStore/trailer
                 raise NotFoundError("simulated race: bucket file disappeared", ref=read_path)
             return await real_read(self, read_path, offset, length)
@@ -229,6 +251,11 @@ _DUMMY_REPO_INFO = RepoInfo(
 directly, without ``DedupRepo.open()`` reading a repo_info file."""
 
 
+def _repo(store: LocalFsStore, layout: RepoLayout) -> DedupRepo:
+    """A repository over ``store`` built without ``DedupRepo.open()`` reading its repo_info."""
+    return DedupRepo(store, layout, _DUMMY_REPO_INFO, DirCache(store), Generations(store, layout, DirCache(store)))
+
+
 class TestCheckRepoInfo:
     """``check_repo_info``'s generation choice and its three failure
     branches: the lookup, the file read, and the parse."""
@@ -245,13 +272,13 @@ class TestCheckRepoInfo:
         )
         store = LocalFsStore(tmp_path)
         layout = RepoLayout(kind=RepoKind.OBJECT_STORE, repo_root="")
-        repo = DedupRepo(store, layout, _DUMMY_REPO_INFO, DirCache(store))
+        repo = _repo(store, layout)
 
         assert await check_repo_info(repo) == []
 
     async def test_no_repo_info_file_at_all_is_file_missing(self, tmp_path: Path) -> None:
         store = LocalFsStore(tmp_path)  # empty -- resolve_seq_path itself raises NotFoundError
-        repo = DedupRepo(store, _VAULT_LAYOUT, _DUMMY_REPO_INFO, DirCache(store))
+        repo = _repo(store, _VAULT_LAYOUT)
 
         findings = await check_repo_info(repo)
 
@@ -267,13 +294,15 @@ class TestCheckRepoInfo:
         store = LocalFsStore(tmp_path)
         real_read = LocalFsStore.read
 
-        async def flaky_read(self: LocalFsStore, path: str, offset: int = 0, length: int | None = None) -> bytes:
+        async def flaky_read(
+            self: LocalFsStore, path: str, offset: int = 0, length: int | None = None, *, admit: Admit = Admit.CACHE
+        ) -> bytes:
             if path == "repo_info":
                 raise NotFoundError("simulated race: repo_info disappeared", ref=path)
             return await real_read(self, path, offset, length)
 
         monkeypatch.setattr(LocalFsStore, "read", flaky_read)
-        repo = DedupRepo(store, _VAULT_LAYOUT, _DUMMY_REPO_INFO, DirCache(store))
+        repo = _repo(store, _VAULT_LAYOUT)
 
         findings = await check_repo_info(repo)
 
@@ -287,7 +316,7 @@ class TestCheckRepoInfo:
         raw[0] ^= 0xFF  # bad magic
         (tmp_path / "repo_info").write_bytes(bytes(raw))
         store = LocalFsStore(tmp_path)
-        repo = DedupRepo(store, _VAULT_LAYOUT, _DUMMY_REPO_INFO, DirCache(store))
+        repo = _repo(store, _VAULT_LAYOUT)
 
         findings = await check_repo_info(repo)
 
@@ -299,7 +328,7 @@ class TestCheckRepoInfo:
 class TestCheckRecordHeadDataMissing:
     async def test_no_subfile_at_all_is_data_missing(self, tmp_path: Path) -> None:
         store = LocalFsStore(tmp_path)
-        reader = CompositionReader(store, DirCache(store), "Composition", StreamId(7), SessionId(3))
+        reader = CompositionReader(composition_root(store, DirCache(store)), StreamId(7), SessionId(3))
 
         finding, record_head = await check_record_head(reader, 64, path="some/path")
 
@@ -325,7 +354,7 @@ class TestVerifyChunkMapCrcThreaded:
 class TestCheckMapAndAttrCrcErrors:
     async def _reader(self, tmp_path: Path) -> CompositionReader:
         store = LocalFsStore(tmp_path)
-        return CompositionReader(store, DirCache(store), "Composition", StreamId(7), SessionId(3))
+        return CompositionReader(composition_root(store, DirCache(store)), StreamId(7), SessionId(3))
 
     async def test_read_failure_is_data_missing(self, tmp_path: Path) -> None:
         reader = await self._reader(tmp_path)  # no c0 file at all -- read_at raises NotFoundError
@@ -441,7 +470,14 @@ class TestCheckBucketStructureErrors:
 
         real_read = LocalFsStore.read
 
-        async def flaky_read(self: LocalFsStore, read_path: str, offset: int = 0, length: int | None = None) -> bytes:
+        async def flaky_read(
+            self: LocalFsStore,
+            read_path: str,
+            offset: int = 0,
+            length: int | None = None,
+            *,
+            admit: Admit = Admit.CACHE,
+        ) -> bytes:
             if read_path.endswith("0.buk") and offset > 16384:  # the ChunkCrcStore trailer read
                 raise NotFoundError("simulated race: bucket file disappeared", ref=read_path)
             return await real_read(self, read_path, offset, length)
@@ -464,7 +500,12 @@ class TestCheckBucketStructureErrors:
         real_read = LocalFsStore.read
 
         async def truncating_read(
-            self: LocalFsStore, read_path: str, offset: int = 0, length: int | None = None
+            self: LocalFsStore,
+            read_path: str,
+            offset: int = 0,
+            length: int | None = None,
+            *,
+            admit: Admit = Admit.CACHE,
         ) -> bytes:
             result = await real_read(self, read_path, offset, length)
             if read_path.endswith("0.buk") and offset > 16384:
@@ -572,7 +613,12 @@ class TestCheckChunkCiphertextCrcMismatchAndSuccess:
         raw = await reader.read_raw_chunks([0])
 
         async def always_missing(
-            self: LocalFsStore, read_path: str, offset: int = 0, length: int | None = None
+            self: LocalFsStore,
+            read_path: str,
+            offset: int = 0,
+            length: int | None = None,
+            *,
+            admit: Admit = Admit.CACHE,
         ) -> bytes:
             raise NotFoundError("simulated race: bucket file disappeared", ref=read_path)
 
@@ -591,7 +637,14 @@ class TestCheckChunkCiphertextCrcMismatchAndSuccess:
         reader = await BucketReader.open(store, "Pool/0/0.buk")
         raw = await reader.read_raw_chunks([0])
 
-        async def truncated(self: LocalFsStore, read_path: str, offset: int = 0, length: int | None = None) -> bytes:
+        async def truncated(
+            self: LocalFsStore,
+            read_path: str,
+            offset: int = 0,
+            length: int | None = None,
+            *,
+            admit: Admit = Admit.CACHE,
+        ) -> bytes:
             return b"\x00"  # far short of the 4 bytes one ChunkCrcStore entry needs
 
         with pytest.MonkeyPatch.context() as monkeypatch:

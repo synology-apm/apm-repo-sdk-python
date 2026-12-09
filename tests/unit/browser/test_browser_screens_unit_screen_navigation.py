@@ -11,10 +11,12 @@ from textual.widgets import Tree
 from support.fakes import faithful_to
 from support.model_factories import make_version
 from support.pilot import move_cursor_to, wait_until
+from support.refs import browse_ref
 from synology_apm_repo.browser.screens.unit_file_table import FileTable
 from synology_apm_repo.browser.screens.unit_screen import UnitScreen
-from synology_apm_repo.sdk.units.base import Node, UnitProvider
-from synology_apm_repo.sdk.units.node_ref import NodeRef
+from synology_apm_repo.sdk import Page
+from synology_apm_repo.sdk.units.base import Node
+from synology_apm_repo.sdk.units.unit_provider import UnitProvider
 from unit.browser.unit_screen_fakes import (
     ConfigurableProvider,
     FakeApp,
@@ -24,8 +26,8 @@ from unit.browser.unit_screen_fakes import (
 
 
 async def test_selecting_a_subfolder_row_in_the_file_table_syncs_the_folder_tree() -> None:
-    root_ref = NodeRef("repo", ("root",))
-    folder_ref = NodeRef("repo", ("root", "folder"))
+    root_ref = browse_ref("repo", "root")
+    folder_ref = browse_ref("repo", "root", "folder")
     root = Node(ref=root_ref, name="root", is_leaf=False)
     folder = Node(ref=folder_ref, name="folder", is_leaf=False)
     leaf = leaf_node("item.bin", "item")
@@ -52,11 +54,11 @@ async def test_selecting_a_file_table_row_syncs_the_tree_cursor_even_through_a_c
     """Activating a file-table row beneath a collapsed ancestor re-expands
     the ancestors so the tree cursor follows (``move_cursor_keyed`` no-ops
     otherwise)."""
-    root_ref = NodeRef("repo", ("root",))
-    b_ref = NodeRef("repo", ("root", "b"))
-    c_ref = NodeRef("repo", ("root", "b", "c"))
-    d_ref = NodeRef("repo", ("root", "b", "c", "d"))
-    e_ref = NodeRef("repo", ("root", "b", "c", "e"))
+    root_ref = browse_ref("repo", "root")
+    b_ref = browse_ref("repo", "root", "b")
+    c_ref = browse_ref("repo", "root", "b", "c")
+    d_ref = browse_ref("repo", "root", "b", "c", "d")
+    e_ref = browse_ref("repo", "root", "b", "c", "e")
     root = Node(ref=root_ref, name="root", is_leaf=False)
     b = Node(ref=b_ref, name="b", is_leaf=False)
     c = Node(ref=c_ref, name="c", is_leaf=False)
@@ -101,15 +103,15 @@ async def test_selecting_a_file_table_row_syncs_the_tree_cursor_even_through_a_c
 
 
 async def test_first_time_enter_on_an_unloaded_folder_anchors_the_spinner_on_the_file_table() -> None:
-    root_ref = NodeRef("repo", ("root",))
-    folder_ref = NodeRef("repo", ("root", "folder"))
+    root_ref = browse_ref("repo", "root")
+    folder_ref = browse_ref("repo", "root", "folder")
     root = Node(ref=root_ref, name="root", is_leaf=False)
     folder = Node(ref=folder_ref, name="folder", is_leaf=False)
     gate = asyncio.Event()
 
     @faithful_to(UnitProvider)
     class _GatedProvider(ConfigurableProvider):
-        async def children(self, node: Node, offset: int = 0, limit: int | None = None) -> list[Node]:
+        async def children(self, node: Node, offset: int = 0, limit: int | None = None) -> Page:
             if node.ref == folder_ref:
                 await gate.wait()
             return await super().children(node, offset=offset, limit=limit)
@@ -140,9 +142,9 @@ async def test_loading_a_sibling_folder_does_not_rebuild_the_currently_selected_
 ) -> None:
     """An unrelated sibling's fetch does not rebuild the selected folder's
     file table (``DataTable.clear()`` would reset its scroll position)."""
-    root_ref = NodeRef("repo", ("root",))
-    folder_a_ref = NodeRef("repo", ("root", "a"))
-    folder_b_ref = NodeRef("repo", ("root", "b"))
+    root_ref = browse_ref("repo", "root")
+    folder_a_ref = browse_ref("repo", "root", "a")
+    folder_b_ref = browse_ref("repo", "root", "b")
     root = Node(ref=root_ref, name="root", is_leaf=False)
     folder_a = Node(ref=folder_a_ref, name="a", is_leaf=False)
     folder_b = Node(ref=folder_b_ref, name="b", is_leaf=False)
@@ -181,8 +183,8 @@ async def test_loading_a_sibling_folder_does_not_rebuild_the_currently_selected_
 
 
 async def test_selected_node_reads_the_currently_focused_widget() -> None:
-    root_ref = NodeRef("repo", ("root",))
-    folder_ref = NodeRef("repo", ("root", "folder"))
+    root_ref = browse_ref("repo", "root")
+    folder_ref = browse_ref("repo", "root", "folder")
     root = Node(ref=root_ref, name="root", is_leaf=False)
     folder = Node(ref=folder_ref, name="folder", is_leaf=False)
     leaf = leaf_node("item.bin", "item")
@@ -211,7 +213,7 @@ async def test_selected_node_reads_the_currently_focused_widget() -> None:
 
 
 async def test_selected_node_falls_back_to_the_detail_pane_when_focus_is_elsewhere() -> None:
-    root_ref = NodeRef("repo", ("root",))
+    root_ref = browse_ref("repo", "root")
     root = Node(ref=root_ref, name="root", is_leaf=False)
     leaf = leaf_node("item.bin", "item")
     provider = ConfigurableProvider(root, {str(root_ref): [leaf]})
@@ -238,7 +240,7 @@ async def test_selected_node_falls_back_to_the_detail_pane_when_focus_is_elsewhe
 async def test_refresh_clears_the_detail_panes_stale_fallback_node() -> None:
     """``RootRequested`` (refresh/verbose reload) clears the model's detail,
     so ``_selected_node()`` does not fall back to a node from the closed provider."""
-    root_ref = NodeRef("repo", ("root",))
+    root_ref = browse_ref("repo", "root")
     root = Node(ref=root_ref, name="root", is_leaf=False)
     leaf = leaf_node("item.bin", "item")
     provider = ConfigurableProvider(root, {str(root_ref): [leaf]})

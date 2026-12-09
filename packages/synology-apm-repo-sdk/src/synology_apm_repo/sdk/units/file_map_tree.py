@@ -13,10 +13,10 @@ import dataclasses
 from collections import defaultdict
 from typing import override
 
-from .._util.closing import AsyncClosing
 from ..dedup.repository import DedupRepo
 from ..units.provider_kit import not_restorable, paginate
-from .base import Node, RestorableUnit, UnitKind
+from ..units.unit_provider import ClosableUnitProvider
+from .base import Node, Page, RestorableUnit, UnitKind
 from .node_ref import NodeRef
 
 # For one prefix ("" for the tree root, otherwise a "/"-joined ancestor
@@ -42,7 +42,7 @@ class _Path:
     path: str
 
 
-class FileMapTreeProvider(AsyncClosing):
+class FileMapTreeProvider(ClosableUnitProvider):
     """``ClosableUnitProvider`` that turns ``db/file_map``'s ``path`` column — treated
     as ``/``-separated segments — directly into a browsable tree, one leaf
     per row. It reads through the repository's own connections, so closing
@@ -83,13 +83,15 @@ class FileMapTreeProvider(AsyncClosing):
         self._paths = None
         self._child_index = None
 
+    @override
     def root(self) -> Node:
         """The ``file_map`` root. No I/O."""
         return Node(ref=NodeRef.raw(self._repo.layout.repo_root, ""), name="/", is_leaf=False, handle=_Prefix(""))
 
-    async def children(self, node: Node, offset: int = 0, limit: int | None = None) -> list[Node]:
+    @override
+    async def children(self, node: Node, offset: int = 0, limit: int | None = None) -> Page:
         if not isinstance(node.handle, _Prefix):
-            return []
+            return Page([])
         prefix = node.handle.prefix
         # Normalized to match _index()'s prefix keys.
         prefix_parts = [p for p in prefix.split("/") if p]
@@ -119,10 +121,11 @@ class FileMapTreeProvider(AsyncClosing):
                     handle=_Path(full_path),
                 )
             )
-        return paginate(nodes, offset, limit)
+        return Page(paginate(nodes, offset, limit))
 
-    async def unit(self, node: Node) -> RestorableUnit:
+    @override
+    async def _open(self, node: Node) -> RestorableUnit:
         if not isinstance(node.handle, _Path):
             not_restorable("node", node.name)
         content = await self._repo.open_file(node.handle.path)
-        return RestorableUnit.of(node, content, kind=UnitKind.RAW_OBJECT, size=content.size)
+        return RestorableUnit.from_node(node, content, kind=UnitKind.RAW_OBJECT, size=content.size)

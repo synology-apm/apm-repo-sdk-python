@@ -95,7 +95,7 @@ async def _verify_connectivity(state: CliState, backend: BackendKind, fields: di
         store = await store_from_fields(backend, fields)
     except ProfileFieldError as exc:
         fail(f"connectivity check failed: {exc}", cause=exc)
-    async with cli_session(state, error_prefix=lambda: "connectivity check failed: ") as cli:
+    async with cli_session(state, error_context=lambda message: f"connectivity check failed: {message}") as cli:
         repos = await cli.session.open(store, progress=cli.progress, trace=cli.trace)
     return len(repos)
 

@@ -28,7 +28,7 @@ from synology_apm_repo.browser.strings import (
 )
 from synology_apm_repo.browser.widgets.progress_hint import StaticTextSink
 from synology_apm_repo.browser.widgets.worker_progress import work
-from synology_apm_repo.sdk import ApmRepoError, VerifyLevel
+from synology_apm_repo.sdk import ApmRepoError, VerifyLevel, VerifyOptions
 from synology_apm_repo.sdk.presentation import (
     Progress,
     ProgressMeter,
@@ -108,9 +108,9 @@ class DiagnosticsScreen(NavigableScreen):
         try:
             if level is VerifyLevel.FULL:
                 meter = ProgressMeter(callback=self._on_verify_progress)
-                summary = summarize_findings(await repo.verify(level, progress=meter.update))
+                summary = summarize_findings(await repo.verify(VerifyOptions(level), progress=meter.update))
             else:
-                summary = summarize_findings(await repo.verify(level))
+                summary = summarize_findings(await repo.verify(VerifyOptions(level)))
         except ApmRepoError as exc:
             show_error(self, "#diag-status", str(exc))
             return

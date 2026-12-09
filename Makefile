@@ -55,8 +55,9 @@ coverage-gate: ## CI: combine the pytest legs' .coverage.<OS>-<python> files, ga
 audit: audit-advisories check-lock-sources ## Dependency checks: known advisories (pip-audit) and where every locked package comes from
 
 audit-advisories: ## Audit every locked dependency, all groups, against the PyPI advisory database (needs network)
+	@# --no-emit-local: a dependency built from a local checkout has no release to audit or hash.
 	@T=$$(mktemp) && trap 'rm -f "$$T"' EXIT && \
-	uv export --frozen --all-packages --all-groups --no-emit-workspace --quiet -o "$$T" && \
+	uv export --frozen --all-packages --all-groups --no-emit-workspace --no-emit-local --quiet -o "$$T" && \
 	uv run pip-audit -r "$$T" --disable-pip --require-hashes --progress-spinner off
 
 check-lock-sources: ## Verify every package in uv.lock comes from PyPI or the workspace
@@ -98,14 +99,16 @@ whl: ## Build wheel + sdist → dist/ (skips test)
 		echo ""; \
 	done
 
-docs: ## Build Sphinx API docs → docs/_build/html (nitpicky; any warning fails the build)
+docs: ## Build Sphinx API docs → docs/_build/html (nitpicky; any warning fails the build). Syncs the docs group first; UV_NO_SYNC=1 only checks it is installed
 	$(MAKE) -C docs html O="-n -W --keep-going"
 
 # --matrix os:ubuntu-latest: act has no Windows/macOS runners, and act 0.2.89
 # mis-evaluates `runs-on: ${{ matrix.os }}` for every leg once ubuntu-latest is
 # one of the values (empty image or the wrong OS) unless the matrix is filtered.
+# A checkout may set ACT_SIMULATION_RUNNER to a command that runs this target in another tree.
 github-act-simulation: ## Locally test docs.yml's build job, then release.yml's verified+ci+advisories+gate+build+verify-dist jobs, via `act` (needs act + Docker; never runs deploy/publish-*/github-release)
-	@T=$$(mktemp -d) && trap 'rm -rf "$$T"' EXIT && \
+	@if [ -n "$(ACT_SIMULATION_RUNNER)" ]; then exec $(ACT_SIMULATION_RUNNER); fi; \
+	T=$$(mktemp -d) && trap 'rm -rf "$$T"' EXIT && \
 	echo '{"ref": "refs/heads/main"}' > "$$T/docs-event.json" && \
 	act push -W .github/workflows/docs.yml -j build \
 		--eventpath "$$T/docs-event.json" \
@@ -124,3 +127,4 @@ clean: ## Remove dist/ and the coverage/docs build artifacts
 
 clean-caches: ## Remove the mypy/ruff/pytest caches (CI restores .mypy_cache, so `clean` leaves them alone)
 	rm -rf .mypy_cache/ .ruff_cache/ .pytest_cache/
+

@@ -82,19 +82,18 @@ def test_safe_of_repr_keeps_the_isolate_marks_invisible() -> None:
 @pytest.mark.parametrize(
     ("value", "expected"),
     [
-        # Stripping the ESC byte defangs the sequence; the leftover "[31m"
+        # Escaping the ESC byte defangs the sequence; the leftover "[31m"
         # is not tag-shaped, so bracket escaping renders it literally.
-        pytest.param("\x1b[31mred\x1b[0m", r"\[31mred\[0m", id="an_ansi_escape_sequence_loses_its_esc_byte"),
-        pytest.param("ding\x07!", "ding!", id="a_bell_character_is_stripped"),
-        pytest.param("abc\x08def", "abcdef", id="a_backspace_character_is_stripped"),
-        pytest.param("a\x00b", "ab", id="a_null_byte_is_stripped"),
-        pytest.param("a\x7fb", "ab", id="a_del_character_is_stripped"),
-        pytest.param("a\tb\nc\rd", "a\tb\nc\rd", id="tab_newline_and_carriage_return_are_left_alone"),
-        # An ESC byte right next to a bracket doesn't interfere with its escaping.
         pytest.param(
-            "\x1b[not a tag]", r"\[not a tag]", id="control_characters_are_stripped_before_bracket_escaping_runs"
+            "\x1b[31mred\x1b[0m", r"\u{1b}\[31mred\u{1b}\[0m", id="an_ansi_escape_sequence_has_its_esc_byte_escaped"
         ),
+        pytest.param("ding\x07!", r"ding\u{7}!", id="a_bell_character_is_escaped"),
+        pytest.param("a\x00b", r"a\0b", id="a_null_byte_is_escaped"),
+        pytest.param("a\x7fb\x85", r"a\u{7f}b\u{85}", id="del_and_c1_characters_are_escaped"),
+        pytest.param("a\u202eb", r"a\u{202e}b", id="a_bidi_override_is_escaped"),
+        pytest.param("a\rb", r"a\rb", id="a_carriage_return_is_escaped"),
+        pytest.param("a\tb\nc\x1b", "a\tb\nc\\u{1b}", id="tab_and_newline_are_left_alone"),
     ],
 )
-def test_control_characters_are_stripped(value: str, expected: str) -> None:
+def test_invisible_characters_are_escaped_as_visible_escapes_them(value: str, expected: str) -> None:
     assert safe(value) == expected

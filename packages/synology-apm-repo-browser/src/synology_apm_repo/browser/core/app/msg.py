@@ -6,16 +6,21 @@ import dataclasses
 
 from synology_apm_repo.browser.core.app.model import ExportTarget, JobOutcome
 from synology_apm_repo.browser.core.keys import JobId
+from synology_apm_repo.sdk import Unused
+from synology_apm_repo.sdk.export import Holes
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class StartExport:
     """Dispatched by ``ExportScreen`` on Export/Enter. ``dst_text`` is the
-    raw destination text; ``update()`` validates it."""
+    raw destination text; ``update()`` validates it. ``holes`` and ``unused`` are how
+    the export writes what holds no data and reads a disk image (the app's
+    ``default_holes``/``default_unused``)."""
 
     target: ExportTarget
     dst_text: str
-    sparse: bool
+    holes: Holes
+    unused: Unused
 
 
 @dataclasses.dataclass(frozen=True, slots=True)

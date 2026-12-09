@@ -1,6 +1,5 @@
 """The shared chunk-map walking engine: bucket-major (physical-order)
-export, plus the run splitting and bucket decode ``DedupFile.read`` and
-``verify`` reuse.
+export, plus the run splitting ``DedupFile.read`` and ``verify`` reuse.
 
 ``plan_chunks_windowed`` (Pass 1) groups each ``DATA`` chunk placement by
 the ``(stream_id, bucket_id)`` it physically lives in, as compact
@@ -23,14 +22,16 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterat
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from ..asynccache import Admit
 from ..concurrency import first_failure
 from ..format.addressing import ChunkAddress
 from ..format.const import BUCKET_MAX_CHUNK_NUM, FIXED_CHUNK_LENGTH
 from ..identifiers import BucketId, ChunkIdx, StreamId
-from .extent import DataExtent, ExtentKind, GapExtent
+from .extent import DataExtent, ExtentKind, GapExtent, Spans, spans_within
 from .pool import DECODE_BLOCK_CHUNKS, BucketReader, BucketReaderCache, ChunkBlockCallback, Pool
 
 if TYPE_CHECKING:
+    from ..format.composition import RecordHead
     from .dedup_file import DedupFile
 
 
@@ -158,10 +159,12 @@ async def _walk_extents(
     end: int,
     window_start: int,
     write_zero_fill: Callable[[int, int], Awaitable[None]] | None,
+    within: Spans | None = None,
 ) -> AsyncIterator[_GapDelta | _DataRun]:
     """The extent walk ``plan_chunks_windowed`` builds on: one ``_GapDelta``
     per ``HOLE``/``ZERO`` extent (resolved immediately) and one unsplit
-    ``_DataRun`` per maximal run of a ``DATA`` extent."""
+    ``_DataRun`` per maximal run of a ``DATA`` extent; with ``within``, a run's
+    chunks outside it are a hole (``_GapDelta``, resolved immediately) instead."""
     async for extent in base._extents(start, end):  # noqa: SLF001
         if extent.kind is not ExtentKind.DATA:
             holes_delta, zeros_delta = await _handle_gap_extent(extent, start, end, window_start, write_zero_fill)
@@ -174,7 +177,50 @@ async def _walk_extents(
         for start_addr, run_len, k_start in iter_chunk_runs(extent.addr, extent.map_num, first_k, last_k):
             dest_offset = local_off + k_start * FIXED_CHUNK_LENGTH
             key = (start_addr.stream_id, start_addr.bucket_id)
-            yield _DataRun(key, ChunkRun(start_addr.chunk_idx, run_len, dest_offset))
+            if within is None:
+                yield _DataRun(key, ChunkRun(start_addr.chunk_idx, run_len, dest_offset))
+                continue
+            run_start = extent.offset + k_start * FIXED_CHUNK_LENGTH
+            async for event in _masked_run(
+                key, start_addr, run_len, run_start, dest_offset, within, start, end, write_zero_fill
+            ):
+                yield event
+
+
+async def _masked_run(
+    key: tuple[StreamId, BucketId],
+    addr: ChunkAddress,
+    length: int,
+    run_start: int,
+    dest_offset: int,
+    within: Spans,
+    start: int,
+    end: int,
+    write_zero_fill: Callable[[int, int], Awaitable[None]] | None,
+) -> AsyncIterator[_GapDelta | _DataRun]:
+    """A run of ``length`` chunks from ``addr``, at base offset ``run_start``: the
+    chunks ``within`` touches as ``_DataRun`` events (a chunk partly inside whole), the rest
+    of it inside ``[start, end)`` as holes."""
+    run_end = run_start + length * FIXED_CHUNK_LENGTH
+    pieces: list[tuple[int, int]] = []  # chunk indexes [i, j) within the run
+    for a, b in spans_within(within, run_start, run_end):
+        i, j = (a - run_start) // FIXED_CHUNK_LENGTH, -(-(b - run_start) // FIXED_CHUNK_LENGTH)
+        if pieces and i <= pieces[-1][1]:
+            pieces[-1] = (pieces[-1][0], max(pieces[-1][1], j))
+        else:
+            pieces.append((i, j))
+    pos = 0
+    for i, j in [*pieces, (length, length)]:
+        if i > pos:
+            lo = max(run_start + pos * FIXED_CHUNK_LENGTH, start)
+            hi = min(run_start + i * FIXED_CHUNK_LENGTH, end)
+            if hi > lo:
+                if write_zero_fill is not None:
+                    await write_zero_fill(dest_offset + lo - run_start, hi - lo)
+                yield _GapDelta(hi - lo, 0)
+        if j > i:
+            yield _DataRun(key, ChunkRun(addr.advance(i).chunk_idx, j - i, dest_offset + i * FIXED_CHUNK_LENGTH))
+        pos = j
 
 
 DEFAULT_WINDOW_ENTRIES = 1 << 20
@@ -190,6 +236,7 @@ async def plan_chunks_windowed(
     *,
     write_zero_fill: Callable[[int, int], Awaitable[None]] | None,
     max_entries: int = DEFAULT_WINDOW_ENTRIES,
+    within: Spans | None = None,
 ) -> AsyncIterator[ChunkPlan]:
     """One extent walk: ``DATA`` chunks are grouped as ``ChunkRun``\\ s for
     ``exec_chunks``; ``ZERO``/``HOLE`` regions are resolved immediately by
@@ -206,6 +253,9 @@ async def plan_chunks_windowed(
     ``DATA`` extent is not, because chunks are the atomic decode unit: any
     chunk overlapping ``[start, end)`` is decoded in full.
 
+    With ``within`` (``[a, b)`` spans of the base file), only the ``DATA``
+    chunks it touches are planned; the rest are holes, resolved as a gap is.
+
     Raises:
         ValueError: ``window_start`` is not a multiple of
             ``FIXED_CHUNK_LENGTH``, or is past ``start``.
@@ -215,7 +265,7 @@ async def plan_chunks_windowed(
     holes = zeros = 0
     window_entries = 0
     yielded_any = False
-    async for event in _walk_extents(base, start, end, window_start, write_zero_fill):
+    async for event in _walk_extents(base, start, end, window_start, write_zero_fill, within):
         if isinstance(event, _GapDelta):
             holes += event.holes
             zeros += event.zeros
@@ -245,13 +295,16 @@ async def plan_chunks_windowed(
         yield ChunkPlan(groups=groups, holes=holes, zeros=zeros)
 
 
-async def iter_bucket_keys(base: DedupFile, start: int, end: int) -> AsyncIterator[tuple[StreamId, BucketId]]:
+async def iter_bucket_keys(
+    base: DedupFile, start: int, end: int, *, record_head: RecordHead | None = None
+) -> AsyncIterator[tuple[StreamId, BucketId]]:
     """Every ``(stream_id, bucket_id)`` a ``DATA`` chunk of ``[start, end)``
     lives in, in walk order, without building a plan; a key may repeat
     across extents. An extent spanning a whole repeat cycle is resolved from
     its ``map_num``-chunk template once rather than per repetition.
+    ``record_head`` is ``DedupFile.record()``'s.
     """
-    async for extent in base._extents(start, end):  # noqa: SLF001
+    async for extent in base._extents(start, end, record_head=record_head):  # noqa: SLF001
         if extent.kind is not ExtentKind.DATA:
             continue
         first_k, last_k = data_extent_k_bounds(extent, start, end)
@@ -305,7 +358,7 @@ def merge_overlapping_ranges(ranges: Iterable[tuple[int, int]]) -> list[tuple[in
 
     Two ``ChunkRun``\\ s of one bucket can reference overlapping physical
     ranges (dedup). The result is the sorted, duplicate-free request
-    ``BucketReader.read_chunks``/``read_chunk_blocks`` require.
+    ``BucketReader.read_chunk_blocks`` requires.
     """
     merged: list[tuple[int, int]] = []
     for start, length in sorted(ranges):
@@ -316,23 +369,6 @@ def merge_overlapping_ranges(ranges: Iterable[tuple[int, int]]) -> list[tuple[in
         else:
             merged.append((start, length))
     return merged
-
-
-def ascending_runs(chunk_indices: list[int]) -> list[tuple[int, int]]:
-    """Sorted, distinct ``chunk_indices`` as ``(start, length)`` runs of
-    consecutive indices: ``merge_overlapping_ranges``' output shape, built in
-    one linear pass from indices instead of from ranges."""
-    runs: list[tuple[int, int]] = []
-    start = prev = -2
-    for idx in chunk_indices:
-        if idx != prev + 1:
-            if start >= 0:
-                runs.append((start, prev - start + 1))
-            start = idx
-        prev = idx
-    if start >= 0:
-        runs.append((start, prev - start + 1))
-    return runs
 
 
 async def _merge_and_flush_writes(
@@ -393,26 +429,6 @@ async def _merge_and_flush_writes(
         await flush()
 
 
-async def decode_bucket_chunks(
-    reader: BucketReader,
-    stream_id: StreamId,
-    bucket_id: BucketId,
-    ranges: Iterable[tuple[int, int]],
-    *,
-    pool: Pool,
-) -> dict[int, bytes | memoryview]:
-    """Every chunk in ``ranges`` (``(chunk_idx_start, length)``, overlap
-    allowed) of ``reader``'s bucket, decoded once each with merged reads and
-    ``pool``'s fingerprint policy applied, keyed by chunk index: for a
-    caller-bounded read (``DedupFile.read``) that keeps the chunks; a sweep
-    uses ``read_verified_blocks``.
-    """
-    decoded = await reader.read_chunks(stream_id, bucket_id, merge_overlapping_ranges(ranges))
-    # read_chunks() bypasses Pool.read_chunk(), so apply its fingerprint policy here.
-    await pool.verify_fingerprints(stream_id, bucket_id, decoded)
-    return decoded
-
-
 async def read_verified_blocks(
     reader: BucketReader,
     stream_id: StreamId,
@@ -428,7 +444,8 @@ async def read_verified_blocks(
     checked against ``pool``'s fingerprint policy before ``on_block`` gets
     it. The stored digests are read once for the whole request, once the
     first block is decoded: per-block checks add no ``.fgp`` reads, and a
-    range or decode failure surfaces before any fingerprint read.
+    range or decode failure surfaces before any fingerprint read. Its
+    callers sweep (an export, a verify), so its reads are ``Admit.PASS``.
     """
     loaded: list[dict[int, bytes] | None] = []
     loading = asyncio.Lock()
@@ -446,7 +463,7 @@ async def read_verified_blocks(
             pool.check_fingerprints(stream_id, bucket_id, chunks, expected)
         await on_block(block_ranges, chunks)
 
-    await reader.read_chunk_blocks(stream_id, bucket_id, ranges, _checked, semaphore=semaphore)
+    await reader.read_chunk_blocks(stream_id, bucket_id, ranges, _checked, admit=Admit.PASS, semaphore=semaphore)
 
 
 class _BlockPlacements:

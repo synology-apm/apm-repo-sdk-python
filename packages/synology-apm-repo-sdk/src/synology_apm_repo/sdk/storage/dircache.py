@@ -88,11 +88,11 @@ class DirCache:
     async def _build_listing(self, dir_path: str) -> _Listing:
         index: dict[str, list[str]] = {}
         sizes: dict[str, int] = {}
-        for name, size in await self._store.listdir(dir_path):
-            base, _ = split_seq_suffix(name)
-            index.setdefault(base, []).append(name)
-            if size is not None:
-                sizes[name] = size
+        for entry in await self._store.listdir(dir_path):
+            base, _ = split_seq_suffix(entry.name)
+            index.setdefault(base, []).append(entry.name)
+            if entry.size is not None:
+                sizes[entry.name] = entry.size
         return _Listing(grouped=index, sizes=sizes)
 
     def stats(self) -> CacheStats:

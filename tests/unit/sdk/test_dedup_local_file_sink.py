@@ -18,12 +18,14 @@ from synology_apm_repo.sdk.dedup import local_file_sink as local_file_sink_mod
 from synology_apm_repo.sdk.dedup.export_sink import AbortOutcome, WorkerTarget, run_sink_export
 from synology_apm_repo.sdk.dedup.local_file_sink import (
     _WRITER_QUEUE_SIZE,
+    Destination,
     LocalFileDescriptor,
     LocalFileSink,
     _DataJob,
     _GapJob,
     _WriterThread,
 )
+from synology_apm_repo.sdk.export import Holes
 
 
 class _GatedPwrite:
@@ -122,8 +124,8 @@ async def _write_one_byte(sink: LocalFileSink) -> None:
 class TestLocalFileSinkUnstaged:
     async def test_open_creates_the_file_at_its_full_size_and_its_missing_parents(self, tmp_path: Path) -> None:
         dst = tmp_path / "a" / "b" / "out.bin"
-        sink = LocalFileSink(dst, staged=False)
-        await sink.open(4096, sparse=True)
+        sink = LocalFileSink(dst, Destination.in_place())
+        await sink.open(4096, holes=Holes.LEAVE)
         await sink.commit()
         assert dst.stat().st_size == 4096
         assert dst.read_bytes() == bytes(4096)
@@ -131,15 +133,15 @@ class TestLocalFileSinkUnstaged:
     async def test_open_replaces_an_existing_file(self, tmp_path: Path) -> None:
         dst = tmp_path / "out.bin"
         dst.write_bytes(b"\xff" * 10_000)
-        sink = LocalFileSink(dst, staged=False)
-        await sink.open(100, sparse=True)
+        sink = LocalFileSink(dst, Destination.in_place())
+        await sink.open(100, holes=Holes.LEAVE)
         await sink.commit()
         assert dst.read_bytes() == bytes(100)
 
     async def test_writes_land_at_their_offsets_in_any_order(self, tmp_path: Path) -> None:
         dst = tmp_path / "out.bin"
-        sink = LocalFileSink(dst, staged=False)
-        await sink.open(12, sparse=True)
+        sink = LocalFileSink(dst, Destination.in_place())
+        await sink.open(12, holes=Holes.LEAVE)
         await sink.write_at(8, b"cccc")
         await sink.write_at(0, memoryview(b"aaaa"))
         await sink.write_zero(4, 4)
@@ -148,8 +150,8 @@ class TestLocalFileSinkUnstaged:
 
     async def test_zero_writes_overwrite_existing_bytes(self, tmp_path: Path) -> None:
         dst = tmp_path / "out.bin"
-        sink = LocalFileSink(dst, staged=False)
-        await sink.open(8, sparse=False)
+        sink = LocalFileSink(dst, Destination.in_place())
+        await sink.open(8, holes=Holes.ZERO)
         await sink.write_at(0, b"\xff" * 8)
         await sink.write_zero(2, 4)
         await sink.commit()
@@ -157,13 +159,13 @@ class TestLocalFileSinkUnstaged:
 
     async def test_worker_target_names_the_destination_itself(self, tmp_path: Path) -> None:
         dst = tmp_path / "out.bin"
-        target = LocalFileSink(dst, staged=False).worker_target()
+        target = LocalFileSink(dst, Destination.in_place()).worker_target()
         assert target == WorkerTarget(LocalFileDescriptor(str(dst)), 0)
 
     async def test_abort_keeps_a_file_that_has_data_in_it(self, tmp_path: Path) -> None:
         dst = tmp_path / "out.bin"
-        sink = LocalFileSink(dst, staged=False)
-        await sink.open(8, sparse=True)
+        sink = LocalFileSink(dst, Destination.in_place())
+        await sink.open(8, holes=Holes.LEAVE)
         await sink.write_at(0, b"abcd")
         outcome = await sink.abort()
         assert outcome == AbortOutcome(kept=True, ever_written=True)
@@ -171,8 +173,8 @@ class TestLocalFileSinkUnstaged:
 
     async def test_abort_removes_a_file_nothing_was_written_to(self, tmp_path: Path) -> None:
         dst = tmp_path / "out.bin"
-        sink = LocalFileSink(dst, staged=False)
-        await sink.open(8, sparse=True)
+        sink = LocalFileSink(dst, Destination.in_place())
+        await sink.open(8, holes=Holes.LEAVE)
         outcome = await sink.abort()
         assert outcome == AbortOutcome(kept=False, ever_written=False)
         assert not dst.exists()
@@ -188,7 +190,7 @@ class TestLocalFileSinkUnstaged:
 
         monkeypatch.setattr(local_file_sink_mod, "create_presized", _refuse)
         with pytest.raises(PermissionError, match="cannot open for writing"):
-            await run_sink_export(LocalFileSink(dst, staged=False), 8, sparse=True, body=_noop)
+            await run_sink_export(LocalFileSink(dst, Destination.in_place()), 8, holes=Holes.LEAVE, body=_noop)
         assert dst.read_bytes() == b"precious"
 
     async def test_abort_removes_the_file_when_open_failed_after_creating_it(
@@ -203,18 +205,18 @@ class TestLocalFileSinkUnstaged:
 
         monkeypatch.setattr(local_file_sink_mod, "create_presized", _fail_after_open)
         with pytest.raises(OSError, match="disk-full"):
-            await run_sink_export(LocalFileSink(dst, staged=False), 8, sparse=True, body=_noop)
+            await run_sink_export(LocalFileSink(dst, Destination.in_place()), 8, holes=Holes.LEAVE, body=_noop)
         assert not dst.exists()
 
     async def test_abort_before_open_reports_nothing_kept_or_written(self, tmp_path: Path) -> None:
-        sink = LocalFileSink(tmp_path / "never.bin", staged=False)
+        sink = LocalFileSink(tmp_path / "never.bin", Destination.in_place())
         assert await sink.abort() == AbortOutcome(kept=False, ever_written=False)
 
     async def test_abort_before_open_leaves_an_existing_part_file_alone(self, tmp_path: Path) -> None:
         dst = tmp_path / "out.bin"
-        leftover = LocalFileSink(dst, staged=True).path
+        leftover = LocalFileSink(dst).path
         leftover.write_bytes(b"from an earlier --keep-partial run")
-        sink = LocalFileSink(dst, staged=True, keep_partial=True)
+        sink = LocalFileSink(dst, Destination.new_file(keep_partial=True))
         assert await sink.abort() == AbortOutcome(kept=False, ever_written=False)
         assert leftover.read_bytes() == b"from an earlier --keep-partial run"
 
@@ -222,8 +224,8 @@ class TestLocalFileSinkUnstaged:
 class TestLocalFileSinkStaged:
     async def test_bytes_go_to_the_part_file_until_commit_renames_it(self, tmp_path: Path) -> None:
         dst = tmp_path / "out.bin"
-        sink = LocalFileSink(dst, staged=True)
-        await sink.open(4, sparse=True)
+        sink = LocalFileSink(dst)
+        await sink.open(4, holes=Holes.LEAVE)
         await sink.write_at(0, b"abcd")
         assert sink.path == tmp_path / "out.bin.part"
         assert not dst.exists()
@@ -233,13 +235,13 @@ class TestLocalFileSinkStaged:
 
     async def test_worker_target_names_the_part_file(self, tmp_path: Path) -> None:
         dst = tmp_path / "out.bin"
-        target = LocalFileSink(dst, staged=True).worker_target()
+        target = LocalFileSink(dst).worker_target()
         assert target == WorkerTarget(LocalFileDescriptor(str(tmp_path / "out.bin.part")), 0)
 
     async def test_abort_deletes_the_part_file_by_default(self, tmp_path: Path) -> None:
         dst = tmp_path / "out.bin"
-        sink = LocalFileSink(dst, staged=True)
-        await sink.open(4, sparse=True)
+        sink = LocalFileSink(dst)
+        await sink.open(4, holes=Holes.LEAVE)
         await sink.write_at(0, b"abcd")
         outcome = await sink.abort()
         assert outcome == AbortOutcome(kept=False, ever_written=True)
@@ -248,8 +250,8 @@ class TestLocalFileSinkStaged:
 
     async def test_abort_keeps_a_part_file_with_data_when_asked_to(self, tmp_path: Path) -> None:
         dst = tmp_path / "out.bin"
-        sink = LocalFileSink(dst, staged=True, keep_partial=True)
-        await sink.open(4, sparse=True)
+        sink = LocalFileSink(dst, Destination.new_file(keep_partial=True))
+        await sink.open(4, holes=Holes.LEAVE)
         await sink.write_at(0, b"abcd")
         outcome = await sink.abort()
         assert outcome == AbortOutcome(kept=True, ever_written=True)
@@ -257,8 +259,8 @@ class TestLocalFileSinkStaged:
 
     async def test_abort_removes_an_untouched_part_file_even_when_keeping_partials(self, tmp_path: Path) -> None:
         dst = tmp_path / "out.bin"
-        sink = LocalFileSink(dst, staged=True, keep_partial=True)
-        await sink.open(4, sparse=True)
+        sink = LocalFileSink(dst, Destination.new_file(keep_partial=True))
+        await sink.open(4, holes=Holes.LEAVE)
         outcome = await sink.abort()
         assert outcome == AbortOutcome(kept=False, ever_written=False)
         assert not (tmp_path / "out.bin.part").exists()
@@ -269,8 +271,8 @@ class TestLocalFileSinkStaged:
         """A cancellation landing while abort() stops the writer still lets it
         discard the part file, then propagates rather than being swallowed."""
         dst = tmp_path / "out.bin"
-        sink = LocalFileSink(dst, staged=True)
-        await sink.open(4, sparse=True)
+        sink = LocalFileSink(dst)
+        await sink.open(4, holes=Holes.LEAVE)
         await sink.write_at(0, b"abcd")
         real_close_writer = sink._close_writer
 
@@ -286,8 +288,8 @@ class TestLocalFileSinkStaged:
     async def test_abort_is_idempotent_and_repeats_its_outcome(self, tmp_path: Path) -> None:
         """``run_export`` aborts a failed export, and the CLI calls ``abort()``
         again for the outcome."""
-        sink = LocalFileSink(tmp_path / "out.bin", staged=True, keep_partial=True)
-        await sink.open(4, sparse=True)
+        sink = LocalFileSink(tmp_path / "out.bin", Destination.new_file(keep_partial=True))
+        await sink.open(4, holes=Holes.LEAVE)
         await sink.write_at(0, b"abcd")
         first = await sink.abort()
         second = await sink.abort()
@@ -296,8 +298,8 @@ class TestLocalFileSinkStaged:
 
     async def test_abort_after_commit_does_not_touch_the_committed_file(self, tmp_path: Path) -> None:
         dst = tmp_path / "out.bin"
-        sink = LocalFileSink(dst, staged=True)
-        await sink.open(4, sparse=True)
+        sink = LocalFileSink(dst)
+        await sink.open(4, holes=Holes.LEAVE)
         await sink.write_at(0, b"abcd")
         await sink.commit()
         await sink.abort()
@@ -307,15 +309,137 @@ class TestLocalFileSinkStaged:
         self, tmp_path: Path
     ) -> None:
         dst = tmp_path / "out.bin"
-        sink = LocalFileSink(dst, staged=False)
-        await sink.open(4, sparse=True)
+        sink = LocalFileSink(dst, Destination.in_place())
+        await sink.open(4, holes=Holes.LEAVE)
         await sink.commit()
         await sink.abort()
         assert dst.read_bytes() == bytes(4)
 
 
+async def _write(sink: LocalFileSink, data: bytes) -> None:
+    await sink.open(len(data), holes=Holes.LEAVE)
+    await sink.write_at(0, data)
+    await sink.commit()
+
+
+def _next_free(taken: Path) -> Path:
+    return taken.with_name(f"{taken.stem} (2){taken.suffix}")
+
+
+_NAMING = [Destination.new_file, Destination.in_staged_folder]
+
+
+class TestLocalFileSinkNames:
+    """Which name the file takes: a file already there is replaced only by
+    ``Destination.replace`` and ``in_place``; otherwise the file goes under ``rename``'s
+    name, or fails."""
+
+    @pytest.mark.parametrize("naming", _NAMING)
+    async def test_a_taken_name_is_left_alone_and_the_file_goes_under_the_name_rename_gives(
+        self, tmp_path: Path, naming: Callable[..., Destination]
+    ) -> None:
+        dst = tmp_path / "out.bin"
+        dst.write_bytes(b"theirs")
+        asked: list[Path] = []
+
+        def rename(taken: Path) -> Path:
+            asked.append(taken)
+            return _next_free(taken)
+
+        sink = LocalFileSink(dst, naming(rename=rename))
+        await _write(sink, b"ours")
+
+        assert dst.read_bytes() == b"theirs"
+        assert sink.destination == tmp_path / "out (2).bin"
+        assert (tmp_path / "out (2).bin").read_bytes() == b"ours"
+        assert asked == [dst]
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["out (2).bin", "out.bin"]
+
+    @pytest.mark.parametrize("naming", _NAMING)
+    async def test_without_rename_a_taken_name_fails_the_export(
+        self, tmp_path: Path, naming: Callable[..., Destination]
+    ) -> None:
+        dst = tmp_path / "out.bin"
+        dst.write_bytes(b"theirs")
+        sink = LocalFileSink(dst, naming())
+
+        with pytest.raises(FileExistsError):
+            await _write(sink, b"ours")
+        await sink.abort()
+
+        assert dst.read_bytes() == b"theirs"
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["out.bin"]
+
+    @pytest.mark.parametrize("how", [Destination.replace(), Destination.in_place()])
+    async def test_replacing_writes_over_a_file_there(self, tmp_path: Path, how: Destination) -> None:
+        dst = tmp_path / "out.bin"
+        dst.write_bytes(b"theirs, and longer")
+        sink = LocalFileSink(dst, how)
+
+        await _write(sink, b"ours")
+
+        assert (sink.destination, dst.read_bytes()) == (dst, b"ours")
+
+    async def test_a_taken_part_file_name_is_numbered_and_left_alone(self, tmp_path: Path) -> None:
+        dst = tmp_path / "out.bin"
+        (tmp_path / "out.bin.part").write_bytes(b"another export's")
+        sink = LocalFileSink(dst)
+
+        await sink.open(4, holes=Holes.LEAVE)
+        assert sink.path == tmp_path / "out.bin.2.part"
+        await sink.write_at(0, b"ours")
+        await sink.commit()
+
+        assert dst.read_bytes() == b"ours"
+        assert (tmp_path / "out.bin.part").read_bytes() == b"another export's"
+
+    async def test_a_name_taken_between_open_and_commit_takes_the_name_rename_gives(self, tmp_path: Path) -> None:
+        dst = tmp_path / "out.bin"
+        sink = LocalFileSink(dst, Destination.new_file(rename=_next_free))
+        await sink.open(4, holes=Holes.LEAVE)
+        await sink.write_at(0, b"ours")
+        dst.write_bytes(b"theirs")
+
+        await sink.commit()
+
+        assert dst.read_bytes() == b"theirs"
+        assert (sink.destination, (tmp_path / "out (2).bin").read_bytes()) == (tmp_path / "out (2).bin", b"ours")
+
+    async def test_replacing_a_name_taken_between_open_and_commit_writes_over_it(self, tmp_path: Path) -> None:
+        dst = tmp_path / "out.bin"
+        sink = LocalFileSink(dst, Destination.replace())
+        await sink.open(4, holes=Holes.LEAVE)
+        await sink.write_at(0, b"ours")
+        dst.write_bytes(b"theirs")
+
+        await sink.commit()
+
+        assert (sink.destination, dst.read_bytes()) == (dst, b"ours")
+        assert [p.name for p in tmp_path.iterdir()] == ["out.bin"]
+
+    async def test_in_a_staged_folder_a_failure_removes_the_file(self, tmp_path: Path) -> None:
+        dst = tmp_path / "out.bin"
+        sink = LocalFileSink(dst, Destination.in_staged_folder())
+        await sink.open(4, holes=Holes.LEAVE)
+        await sink.write_at(0, b"half")
+
+        assert await sink.abort() == AbortOutcome(kept=False, ever_written=True)
+        assert list(tmp_path.iterdir()) == []
+
+    async def test_in_a_staged_folder_a_kept_failure_is_left_as_a_part_file(self, tmp_path: Path) -> None:
+        dst = tmp_path / "out.bin"
+        sink = LocalFileSink(dst, Destination.in_staged_folder(keep_partial=True))
+        await sink.open(4, holes=Holes.LEAVE)
+        assert sink.path == dst
+        await sink.write_at(0, b"half")
+
+        assert await sink.abort() == AbortOutcome(kept=True, ever_written=True)
+        assert sink.path == tmp_path / "out.bin.part"
+        assert [p.name for p in tmp_path.iterdir()] == ["out.bin.part"]
+
+
 class TestLocalFileSinkDense:
-    """A dense export (``sparse=False``) reserves the whole file in ``open`` —
+    """A dense export (``holes=Holes.ZERO``) reserves the whole file in ``open`` —
     failing there when there is no room — and then has no zero-fill to write."""
 
     @staticmethod
@@ -345,9 +469,9 @@ class TestLocalFileSinkDense:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         reserved = self._preallocate_returning(monkeypatch, True)
-        sink = LocalFileSink(tmp_path / "out.bin", staged=False)
+        sink = LocalFileSink(tmp_path / "out.bin", Destination.in_place())
 
-        await sink.open(8192, sparse=False)
+        await sink.open(8192, holes=Holes.ZERO)
 
         assert [size for _, size in reserved] == [8192]
         assert sink.preallocated is True
@@ -360,8 +484,8 @@ class TestLocalFileSinkDense:
         ``write_zero`` itself always makes the range zero."""
         self._preallocate_returning(monkeypatch, True)
         dst = tmp_path / "out.bin"
-        sink = LocalFileSink(dst, staged=False)
-        await sink.open(8, sparse=False)
+        sink = LocalFileSink(dst, Destination.in_place())
+        await sink.open(8, holes=Holes.ZERO)
         await sink.write_at(0, b"\xff" * 8)
         await sink.write_zero(2, 4)
         await sink.commit()
@@ -372,9 +496,9 @@ class TestLocalFileSinkDense:
     ) -> None:
         self._preallocate_returning(monkeypatch, False)
         filled = self._record_zero_fills(monkeypatch)
-        sink = LocalFileSink(tmp_path / "out.bin", staged=False)
+        sink = LocalFileSink(tmp_path / "out.bin", Destination.in_place())
 
-        await sink.open(8192, sparse=False)
+        await sink.open(8192, holes=Holes.ZERO)
         await sink.write_zero(4096, 4096)
         await sink.commit()
 
@@ -385,9 +509,9 @@ class TestLocalFileSinkDense:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         reserved = self._preallocate_returning(monkeypatch, AssertionError("a sparse export must not preallocate"))
-        sink = LocalFileSink(tmp_path / "out.bin", staged=False)
+        sink = LocalFileSink(tmp_path / "out.bin", Destination.in_place())
 
-        await sink.open(8192, sparse=True)
+        await sink.open(8192, holes=Holes.LEAVE)
         await sink.commit()
 
         assert reserved == []
@@ -397,7 +521,7 @@ class TestLocalFileSinkDense:
     ) -> None:
         self._preallocate_returning(monkeypatch, OSError(errno.ENOSPC, "No space left on device"))
         dst = tmp_path / "out.bin"
-        sink = LocalFileSink(dst, staged=True)
+        sink = LocalFileSink(dst)
         ran = False
 
         async def body() -> None:
@@ -405,7 +529,7 @@ class TestLocalFileSinkDense:
             ran = True
 
         with pytest.raises(OSError) as excinfo:
-            await run_sink_export(sink, 8192, sparse=False, body=body)
+            await run_sink_export(sink, 8192, holes=Holes.ZERO, body=body)
 
         assert excinfo.value.errno == errno.ENOSPC
         assert ran is False
@@ -414,8 +538,8 @@ class TestLocalFileSinkDense:
 
     async def test_a_sparse_open_is_not_preallocated(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         self._preallocate_returning(monkeypatch, True)
-        sink = LocalFileSink(tmp_path / "out.bin", staged=False)
-        await sink.open(8192, sparse=True)
+        sink = LocalFileSink(tmp_path / "out.bin", Destination.in_place())
+        await sink.open(8192, holes=Holes.LEAVE)
         assert sink.preallocated is False
         await sink.commit()
 
@@ -549,8 +673,8 @@ class TestLocalFileSinkLifecycle:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setattr(local_file_sink_mod, "pwrite", _failing_pwrite)
-        sink = LocalFileSink(tmp_path / "out.bin", staged=False)
-        await sink.open(8, sparse=True)
+        sink = LocalFileSink(tmp_path / "out.bin", Destination.in_place())
+        await sink.open(8, holes=Holes.LEAVE)
         assert sink._writer is not None
         failed = _probe_failure_recorded(sink._writer, monkeypatch)
         await sink.write_at(0, b"x")
@@ -568,24 +692,24 @@ class TestLocalFileSinkLifecycle:
     ) -> None:
         monkeypatch.setattr(local_file_sink_mod, "pwrite", _failing_pwrite)
         dst = tmp_path / "out.bin"
-        sink = LocalFileSink(dst, staged=True)
+        sink = LocalFileSink(dst)
         with pytest.raises(OSError, match="synthetic disk-full"):
-            await run_sink_export(sink, 8, sparse=True, body=lambda: _write_one_byte(sink))
+            await run_sink_export(sink, 8, holes=Holes.LEAVE, body=lambda: _write_one_byte(sink))
         assert not dst.exists()
         assert not (tmp_path / "out.bin.part").exists()
 
     async def test_data_written_only_by_workers_is_kept_on_abort(self, tmp_path: Path) -> None:
-        sink = LocalFileSink(tmp_path / "out.bin", staged=True, keep_partial=True)
-        await sink.open(8, sparse=True)
+        sink = LocalFileSink(tmp_path / "out.bin", Destination.new_file(keep_partial=True))
+        await sink.open(8, holes=Holes.LEAVE)
         sink.note_worker_write()
         assert await sink.abort() == AbortOutcome(kept=True, ever_written=True)
         assert (tmp_path / "out.bin.part").exists()
 
     async def test_using_the_sink_before_open_or_after_commit_raises_instead_of_hanging(self, tmp_path: Path) -> None:
-        sink = LocalFileSink(tmp_path / "out.bin", staged=False)
+        sink = LocalFileSink(tmp_path / "out.bin", Destination.in_place())
         with pytest.raises(RuntimeError, match="not open"):
             await sink.write_at(0, b"x")
-        await sink.open(8, sparse=True)
+        await sink.open(8, holes=Holes.LEAVE)
         await sink.commit()
         with pytest.raises(RuntimeError, match="not open"):
             await sink.write_zero(0, 4)
@@ -597,8 +721,8 @@ class TestLocalFileSinkLifecycle:
         waits for it before deciding whether to keep the file."""
         gate = _GatedPwrite().install(monkeypatch)
         dst = tmp_path / "out.bin"
-        sink = LocalFileSink(dst, staged=False)
-        await sink.open(64, sparse=True)
+        sink = LocalFileSink(dst, Destination.in_place())
+        await sink.open(64, holes=Holes.LEAVE)
         try:
             await sink.write_at(0, b"first")
             await gate.wait_started()
@@ -640,8 +764,8 @@ class TestLocalFileSinkLifecycle:
         monkeypatch.setattr(local_file_sink_mod, "create_presized", slow_create_presized)
         monkeypatch.setattr(local_file_sink_mod, "open_destination", recording_open_destination)
         dst = tmp_path / "out.bin"
-        sink = LocalFileSink(dst, staged=False)
-        opening = asyncio.create_task(sink.open(8, sparse=True))
+        sink = LocalFileSink(dst, Destination.in_place())
+        opening = asyncio.create_task(sink.open(8, holes=Holes.LEAVE))
         await asyncio.to_thread(creating.wait, 10)
         await _cancelled(opening)
 

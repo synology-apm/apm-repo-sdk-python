@@ -41,7 +41,7 @@ _CONFIG_DIR = "CORP-PC-0a08"
 
 async def _config_json(provider: FsProvider, top: list[Node]) -> Node:
     directory = next(n for n in top if n.name == _CONFIG_DIR)
-    return next(n for n in await provider.children(directory) if n.name == "config.json")
+    return next(n for n in (await provider.children(directory)).nodes if n.name == "config.json")
 
 
 async def test_replayed_fs_tree_resolves_to_a_known_json_config_file(
@@ -57,7 +57,7 @@ async def test_replayed_fs_tree_resolves_to_a_known_json_config_file(
         version = next(v for v in await versions(repo, fs) if v.version_uid == "f72e8124-7e8f-43f7-afe5-52726835b3f3")
 
         async with FsProvider(repo, version) as provider:
-            top = await provider.children(provider.root())
+            top = (await provider.children(provider.root())).nodes
             assert len({n.name for n in top}) == 5
             assert all(not n.is_leaf for n in top)
 
@@ -81,7 +81,7 @@ async def test_replayed_fs_tree_has_no_duplicate_entries_at_the_same_level(
         version = next(v for v in await versions(repo, fs) if v.meta is not None)
 
         async with FsProvider(repo, version) as provider:
-            top = await provider.children(provider.root())
+            top = (await provider.children(provider.root())).nodes
             names = [n.name for n in top]
             assert len(names) == len(set(names))
 
@@ -107,7 +107,7 @@ async def test_replayed_fs_files_listed_when_repo_root_is_non_empty(
         version = next(v for v in await versions(repo, fs) if v.meta is not None)
 
         async with FsProvider(repo, version) as provider:
-            top = await provider.children(provider.root())
+            top = (await provider.children(provider.root())).nodes
             assert len({n.name for n in top}) == 5
 
             config = await _config_json(provider, top)

@@ -23,7 +23,7 @@ def test_parse_args_defaults(ex: ModuleType) -> None:
         "/var/tmp",
         "apm-restore",
     )
-    assert (args.ostype, args.cpu_type) == ("l26", "x86-64-v2-AES")
+    assert (args.ostype, args.cpu_type) == ("auto", "x86-64-v2-AES")
     assert args.vmid is None and args.bridge is None and args.efi_storage is None and args.power_on is False
 
 

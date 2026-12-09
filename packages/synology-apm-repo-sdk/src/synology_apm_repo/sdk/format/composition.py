@@ -31,8 +31,8 @@ from .headers import MAGIC, parse_index_header, verify_crc32
 from .redundancy import redundancy_size
 
 _COMPOSITION_MAJOR = 1
-"""The only composition major version ever written or supported; major=0
-is an obsolete, no-longer-supported composition format."""
+"""The only composition major version this SDK reads; major 0 is not
+supported."""
 
 _OFF_SUB_FILE_SIZE = 8
 

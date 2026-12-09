@@ -4,8 +4,7 @@ directory or an SMB/S3/Azure store -- opened at launch and by ``c``.
 ``_scan`` scans the store (``runtime/connect.py``, which also builds it),
 streaming progress into ``#connect-status``, and dismisses once at least
 one repository was found; validation errors, connection failures and
-empty scans show inline. The local tab pairs a ``DirsOnlyTree`` with a path
-``Input`` that mirrors its selection.
+empty scans show inline. The local tab is a ``LocalPathPicker``.
 
 Two collaborators reach back through the surface exposed for them:
 ``SavedProfileManager`` (saved profiles) and ``RemoteOptionsBrowser`` (the
@@ -17,8 +16,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import enum
+import os
 from collections.abc import Awaitable, Callable
-from pathlib import Path
 from typing import ClassVar, cast, override
 
 from textual.app import ComposeResult
@@ -26,18 +25,12 @@ from textual.binding import Binding, BindingType
 from textual.containers import Horizontal, Vertical
 from textual.css.query import NoMatches
 from textual.reactive import reactive
-from textual.screen import ModalScreen
-from textual.widgets import Button, Checkbox, DirectoryTree, Input, OptionList, Select, Static, Tab, Tabs, Tree
+from textual.widgets import Button, Checkbox, Input, OptionList, Select, Static, Tab, Tabs
 from textual.worker import Worker
 
 from synology_apm_repo.browser.runtime.connect import local_store, remote_store, scan_repositories
-from synology_apm_repo.browser.screens._shared import (
-    AppStateMixin,
-    ReleasesOnPrune,
-    modal_box_css,
-    move_cursor_to_parent,
-    show_error,
-)
+from synology_apm_repo.browser.screens._shared import BrowserModal, modal_box_css, show_error
+from synology_apm_repo.browser.screens.local_path_picker import LocalPathPicker
 from synology_apm_repo.browser.screens.profile_manager import SavedProfileManager, profile_backend_of
 from synology_apm_repo.browser.screens.remote_browser import RemoteOptionsBrowser
 from synology_apm_repo.browser.strings import (
@@ -74,7 +67,6 @@ from synology_apm_repo.browser.strings import (
     CONNECT_SUBMIT_LABEL_LOCAL,
     CONNECT_VERIFY_TLS_LABEL,
 )
-from synology_apm_repo.browser.widgets.dirs_only_tree import DirsOnlyTree
 from synology_apm_repo.browser.widgets.worker_progress import work
 from synology_apm_repo.sdk import ObjectStore, Repository
 from synology_apm_repo.sdk.presentation import Progress, pluralize, safe
@@ -114,7 +106,7 @@ _DISABLE_WHILE_SCANNING_IDS = (
 ConnectResult = tuple[list[Repository], str]
 
 
-class ConnectDialog(ReleasesOnPrune, AppStateMixin, ModalScreen[ConnectResult | None]):
+class ConnectDialog(BrowserModal[ConnectResult | None]):
     """Keeps no ``COMMON_BINDINGS``: the App's ``q``/``d``/``?`` don't reach
     past a modal."""
 
@@ -142,12 +134,6 @@ class ConnectDialog(ReleasesOnPrune, AppStateMixin, ModalScreen[ConnectResult | 
     #connect-local-fields.active, #connect-smb-fields.active, #connect-s3-fields.active,
     #connect-azure-fields.active {
         display: block;
-    }
-
-    #connect-local-tree {
-        height: 12;
-        border: round $primary;
-        margin-bottom: 1;
     }
 
     .pick-row {
@@ -186,10 +172,6 @@ class ConnectDialog(ReleasesOnPrune, AppStateMixin, ModalScreen[ConnectResult | 
 
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("escape", "cancel", "Cancel", show=False),
-        # Same jump-to-parent as NavigableScreen trees (this isn't one).
-        # Leaving the rooted local directory goes via DirsOnlyTree's ".."
-        # leaf. An Input claims backspace, so this never fires there.
-        Binding("backspace", "cursor_to_parent", "To parent", show=False),
     ]
 
     def __init__(self) -> None:
@@ -225,10 +207,7 @@ class ConnectDialog(ReleasesOnPrune, AppStateMixin, ModalScreen[ConnectResult | 
             )
             with Vertical(id="connect-local-fields", classes="active"):
                 yield Static(CONNECT_LOCAL_PROMPT)
-                yield DirsOnlyTree(str(Path.cwd()), id="connect-local-tree")
-                # select_on_focus=False: a keystroke edits the mostly-right
-                # path rather than replacing it.
-                yield Input(value=str(Path.cwd()), id="connect-local-path", select_on_focus=False)
+                yield LocalPathPicker(os.getcwd())
             with Vertical(id="connect-smb-fields"):
                 yield from self._profile_rows(BackendKind.SMB, CONNECT_SMB_PROFILE_SELECT_PROMPT)
                 # No "Browse": SMB has no account-level share listing.
@@ -270,7 +249,7 @@ class ConnectDialog(ReleasesOnPrune, AppStateMixin, ModalScreen[ConnectResult | 
             yield Static("", id="connect-status")
 
     def on_mount(self) -> None:
-        self.query_one("#connect-local-tree", DirsOnlyTree).focus()
+        self.query_one(LocalPathPicker).focus()
         self.refresh_profile_lists()
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
@@ -321,20 +300,6 @@ class ConnectDialog(ReleasesOnPrune, AppStateMixin, ModalScreen[ConnectResult | 
         target.value = str(event.option.prompt)
         option_list.remove_class("-visible")
         target.focus()
-
-    def on_directory_tree_directory_selected(self, event: DirectoryTree.DirectorySelected) -> None:
-        # Keeps the typable Input in sync with whatever the tree selected
-        # (DirEntry.path already resolves ".." to the real parent), so
-        # either interaction path leaves the same field
-        # _build_local_store() reads from.
-        self.query_one("#connect-local-path", Input).value = str(event.path)
-        if str(event.node.label) == "..":
-            # Re-root the tree at the parent instead of leaving ".." inert.
-            self.query_one("#connect-local-tree", DirsOnlyTree).path = str(event.path)
-
-    def action_cursor_to_parent(self) -> None:
-        if isinstance(self.focused, Tree):
-            move_cursor_to_parent(self.focused)
 
     def watch_naming_profile(self, old: BackendKind | None, new: BackendKind | None) -> None:
         if old is not None:
@@ -457,11 +422,11 @@ class ConnectDialog(ReleasesOnPrune, AppStateMixin, ModalScreen[ConnectResult | 
 
     async def _build_store(self) -> tuple[ObjectStore, str]:
         if self.backend == _Backend.LOCAL:
-            return self._build_local_store()
+            return await self._build_local_store()
         return await self._build_remote_store(BackendKind(self.backend))
 
-    def _build_local_store(self) -> tuple[ObjectStore, str]:
-        return local_store(self.query_one("#connect-local-path", Input).value)
+    async def _build_local_store(self) -> tuple[ObjectStore, str]:
+        return await local_store(self.query_one(LocalPathPicker).path)
 
     async def _build_remote_store(self, backend: BackendKind) -> tuple[ObjectStore, str]:
         return await remote_store(backend, self._profiles.fields(backend))

@@ -21,7 +21,7 @@ from ..concurrency import (
     first_failure,
     raise_worker_failure,
 )
-from ..errors import FormatError, NotFoundError, StorageBackendError
+from ..errors import DataMissingError, FormatError, NotFoundError, StorageBackendError
 from ..findings import Finding, Stage, Symptom, VerifyLevel, VerifyTuning
 from ..format.addressing import group_start_bucket_id
 from ..format.composition import RecordHead
@@ -81,10 +81,10 @@ class _RecordCheckState:
     broken: bool = False
     """``RecordHead`` itself failed to parse — skipped on every later
     visit to this record."""
-    repaired_map_array: bytes | None = None
+    repaired: DedupFile | None = None
     """Non-``None`` when this record's ``map_crc`` mismatch was repaired
-    via parity; reseeded into the shared ``CompositionRecord`` on every
-    visit."""
+    via parity: the file read through the repaired array
+    (``DedupFile.with_repaired_map``), which every visit walks."""
     record_head: RecordHead | None = None
     """The parsed ``RecordHead``, so a later visit's ``CompositionRecord``
     (a fresh one once the shared cache evicted it) needn't read it again."""
@@ -130,7 +130,7 @@ class ReachabilitySweep:
         self._record_checks: dict[tuple[StreamId, SessionId, int], _RecordCheckState] = {}
         """Every composition record's settled outcome this run. Unbounded:
         evicting one could re-emit a duplicate ``Finding`` or lose a
-        still-needed ``repaired_map_array``."""
+        still-needed ``repaired`` file."""
         self._walked_extent_windows: set[tuple[tuple[StreamId, SessionId, int], int, int]] = set()
         """Every ``(record_key, start, end)`` window already walked this
         run; its buckets are already claimed, so a revisit skips it."""
@@ -153,16 +153,22 @@ class ReachabilitySweep:
         return len(self._pending_buckets)
 
     async def _ensure_record_checked(
-        self, reader: CompositionReader, record_key: tuple[StreamId, SessionId, int], comp_offset: int, path: str
+        self,
+        reader: CompositionReader,
+        dedup_file: DedupFile,
+        record_key: tuple[StreamId, SessionId, int],
+        path: str,
     ) -> tuple[list[Finding], RecordHead | None, bytes | None]:
         """Check this composition record's ``RecordHead``/``map_crc`` once
         per run. Returns ``(findings, record_head, verified_array)``: what
         this check read, for the caller to hand to the shared
         ``CompositionRecord`` instead of re-reading it (a parity-repaired
-        array goes to ``_record_checks`` instead). A repeat call for the
-        same key returns ``([], <the remembered head>, None)``."""
+        array becomes ``_record_checks``' ``repaired`` file instead). A
+        repeat call for the same key returns ``([], <the remembered head>,
+        None)``."""
         if (known := self._record_checks.get(record_key)) is not None:
             return [], known.record_head, None
+        comp_offset = dedup_file.comp_offset
         findings: list[Finding] = []
         head_finding, record_head = await check_record_head(reader, comp_offset, path=path)
         if head_finding is not None:
@@ -170,13 +176,22 @@ class ReachabilitySweep:
             self._record_checks[record_key] = _RecordCheckState(broken=True)
             return findings, None, None
         verified_array: bytes | None = None
-        repaired_array: bytes | None = None
+        repaired: DedupFile | None = None
         if record_head is not None and record_head.map_num > 0:
             crc_findings, verified_array, repaired_array = await check_map_and_attr_crc(
                 reader, comp_offset, record_head, path=path
             )
             findings.extend(crc_findings)
-        self._record_checks[record_key] = _RecordCheckState(repaired_map_array=repaired_array, record_head=record_head)
+            if repaired_array is not None:
+                try:
+                    repaired = dedup_file.with_repaired_map(record_head, repaired_array)
+                except FormatError as exc:
+                    findings.append(
+                        Finding(Stage.COMPOSITION, Symptom.CORRUPTION, path, f"repaired chunk map unusable: {exc}")
+                    )
+                    self._record_checks[record_key] = _RecordCheckState(broken=True)
+                    return findings, None, None
+        self._record_checks[record_key] = _RecordCheckState(repaired=repaired, record_head=record_head)
         return findings, record_head, verified_array
 
     async def claim_extent(self, extent: CompositionExtent, ref: str, label: str) -> list[Finding]:
@@ -188,7 +203,6 @@ class ReachabilitySweep:
         stream_id = extent.dedup_file.stream_id
         session_id = extent.dedup_file.session_id
         comp_offset = extent.dedup_file.comp_offset
-        # The header and record checks use only read_at(), so their reader needs no composition cache.
         reader = self._repo.composition_reader(stream_id, session_id)
 
         session_key = (stream_id, session_id)
@@ -200,7 +214,7 @@ class ReachabilitySweep:
 
         record_key = (stream_id, session_id, comp_offset)
         record_findings, record_head, verified_array = await self._ensure_record_checked(
-            reader, record_key, comp_offset, extent.unit_label
+            reader, extent.dedup_file, record_key, extent.unit_label
         )
         findings.extend(record_findings)
         check_state = self._record_checks[record_key]
@@ -210,42 +224,25 @@ class ReachabilitySweep:
             return findings
 
         try:
-            cached_record = await extent.dedup_file.cached_record(record_head=record_head)
-            if verified_array is not None and cached_record.record_head == record_head:
-                # A record the shared cache already held from a different
-                # head keeps reading its own pages from storage.
-                await cached_record.prime_pages(verified_array, extent.start, extent.end)
+            walk_file = extent.dedup_file
+            if check_state.repaired is not None:
+                # A repaired chunk map is walked through a file of the
+                # sweep's own; the file's shared record keeps what storage holds.
+                walk_file = check_state.repaired
+            elif verified_array is not None:
+                record = await walk_file.record(record_head=record_head)
+                record.prime_pages(verified_array, extent.start, extent.end)
             verified_array = None  # the walk below must not keep the whole array alive
-
-            if check_state.repaired_map_array is not None:
-                # Reseed so the shared CompositionRecord doesn't carry
-                # entries from the corrupted original. Idempotent, no I/O.
-                record = cached_record
-                try:
-                    await record.seed_pages_from_array(check_state.repaired_map_array)
-                except ValueError as exc:
-                    # A length mismatch. Caught only here: a ValueError
-                    # deeper in the walk is a broken invariant and must
-                    # propagate.
-                    findings.append(
-                        Finding(
-                            Stage.COMPOSITION,
-                            Symptom.CORRUPTION,
-                            extent.unit_label,
-                            f"parity-repair reseed failed: {exc}",
-                        )
-                    )
-                    return findings
             walk_key = (record_key, extent.start, extent.end)
             if walk_key not in self._walked_extent_windows:
                 # Claimed key by key, so a later failure keeps earlier
                 # claims; marked walked only once complete.
-                async for key in iter_bucket_keys(extent.dedup_file, extent.start, extent.end):
+                async for key in iter_bucket_keys(walk_file, extent.start, extent.end, record_head=record_head):
                     if key not in self._bucket_claim:
                         self._bucket_claim[key] = (ref, label)
                         self._pending_buckets.append(key)
                 self._walked_extent_windows.add(walk_key)
-        except (NotFoundError, FormatError) as exc:
+        except (NotFoundError, DataMissingError, FormatError) as exc:
             findings.append(
                 Finding(Stage.COMPOSITION, Symptom.CORRUPTION, extent.unit_label, f"chunk-map walk failed: {exc}")
             )

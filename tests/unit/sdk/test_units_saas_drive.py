@@ -14,13 +14,14 @@ from typing import Any, cast
 import pytest
 
 from support.model_factories import make_version
+from synology_apm_repo.sdk import Page
 from synology_apm_repo.sdk.catalog.version import Version
 from synology_apm_repo.sdk.dedup.repository import DedupRepo
 from synology_apm_repo.sdk.errors import NotRestorableError, UnsupportedDataFormatError
 from synology_apm_repo.sdk.storage.layout import RepoKind, RepoLayout
 from synology_apm_repo.sdk.storage.local import LocalFsStore
 from synology_apm_repo.sdk.units.base import Node, SupportsDirectRefLookup, UnitKind
-from synology_apm_repo.sdk.units.resolve import find_node, find_path_with_children
+from synology_apm_repo.sdk.units.resolve import find_node, find_path_with_pages
 from synology_apm_repo.sdk.units.saas.drive import _extras, _root_folder_id, open_drive_provider
 from synology_apm_repo.sdk.units.saas.provider import RecursiveTreeSaasProvider, SaasHandle, SaasWorkloadProvider
 from synology_apm_repo.sdk.units.saas.stream import SaasStreamCache
@@ -98,7 +99,7 @@ async def provider(tmp_path: Path) -> AsyncIterator[SaasWorkloadProvider[Any]]:
 
 class TestTree:
     async def test_root_lists_top_level_entries(self, provider: SaasWorkloadProvider[Any]) -> None:
-        top = await provider.children(provider.root())
+        top = (await provider.children(provider.root())).nodes
         assert {n.name for n in top} == {"folder-1", "file-a.txt"}
         folder = next(n for n in top if n.name == "folder-1")
         assert folder.is_leaf is False
@@ -112,31 +113,31 @@ class TestTree:
     ) -> None:
         # "file-a.txt" sorts before "folder-1" by name, so only the
         # folders-first rank puts the folder first.
-        top = await provider.children(provider.root())
+        top = (await provider.children(provider.root())).nodes
         assert [n.name for n in top] == ["folder-1", "file-a.txt"]
 
     async def test_nested_folder_lists_its_own_child(self, provider: SaasWorkloadProvider[Any]) -> None:
-        top = await provider.children(provider.root())
+        top = (await provider.children(provider.root())).nodes
         folder = next(n for n in top if n.name == "folder-1")
-        children = await provider.children(folder)
+        children = (await provider.children(folder)).nodes
         assert [n.name for n in children] == ["file-b.txt"]
 
     async def test_children_of_a_leaf_returns_empty(self, provider: SaasWorkloadProvider[Any]) -> None:
-        top = await provider.children(provider.root())
+        top = (await provider.children(provider.root())).nodes
         file_a = next(n for n in top if n.name == "file-a.txt")
-        assert await provider.children(file_a) == []
+        assert (await provider.children(file_a)).nodes == []
 
     async def test_children_of_a_node_with_no_item_id_returns_empty(self, provider: SaasWorkloadProvider[Any]) -> None:
         stray = Node(ref=provider.root().ref, name="stray", is_leaf=False)
-        assert await provider.children(stray) == []
+        assert (await provider.children(stray)).nodes == []
 
     async def test_details_carry_the_hash_column(self, provider: SaasWorkloadProvider[Any]) -> None:
-        top = await provider.children(provider.root())
+        top = (await provider.children(provider.root())).nodes
         file_a = next(n for n in top if n.name == "file-a.txt")
         assert file_a.details["hash"] == "hash-a"
 
     async def test_a_leaf_carries_content_object_id_and_mtime(self, provider: SaasWorkloadProvider[Any]) -> None:
-        top = await provider.children(provider.root())
+        top = (await provider.children(provider.root())).nodes
         file_a = next(n for n in top if n.name == "file-a.txt")
         assert file_a.details["content_object_id"] == "content_a"
         assert file_a.mtime == datetime.fromtimestamp(0, UTC)
@@ -144,7 +145,7 @@ class TestTree:
     async def test_a_folder_has_no_mtime(self, provider: SaasWorkloadProvider[Any]) -> None:
         # leaf_extras only runs for a leaf row: a folder's own mtime, though
         # item_table carries one for every row, is never surfaced.
-        top = await provider.children(provider.root())
+        top = (await provider.children(provider.root())).nodes
         folder = next(n for n in top if n.name == "folder-1")
         assert folder.mtime is None
 
@@ -161,15 +162,15 @@ class TestTree:
         assert extras.details["content_object_id"] == "content_a"
 
     async def test_pagination(self, provider: SaasWorkloadProvider[Any]) -> None:
-        full = await provider.children(provider.root())
-        page = await provider.children(provider.root(), offset=0, limit=1)
+        full = (await provider.children(provider.root())).nodes
+        page = (await provider.children(provider.root(), offset=0, limit=1)).nodes
         assert len(page) == 1
         assert page[0].ref == full[0].ref
 
     async def test_pagination_with_a_nonzero_offset(self, provider: SaasWorkloadProvider[Any]) -> None:
-        full = await provider.children(provider.root())
+        full = (await provider.children(provider.root())).nodes
         assert len(full) >= 2
-        page = await provider.children(provider.root(), offset=1, limit=1)
+        page = (await provider.children(provider.root(), offset=1, limit=1)).nodes
         assert len(page) == 1
         assert page[0].ref == full[1].ref
 
@@ -197,7 +198,7 @@ class TestTree:
 
         monkeypatch.setattr(Table, "select", counting_select)
 
-        top = await provider.children(provider.root())
+        top = (await provider.children(provider.root())).nodes
         folder = next(n for n in top if n.name == "folder-1")
         calls.clear()
         await provider.children(folder)
@@ -206,20 +207,20 @@ class TestTree:
 
 class TestContent:
     async def test_reads_back_real_file_content(self, provider: SaasWorkloadProvider[Any]) -> None:
-        top = await provider.children(provider.root())
+        top = (await provider.children(provider.root())).nodes
         file_a = next(n for n in top if n.name == "file-a.txt")
         content = (await provider.unit(file_a)).content
         assert await content.read(0, content.size or 0) == _CONTENT_A
 
     async def test_reads_back_nested_file_content(self, provider: SaasWorkloadProvider[Any]) -> None:
-        top = await provider.children(provider.root())
+        top = (await provider.children(provider.root())).nodes
         folder = next(n for n in top if n.name == "folder-1")
-        file_b = next(n for n in await provider.children(folder) if n.name == "file-b.txt")
+        file_b = next(n for n in (await provider.children(folder)).nodes if n.name == "file-b.txt")
         content = (await provider.unit(file_b)).content
         assert await content.read(0, content.size or 0) == _CONTENT_B
 
     async def test_unit_on_a_folder_raises(self, provider: SaasWorkloadProvider[Any]) -> None:
-        top = await provider.children(provider.root())
+        top = (await provider.children(provider.root())).nodes
         folder = next(n for n in top if n.name == "folder-1")
         with pytest.raises(NotRestorableError, match="not a restorable unit"):
             await provider.unit(folder)
@@ -242,9 +243,9 @@ class TestContent:
         async with await DedupRepo.open(store, layout) as repo, SaasStreamCache(repo) as saas_streams:
             provider = await open_drive_provider(repo, _version(), saas_streams)
             try:
-                top = await provider.children(provider.root())
+                top = (await provider.children(provider.root())).nodes
                 empty_item = next(n for n in top if n.name == "empty.txt")
-                with pytest.raises(NotRestorableError, match="not a restorable unit"):
+                with pytest.raises(NotRestorableError, match="it has no content"):
                     await provider.unit(empty_item)
             finally:
                 await provider.close()
@@ -260,7 +261,7 @@ class TestContent:
         async with await DedupRepo.open(store, layout) as repo, SaasStreamCache(repo) as saas_streams:
             provider = await open_drive_provider(repo, _version(), saas_streams)
             try:
-                top = await provider.children(provider.root())
+                top = (await provider.children(provider.root())).nodes
                 stale_item = next(n for n in top if n.name == "stale.txt")
                 with pytest.raises(NotRestorableError, match="not a restorable unit"):
                     await provider.unit(stale_item)
@@ -276,7 +277,7 @@ class TestSchemaTolerance:
         async with await DedupRepo.open(store, layout) as repo, SaasStreamCache(repo) as saas_streams:
             provider = await open_drive_provider(repo, _version(), saas_streams)
             try:
-                top = await provider.children(provider.root())
+                top = (await provider.children(provider.root())).nodes
                 file_a = next(n for n in top if n.name == "file-a.txt")
                 assert file_a.details["hash"] is None
                 content = (await provider.unit(file_a)).content
@@ -303,7 +304,7 @@ class TestDirectRefLookup:
 
         async def counting_children(
             self: SaasWorkloadProvider[Any], node: Node, offset: int = 0, limit: int | None = None
-        ) -> list[Node]:
+        ) -> Page:
             calls.append(1)
             return await original_children(self, node, offset, limit)
 
@@ -381,19 +382,18 @@ class TestDirectRefLookup:
         assert item_b is not None
         assert await find_node(provider, item_b.ref) == item_b
 
-    async def test_find_path_with_children_rebuilds_the_real_ancestor_chain(
+    async def test_find_path_with_pages_rebuilds_the_real_ancestor_chain(
         self, provider: SaasWorkloadProvider[Any]
     ) -> None:
         assert isinstance(provider, SupportsDirectRefLookup)
         item_b = await provider.resolve_extra(("item-b",))
         assert item_b is not None
 
-        result = await find_path_with_children(provider, item_b.ref)
+        result = await find_path_with_pages(provider, item_b.ref)
 
         assert result is not None
-        chain, children_by_step = result
-        assert [n.name for n in chain] == ["/", "folder-1", "file-b.txt"]
-        assert [n.name for n in children_by_step[1]] == ["file-b.txt"]
+        assert [n.name for n in result.chain] == ["/", "folder-1", "file-b.txt"]
+        assert [n.name for n in result.pages[1].children] == ["file-b.txt"]
 
 
 class TestDegradation:

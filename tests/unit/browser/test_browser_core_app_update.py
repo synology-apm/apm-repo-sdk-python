@@ -5,8 +5,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from synology_apm_repo.browser.core.app.cmd import CancelGroup, Notify, RunExport
-from synology_apm_repo.browser.core.app.model import AppModel, Job, JobOutcome, JobStatus, QueuedExport
+from support.refs import browse_ref
+from synology_apm_repo.browser.core.app.cmd import CancelGroup, HoldViews, Notify, ReleaseViews, RunExport
+from synology_apm_repo.browser.core.app.model import AppModel, ExportTarget, Job, JobOutcome, JobStatus, QueuedExport
 from synology_apm_repo.browser.core.app.msg import (
     CancelJobRequested,
     ExportFinished,
@@ -16,28 +17,34 @@ from synology_apm_repo.browser.core.app.msg import (
     VerifyFullStarted,
 )
 from synology_apm_repo.browser.core.app.update import update
-from synology_apm_repo.browser.core.keys import JobId
+from synology_apm_repo.browser.core.keys import JobId, ViewsHandle
 from synology_apm_repo.browser.strings import (
     EXPORT_NO_DESTINATION_WARNING,
     EXPORT_NOTIFY_TITLE,
     EXPORT_QUEUED_MESSAGE,
 )
-from synology_apm_repo.sdk.units.base import RestorableUnit
-from synology_apm_repo.sdk.units.content.saas_artifact import LazyArtifact
-from synology_apm_repo.sdk.units.node_ref import NodeRef
+from synology_apm_repo.sdk import Node, Unused
+from synology_apm_repo.sdk.export import Holes
+
+_VIEWS = ViewsHandle(1)
+_LEAVE = Holes.LEAVE
+_OMIT = Unused.OMIT
 
 
-async def _unread_content() -> bytes:
-    raise AssertionError("this test never reads a unit's content")
+def _unit(name: str = "file.bin") -> ExportTarget:
+    """An item to export, read through the views ``_VIEWS`` holds."""
+    return ExportTarget(_VIEWS, Node(ref=browse_ref("repo", name), name=name, is_leaf=True), name)
 
 
-def _unit(name: str = "file.bin") -> RestorableUnit:
-    return RestorableUnit(ref=NodeRef("repo", (name,)), name=name, is_leaf=True, content=LazyArtifact(_unread_content))
+def test_a_jobs_label_shows_the_name_visible() -> None:
+    new_model, _ = update(AppModel(), StartExport(target=_unit("a\nb.bin"), dst_text="./o", holes=_LEAVE, unused=_OMIT))
+
+    assert new_model.jobs[JobId(1)].label == "export a\\nb.bin"
 
 
 def test_start_export_with_empty_destination_is_rejected() -> None:
     model = AppModel()
-    new_model, cmds = update(model, StartExport(target=_unit(), dst_text="", sparse=True))
+    new_model, cmds = update(model, StartExport(target=_unit(), dst_text="", holes=_LEAVE, unused=_OMIT))
     assert new_model is model
     assert cmds == (Notify(message=EXPORT_NO_DESTINATION_WARNING, severity="warning"),)
 
@@ -45,7 +52,7 @@ def test_start_export_with_empty_destination_is_rejected() -> None:
 def test_start_export_mints_a_job_and_a_run_export_command() -> None:
     unit = _unit("file.bin")
     model = AppModel()
-    new_model, cmds = update(model, StartExport(target=unit, dst_text="./out.bin", sparse=True))
+    new_model, cmds = update(model, StartExport(target=unit, dst_text="./out.bin", holes=_LEAVE, unused=_OMIT))
 
     assert new_model.next_job_id == JobId(2)
     job = new_model.jobs[JobId(1)]
@@ -55,26 +62,27 @@ def test_start_export_mints_a_job_and_a_run_export_command() -> None:
     assert job.done == 0
     assert job.total is None
 
-    assert len(cmds) == 1
-    run_export = cmds[0]
+    assert len(cmds) == 2
+    hold, run_export = cmds
+    assert hold == HoldViews(views=_VIEWS)  # held until the export ends, whatever it exports
     assert isinstance(run_export, RunExport)
     assert run_export.job_id == JobId(1)
     assert run_export.group == "job-1"
     assert run_export.target is unit
     assert run_export.dst == Path("./out.bin")
-    assert run_export.sparse is True
+    assert (run_export.holes, run_export.unused) == (Holes.LEAVE, Unused.OMIT)
 
 
 def test_two_exports_get_distinct_job_ids_and_groups() -> None:
     """The second export is queued, but still mints its own id/group."""
     model = AppModel()
-    model, _ = update(model, StartExport(target=_unit("a.bin"), dst_text="./a.bin", sparse=True))
-    model, cmds = update(model, StartExport(target=_unit("b.bin"), dst_text="./b.bin", sparse=True))
+    model, _ = update(model, StartExport(target=_unit("a.bin"), dst_text="./a.bin", holes=_LEAVE, unused=_OMIT))
+    model, cmds = update(model, StartExport(target=_unit("b.bin"), dst_text="./b.bin", holes=_LEAVE, unused=_OMIT))
 
     assert set(model.jobs) == {JobId(1), JobId(2)}
     assert model.jobs[JobId(2)].group == "job-2"
     assert model.jobs[JobId(2)].status is JobStatus.QUEUED
-    assert cmds == (Notify(message=EXPORT_QUEUED_MESSAGE, severity="information"),)
+    assert cmds == (HoldViews(views=_VIEWS), Notify(message=EXPORT_QUEUED_MESSAGE, severity="information"))
 
 
 def test_export_progressed_updates_the_jobs_done_total_and_progress_text() -> None:
@@ -159,7 +167,9 @@ def test_recent_is_capped_dropping_the_oldest_first() -> None:
     model = AppModel()
     outcome = JobOutcome(notify_message="x", notify_severity="information", status_text="x")
     for i in range(1, 25):
-        model, _ = update(model, StartExport(target=_unit(f"job-{i}.bin"), dst_text=f"./{i}.bin", sparse=True))
+        model, _ = update(
+            model, StartExport(target=_unit(f"job-{i}.bin"), dst_text=f"./{i}.bin", holes=_LEAVE, unused=_OMIT)
+        )
         model, _ = update(model, ExportFinished(job_id=JobId(i), outcome=outcome))
 
     assert len(model.recent) == 20
@@ -195,23 +205,25 @@ def test_cancel_job_requested_for_an_unknown_job_is_a_no_op() -> None:
 def test_start_export_queues_instead_of_running_while_another_export_runs() -> None:
     model = AppModel(jobs={JobId(1): Job(id=JobId(1), label="a.bin", group="job-1")}, next_job_id=JobId(2))
     unit = _unit("b.bin")
-    new_model, cmds = update(model, StartExport(target=unit, dst_text="./b.bin", sparse=True))
+    new_model, cmds = update(model, StartExport(target=unit, dst_text="./b.bin", holes=_LEAVE, unused=_OMIT))
 
     job = new_model.jobs[JobId(2)]
     assert job.status is JobStatus.QUEUED
-    assert new_model.queued_requests[JobId(2)] == QueuedExport(target=unit, dst=Path("./b.bin"), sparse=True)
-    assert cmds == (Notify(message=EXPORT_QUEUED_MESSAGE, severity="information"),)
+    assert new_model.queued_requests[JobId(2)] == QueuedExport(
+        target=unit, dst=Path("./b.bin"), holes=_LEAVE, unused=_OMIT
+    )
+    assert cmds == (HoldViews(views=_VIEWS), Notify(message=EXPORT_QUEUED_MESSAGE, severity="information"))
 
 
 def test_start_export_queues_while_a_verify_full_check_runs() -> None:
     model = AppModel(verify_full_running=True)
     unit = _unit("a.bin")
-    new_model, cmds = update(model, StartExport(target=unit, dst_text="./a.bin", sparse=True))
+    new_model, cmds = update(model, StartExport(target=unit, dst_text="./a.bin", holes=_LEAVE, unused=_OMIT))
 
     job = new_model.jobs[JobId(1)]
     assert job.status is JobStatus.QUEUED
     assert job.group == "job-1"  # a group is still minted now, for RunExport to use once promoted
-    assert cmds == (Notify(message=EXPORT_QUEUED_MESSAGE, severity="information"),)
+    assert cmds == (HoldViews(views=_VIEWS), Notify(message=EXPORT_QUEUED_MESSAGE, severity="information"))
 
 
 def test_export_finished_promotes_the_earliest_queued_job() -> None:
@@ -221,7 +233,7 @@ def test_export_finished_promotes_the_earliest_queued_job() -> None:
             JobId(1): Job(id=JobId(1), label="export a.bin", group="job-1"),
             JobId(2): Job(id=JobId(2), label="export b.bin", group="job-2", status=JobStatus.QUEUED),
         },
-        queued_requests={JobId(2): QueuedExport(target=unit_b, dst=Path("./b.bin"), sparse=True)},
+        queued_requests={JobId(2): QueuedExport(target=unit_b, dst=Path("./b.bin"), holes=_LEAVE, unused=_OMIT)},
         next_job_id=JobId(3),
     )
     outcome = JobOutcome(notify_message="a.bin: exported", notify_severity="information", status_text="done")
@@ -257,7 +269,7 @@ def test_cancel_job_requested_for_a_queued_job_removes_it_without_cancel_group()
             JobId(1): Job(id=JobId(1), label="export a.bin", group="job-1"),
             JobId(2): Job(id=JobId(2), label="export b.bin", group="job-2", status=JobStatus.QUEUED),
         },
-        queued_requests={JobId(2): QueuedExport(target=unit, dst=Path("./b.bin"), sparse=True)},
+        queued_requests={JobId(2): QueuedExport(target=unit, dst=Path("./b.bin"), holes=_LEAVE, unused=_OMIT)},
     )
 
     new_model, cmds = update(model, CancelJobRequested(job_id=JobId(2)))
@@ -268,6 +280,7 @@ def test_cancel_job_requested_for_a_queued_job_removes_it_without_cancel_group()
     assert len(new_model.recent) == 1
     assert new_model.recent[0].id == JobId(2)
     assert cmds == (
+        ReleaseViews(views=_VIEWS),
         Notify(message=new_model.recent[0].outcome.notify_message, severity="information", title=EXPORT_NOTIFY_TITLE),
     )
 
@@ -287,7 +300,7 @@ def test_verify_full_finished_clears_the_flag_and_promotes_a_queued_export() -> 
     model = AppModel(
         verify_full_running=True,
         jobs={JobId(1): Job(id=JobId(1), label="export a.bin", group="job-1", status=JobStatus.QUEUED)},
-        queued_requests={JobId(1): QueuedExport(target=unit, dst=Path("./a.bin"), sparse=True)},
+        queued_requests={JobId(1): QueuedExport(target=unit, dst=Path("./a.bin"), holes=_LEAVE, unused=_OMIT)},
     )
 
     new_model, cmds = update(model, VerifyFullFinished())
@@ -322,7 +335,7 @@ def test_export_occupied_reflects_running_and_cancelling_but_not_queued() -> Non
 
 
 def test_progress_records_a_folder_exports_position_and_file_separately() -> None:
-    model, _ = update(AppModel(), StartExport(target=_unit(), dst_text="./a", sparse=True))
+    model, _ = update(AppModel(), StartExport(target=_unit(), dst_text="./a", holes=_LEAVE, unused=_OMIT))
     progressed = ExportProgressed(
         job_id=JobId(1),
         done=1,

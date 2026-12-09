@@ -1,10 +1,6 @@
 /* Shared styling for the Miller-column and folder-tree/file-table browse
    layouts, the breadcrumb/status bars, and the filter/goto inputs. */
 
-Screen {
-    layout: vertical;
-}
-
 #columns {
     layout: horizontal;
     height: 1fr;

@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 
+from synology_apm_repo.sdk import GuestOs
 from unit.examples.hypervisor_restore_fakes import GIB, make_plan
 
 _NS = {
@@ -24,7 +25,7 @@ _VMW = "{http://www.vmware.com/schema/ovf}"
 
 def _args(**overrides: Any) -> argparse.Namespace:
     values = {"vm_name": "apm-test-vm", "cpus": 2, "memory_gib": 4, "disk_bus": "sata", "network": None}
-    return argparse.Namespace(guest_id="otherGuest64", **(values | overrides))
+    return argparse.Namespace(**({"guest_id": "otherGuest64"} | values | overrides))
 
 
 def _items(envelope: ET.Element) -> list[dict[str, str]]:
@@ -67,6 +68,25 @@ def test_descriptor_sets_the_hardware(ex: ModuleType) -> None:
     assert envelope.find(".//ovf:Name", _NS) is not None
     os_section = envelope.find(".//ovf:OperatingSystemSection", _NS)
     assert os_section is not None and os_section.get(f"{_VMW}osType") == "otherGuest64"
+
+
+@pytest.mark.parametrize(
+    ("given", "os", "guest_id"),
+    [
+        ("auto", GuestOs.WINDOWS, "windows9_64Guest"),
+        ("auto", GuestOs.LINUX, "otherLinux64Guest"),
+        ("auto", GuestOs.MACOS, "otherGuest64"),
+        ("auto", None, "otherGuest64"),
+        ("rhel9_64Guest", GuestOs.WINDOWS, "rhel9_64Guest"),
+    ],
+)
+def test_descriptor_takes_the_guest_id_of_the_guest_system_unless_given(
+    ex: ModuleType, given: str, os: GuestOs | None, guest_id: str
+) -> None:
+    envelope = _parse(ex, make_plan(ex, GIB, os=os), guest_id=given)
+
+    os_section = envelope.find(".//ovf:OperatingSystemSection", _NS)
+    assert os_section is not None and os_section.get(f"{_VMW}osType") == guest_id
 
 
 @pytest.mark.parametrize(

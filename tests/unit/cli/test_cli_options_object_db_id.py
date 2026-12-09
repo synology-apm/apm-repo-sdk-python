@@ -120,7 +120,7 @@ def test_object_db_id_cli_end_to_end_ls_and_export_against_a_synthetic_degraded_
     ref = f"{repo_root}#@cat:{ccid}/wl:{workload_id}/ver:{version_uid}"
 
     ls_result = invoke(["--json", "ls", ref, "--object-db-id", object_db_id])
-    rows = json.loads(ls_result.stdout)
+    rows = json.loads(ls_result.stdout)["entries"]
     assert len(rows) == 3  # the 3 payloads the builder writes
     first_object_name = rows[0]["name"]
 

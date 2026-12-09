@@ -10,6 +10,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import icalendar
 import pytest
@@ -117,14 +118,14 @@ async def _calendars_of(provider: SaasWorkloadProvider[Any]) -> list[Node]:
     fixtures have no ``calendar_type`` column, so all of them land under
     My Calendars."""
     calendars: list[Node] = []
-    for category in await provider.children(provider.root()):
-        calendars.extend(await provider.children(category))
+    for category in (await provider.children(provider.root())).nodes:
+        calendars.extend((await provider.children(category)).nodes)
     return calendars
 
 
 class TestTree:
     async def test_root_lists_a_single_my_calendars_category(self, provider: SaasWorkloadProvider[Any]) -> None:
-        categories = await provider.children(provider.root())
+        categories = (await provider.children(provider.root())).nodes
         assert [c.name for c in categories] == ["My Calendars"]
         assert categories[0].is_leaf is False
 
@@ -141,14 +142,14 @@ class TestTree:
         ``leaves_only`` column spec keyed on ``CALENDAR_EVENT`` would hide
         every child; a calendar holds events and keeps ``CALENDAR_EVENT``."""
         assert provider.root().leaf_kind is UnitKind.CATEGORY_GROUP
-        [category] = await provider.children(provider.root())
+        [category] = (await provider.children(provider.root())).nodes
         assert category.leaf_kind is UnitKind.CATEGORY_GROUP
-        [calendar] = await provider.children(category)
+        [calendar] = (await provider.children(category)).nodes
         assert calendar.leaf_kind is UnitKind.CALENDAR_EVENT
 
     async def test_calendar_lists_its_events(self, provider: SaasWorkloadProvider[Any]) -> None:
         [calendar] = await _calendars_of(provider)
-        events = await provider.children(calendar)
+        events = (await provider.children(calendar)).nodes
         assert len(events) == 1
         assert events[0].name == "Standup"
         assert events[0].is_leaf is True
@@ -156,14 +157,14 @@ class TestTree:
 
     async def test_children_of_an_event_node_is_empty(self, provider: SaasWorkloadProvider[Any]) -> None:
         [calendar] = await _calendars_of(provider)
-        [event] = await provider.children(calendar)
-        assert await provider.children(event) == []
+        [event] = (await provider.children(calendar)).nodes
+        assert (await provider.children(event)).nodes == []
 
     async def test_repeated_calls_return_the_same_events(self, provider: SaasWorkloadProvider[Any]) -> None:
         # The event level queries on every call rather than caching an index.
         [calendar] = await _calendars_of(provider)
-        first = await provider.children(calendar)
-        second = await provider.children(calendar)
+        first = (await provider.children(calendar)).nodes
+        second = (await provider.children(calendar)).nodes
         assert [n.ref for n in first] == [n.ref for n in second]
 
     async def test_calendar_lists_its_events_issues_exactly_one_query(
@@ -203,7 +204,7 @@ class TestTree:
             await open_calendar_provider(repo, _version(), saas_streams) as provider,
         ):
             [calendar] = await _calendars_of(provider)
-            [event] = await provider.children(calendar)
+            [event] = (await provider.children(calendar)).nodes
             assert event.columns.event_start == datetime.fromtimestamp(0, UTC)
             assert event.columns.event_end == datetime.fromtimestamp(3600, UTC)
 
@@ -226,8 +227,8 @@ class TestPrimaryCalendarDisplayName:
             SaasStreamCache(repo) as saas_streams,
             await open_calendar_provider(repo, _version(), saas_streams) as provider,
         ):
-            [category] = await provider.children(provider.root())
-            [calendar] = await provider.children(category)
+            [category] = (await provider.children(provider.root())).nodes
+            [calendar] = (await provider.children(category)).nodes
             assert calendar.name == "User Test025"
 
     async def test_a_calendar_that_is_not_the_owning_account_keeps_its_own_name(self, tmp_path: Path) -> None:
@@ -241,8 +242,8 @@ class TestPrimaryCalendarDisplayName:
             SaasStreamCache(repo) as saas_streams,
             await open_calendar_provider(repo, _version(), saas_streams) as provider,
         ):
-            [category] = await provider.children(provider.root())
-            [calendar] = await provider.children(category)
+            [category] = (await provider.children(provider.root())).nodes
+            [calendar] = (await provider.children(category)).nodes
             assert calendar.name == "Team Holidays"
 
     async def test_a_users_own_calendar_name_override_wins_over_the_account_name(self, tmp_path: Path) -> None:
@@ -262,8 +263,8 @@ class TestPrimaryCalendarDisplayName:
             SaasStreamCache(repo) as saas_streams,
             await open_calendar_provider(repo, _version(), saas_streams) as provider,
         ):
-            [category] = await provider.children(provider.root())
-            [calendar] = await provider.children(category)
+            [category] = (await provider.children(provider.root())).nodes
+            [calendar] = (await provider.children(category)).nodes
             assert calendar.name == "Work"
 
     async def test_no_workload_config_at_all_falls_back_to_the_plain_calendar_name(self, tmp_path: Path) -> None:
@@ -277,15 +278,15 @@ class TestPrimaryCalendarDisplayName:
             SaasStreamCache(repo) as saas_streams,
             await open_calendar_provider(repo, _version(), saas_streams) as provider,
         ):
-            [category] = await provider.children(provider.root())
-            [calendar] = await provider.children(category)
+            [category] = (await provider.children(provider.root())).nodes
+            [calendar] = (await provider.children(category)).nodes
             assert calendar.name == self._EMAIL
 
 
 class TestUnit:
     async def test_builds_a_valid_reparseable_ics(self, provider: SaasWorkloadProvider[Any]) -> None:
         [calendar] = await _calendars_of(provider)
-        [event] = await provider.children(calendar)
+        [event] = (await provider.children(calendar)).nodes
         content = (await provider.unit(event)).content
         data = await content.read()
         reparsed = icalendar.Calendar.from_ical(bytes(data))
@@ -307,11 +308,11 @@ class TestUnit:
             p = await open_calendar_provider(repo, _version(), saas_streams)
             try:
                 [calendar] = await _calendars_of(p)
-                [event] = await p.children(calendar)
+                [event] = (await p.children(calendar)).nodes
                 unit = await p.unit(event)  # must not raise here
                 with pytest.raises(
                     UnsupportedDataFormatError,
-                    match=r"M365 EWS-envelope client_metadata is not yet supported for \.ics export",
+                    match=r"M365 EWS-envelope client_metadata is not supported for \.ics export",
                 ):
                     await unit.content.read()
             finally:
@@ -419,7 +420,7 @@ class TestBuildIcs:
 
     def test_ews_envelope_raises_unsupported_data_format(self) -> None:
         with pytest.raises(
-            UnsupportedDataFormatError, match=r"M365 EWS-envelope client_metadata is not yet supported for \.ics export"
+            UnsupportedDataFormatError, match=r"M365 EWS-envelope client_metadata is not supported for \.ics export"
         ):
             build_ics(_META_EVENT_EWS, "event-ews")
 
@@ -504,6 +505,41 @@ class TestBuildIcs:
         ics = build_ics(meta, "event-timed-until")
         rrule_line = next(line for line in ics.decode().splitlines() if line.startswith("RRULE:"))
         assert "UNTIL=20261231T235959Z" in rrule_line
+
+    @pytest.mark.parametrize(
+        ("start_zone", "recurrence_zone", "until"),
+        [
+            # recurrenceTimeZone wins: 2026-12-31 23:59:59 in Taipei (UTC+8).
+            pytest.param("UTC", "Asia/Taipei", "20261231T155959Z", id="recurrence_zone"),
+            # Absent: the start's zone, as Graph documents.
+            pytest.param("Asia/Taipei", None, "20261231T155959Z", id="start_zone"),
+            # Unresolvable: the start's zone too.
+            pytest.param("Asia/Taipei", "Pacific Standard Time", "20261231T155959Z", id="unresolvable"),
+        ],
+    )
+    def test_m365_timed_until_is_the_end_day_in_the_recurrence_zone(
+        self, start_zone: str, recurrence_zone: str | None, until: str
+    ) -> None:
+        try:
+            ZoneInfo("Asia/Taipei")
+        except ZoneInfoNotFoundError:
+            pytest.skip("no tz database")
+        range_: dict[str, str] = {"type": "endDate", "endDate": "2026-12-31"}
+        if recurrence_zone is not None:
+            range_["recurrenceTimeZone"] = recurrence_zone
+        meta = json.dumps(
+            {
+                "client_metadata": {
+                    "summary": "Weekly standup",
+                    "start": {"dateTime": "2026-01-05T09:00:00", "timeZone": start_zone},
+                    "end": {"dateTime": "2026-01-05T09:30:00", "timeZone": start_zone},
+                    "recurrence": {"pattern": {"type": "weekly", "daysOfWeek": ["monday"]}, "range": range_},
+                }
+            }
+        ).encode()
+        ics = build_ics(meta, "event-zoned-until")
+        rrule_line = next(line for line in ics.decode().splitlines() if line.startswith("RRULE:"))
+        assert f"UNTIL={until}" in rrule_line
 
     def test_m365_recurrence_with_non_dict_pattern_omits_rrule(self) -> None:
         meta = json.dumps({"client_metadata": {"summary": "x", "recurrence": {"pattern": "not-a-dict"}}}).encode()

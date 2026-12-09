@@ -11,6 +11,7 @@ import time
 from collections.abc import Callable
 from typing import assert_never, override
 
+from ..asynccache import Admit
 from .base import Entry, ObjectStore
 
 
@@ -63,11 +64,11 @@ class FailedCall:
 
 
 class InstrumentedStore(abc.ABC):
-    """Forwards each ``ObjectStore`` method to ``backing`` unchanged and hands
-    every completed call to ``_observe`` and every failed one (an
-    ``Exception``, not a cancellation) to ``_observe_failure``, with its
-    wall-clock ``elapsed`` seconds and ``started`` epoch time; the failure
-    is then re-raised unchanged."""
+    """Forwards each ``ObjectStore`` method to ``backing`` unchanged (``read``'s
+    ``admit`` included) and hands every completed call to ``_observe`` and
+    every failed one (an ``Exception``, not a cancellation) to
+    ``_observe_failure``, with its wall-clock ``elapsed`` seconds and
+    ``started`` epoch time; the failure is then re-raised unchanged."""
 
     def __init__(self, backing: ObjectStore) -> None:
         self._backing = backing
@@ -78,10 +79,10 @@ class InstrumentedStore(abc.ABC):
     @abc.abstractmethod
     def _observe_failure(self, call: FailedCall, *, elapsed: float, started: float) -> None: ...
 
-    async def read(self, path: str, offset: int = 0, length: int | None = None) -> bytes:
+    async def read(self, path: str, offset: int = 0, length: int | None = None, *, admit: Admit = Admit.CACHE) -> bytes:
         started, t0 = time.time(), time.monotonic()
         try:
-            data = await self._backing.read(path, offset, length)
+            data = await self._backing.read(path, offset, length, admit=admit)
         except Exception as exc:
             self._observe_failure(
                 FailedCall("read", path, offset, length, exc), elapsed=time.monotonic() - t0, started=started

@@ -13,6 +13,7 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 
 from integration.sdk.vault_key_drivers import vault_encrypted_key
+from support.composition import composition_root
 from synology_apm_repo.sdk.dedup.composition_reader import CompositionReader
 from synology_apm_repo.sdk.dedup.dedup_file import DedupFile
 from synology_apm_repo.sdk.dedup.extent import ExtentKind
@@ -31,7 +32,7 @@ async def test_replayed_plaintext_vm_image_reads_as_valid_mbr_gpt(
     # allow_content=True: only the MBR/GPT signature bytes are read.
     store = await record_target("dedup_file_vault_plain.json.gz", allow_content=True)
     dir_cache = DirCache(store)
-    comp_reader = CompositionReader(store, dir_cache, "@data/Composition", StreamId(61), SessionId(6))
+    comp_reader = CompositionReader(composition_root(store, dir_cache, "@data/Composition"), StreamId(61), SessionId(6))
     pool = Pool(store, "@data/Pool", dir_cache)
 
     size = 21_474_836_480
@@ -55,7 +56,9 @@ async def test_replayed_encrypted_vm_image_reads_as_valid_mbr_gpt(
     # allow_content=True: only the MBR/GPT signature bytes are read.
     store = await record_target("dedup_file_vault_encrypted.json.gz", allow_content=True)
     dir_cache = DirCache(store)
-    comp_reader = CompositionReader(store, dir_cache, "@data/Composition", StreamId(247), SessionId(1))
+    comp_reader = CompositionReader(
+        composition_root(store, dir_cache, "@data/Composition"), StreamId(247), SessionId(1)
+    )
     pool = Pool(store, "@data/Pool", dir_cache, vault_key=vault_key)
 
     size = 32_212_254_720

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "synology-apm-repo-sdk"
-version = "0.4.1"
+version = "0.5.0"
 description = "Offline, read-only Python SDK for Synology APM/APV/Object-Storage dedup repository formats"
 readme = "README.md"
 license = "Apache-2.0"
@@ -33,13 +33,7 @@ dependencies = [
     "aiohttp>=3.9",
     "keyring>=25.0",
     "smbprotocol>=1.15",
-    "dissect.volume>=3.18",
-    "dissect.ntfs>=3.16",
-    "dissect.extfs>=3.15",
-    "dissect.xfs>=3.13",
-    "dissect.btrfs>=1.10",
-    "dissect.fat>=3.13",
-    "dissect.apfs>=1.1",
+    "synology-fs-inspect>=0.1.2,<0.2",
 ]
 
 [project.urls]
@@ -54,9 +48,6 @@ namespaces = true
 
 # `make deptry` (unused, missing and transitive dependencies).
 [tool.deptry.per_rule_ignores]
-# Imported by module name at runtime (units/content/disk_fs/_base.py's
-# `_try_import`), so no import statement names them.
-DEP002 = ["dissect.volume", "dissect.ntfs", "dissect.extfs", "dissect.xfs", "dissect.btrfs", "dissect.fat", "dissect.apfs"]
-# Arrives with aioboto3, whose aiobotocore pins it to a narrow range; a
+# botocore arrives with aioboto3, whose aiobotocore pins it to a narrow range; a
 # constraint of our own could only conflict with that pin.
 DEP003 = ["botocore"]

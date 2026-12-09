@@ -17,6 +17,7 @@ from __future__ import annotations
 import dataclasses
 from collections.abc import Mapping
 
+from ...asynccache import Admit
 from ...storage.table import Column
 from ..base import ItemColumns, UnitKind
 from ..content.saas_artifact import LazyArtifact
@@ -125,7 +126,7 @@ async def _build_tree(provider: _Provider) -> tuple[SyntheticGroupedTree, Contac
     return tree, ContactState(gws_groups=groups)
 
 
-def _export_name(provider: _Provider, row: Row) -> str:
+def _file_name(provider: _Provider, row: Row) -> str:
     # A file name can't be empty, so an unnamed contact uses its id here only.
     name = _display_name(row) or str(row["contact_id"])
     return f"{name}.csv" if provider.is_m365 else f"{name}.json"
@@ -135,8 +136,8 @@ async def _content(provider: _Provider, row: Row, key: Key) -> LazyArtifact:
     is_m365 = provider.is_m365
     meta_object_id = str(row["meta_object_id"])
 
-    async def _build() -> bytes:
-        meta_bytes = await provider.read_object(_CONTACT_TABLE, meta_object_id)
+    async def _build(admit: Admit) -> bytes:
+        meta_bytes = await provider.read_object(_CONTACT_TABLE, meta_object_id, admit=admit)
         return build_contact_csv(meta_bytes) if is_m365 else meta_bytes
 
     return LazyArtifact(_build)
@@ -149,7 +150,7 @@ CONTACT_CONFIG = SaasWorkloadConfig(
     tables=(_CONTACT_TABLE,),
     tree_factory=_build_tree,
     content=_content,
-    leaf_export_name=_export_name,
+    leaf_file_name=_file_name,
     leaf_extras=_contact_extras,
     # M365 and GWS alike. A GROUP_EXCHANGE version has no contact_db, so
     # the candidate is simply not found there.

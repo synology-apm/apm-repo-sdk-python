@@ -1,5 +1,9 @@
 # Testing conventions
 
+How the test suite is organized, where shared test code lives, how recorded
+fixtures are replayed, and the rules for writing a new test. For anyone
+adding or changing a test.
+
 ## Two kinds of test, and how they're told apart
 
 The split is about one thing only: **is the data real or synthetic**. Every
@@ -48,7 +52,7 @@ path relative to the distribution's package, each part's leading
 underscores dropped, `__init__.py` standing for its package, joined by `_`,
 and prefixed by the distribution for `cli`/`browser`
 (`sdk/dedup/export_workers.py` → `test_dedup_export_workers.py`,
-`sdk/units/content/disk_fs/_apfs.py` → `test_units_content_disk_fs_apfs.py`,
+`sdk/units/volumes_tree.py` → `test_units_volumes_tree.py`,
 `cli/commands/export.py` → `test_cli_commands_export.py`,
 `browser/core/browse/repo_labels.py` → `test_browser_core_browse_repo_labels.py`).
 A file covering one behaviour of a larger module appends it:
@@ -81,7 +85,8 @@ by how widely it is used:
     (bucket header, SizeStore and its padded region, ChunkCrcStore,
     Redundancy blob, chunk address, ChunkMapRecord with its
     `mapping_record`/`zero_record` shorthands, RecordHead, composition
-    header, `.inf` header, `repo_info`, `repo_transaction`, an ObjectDB),
+    header, `.inf` header, `repo_info`, `repo_transaction`, an ObjectDB,
+    an `aHlT` envelope),
     pure bytes-in/bytes-out with every field a parameter and nothing
     imported from the SDK; `tests/unit/support/test_format_builders.py`
     round-trips each through the SDK's parser by one hand-checked example.
@@ -100,33 +105,42 @@ by how widely it is used:
     fields) and `make_catalog`; each model field is a keyword argument with
     a synthetic default, identifiers taken as plain `int`/`str`. A test
     file keeps a wrapper only to pin its own scenario (its stream uuid, its
-    target type), and that wrapper calls the factory.
+    target type), and that wrapper calls the factory. `layout_only_repo` is
+    a `DedupRepo` placeholder with only a `layout`, for building a ref.
   - `store_fakes.py`: fake `ObjectStore`s — `WrappingStore` (pass-through
     base; a test-local wrapper overrides only the call it instruments),
     `BlockingStore`, `CountingStore`, `LoopCheckingStore`, `CloseCountingStore`,
     `FailingStore`.
-  - `content_fakes.py`: `BlockingContentSource`, whose export runs until
-    cancelled, and `TreeProvider`, a fixed node tree over given contents.
+  - `content_fakes.py`: `ReadsThroughRead`, the base of a fake
+    `ContentSource` that defines only `read`/`stream`; `BlockingContentSource`,
+    whose export runs until cancelled; `CollectingWriter`, an `ExportWriter`
+    recording each `write_at`; and `TreeProvider`, a fixed node tree over
+    given contents.
   - `fakes.py`: `@faithful_to(Real)` and `@unchecked_fake(...)` (below).
   - `pilot.py`: Textual `Pilot` waits, `RUN_TEST_SIZE`,
     `count_progress_ticks` (see "Driving a `Pilot` test"), and the autouse
     `fast_browser_debounce` fixture both `browser/` directories' conftests
     import.
-  - `disk_fs_sibling.py`: the `no_disk_fs_sibling` fixture
-    `tests/unit/sdk/` and `tests/integration/cli/` import into their
-    conftests.
+  - `disk_images.py`: the `tiny_*` disk images (see "Disk image fixtures")
+    and `MemoryContent`/`RandomAccessMemoryContent` over their bytes.
   - `cli.py`: `invoke(args, *, input=None, exit_code=0)` runs the CLI
     in-process and fails the test, with the command's output, unless the exit
     code matches; `exit_code=None` when the test inspects the outcome itself.
   - `modules.py`: `load_module(name, path)`.
+  - `composition.py`: `composition_root(store, ...)`, a `CompositionRoot`
+    with caches of its own, for a test that builds a `CompositionReader`
+    without a `DedupRepo`.
+  - `refs.py`: `browse_ref()` and its siblings, `NodeRef`s read in
+    `BrowseView`, the view nearly every test's refs read in.
   - `recording/`: `fixture_store.py` (see "`RecordingStore` /
-    `ReplayStore`"), and `sample_constants.py`, the recorded samples' own
-    generated values.
+    `ReplayStore`"), `fixture_privacy.py` (what a committed fixture would
+    disclose, see "Anonymized fields and sample constants") and
+    `sample_constants.py`, the recorded samples' own generated values.
 - `<split>/<distribution>/*_fakes.py` / `*_drivers.py` — fakes, builders and
   multi-step drives that several test files of one component share:
   `unit/browser/` (`screen_host_fakes`, `unit_screen_fakes`,
   `browse_screen_fakes`, `connect_dialog_drivers`), `unit/sdk/` (`api_fakes`,
-  `catalog_fakes`, `dedup_export_fakes`, `device_fakes`, `disk_fs_fakes`,
+  `catalog_fakes`, `dedup_export_fakes`, `device_fakes`,
   `pool_fakes`, `saas_fakes`, `storage_fakes`, `tree_strategy_fakes`,
   `verify_reachable_fakes`, and the hypothesis strategies in
   `format_strategies`), `unit/cli/` (`export_fakes`, `listing_fakes`,
@@ -147,11 +161,10 @@ by how widely it is used:
   need is defined once in a `tests/support/` module and imported by name
   (`from support.pilot import fast_browser_debounce as
   fast_browser_debounce`) into each directory's conftest: both `browser/`
-  directories' autouse `fast_browser_debounce`, and `no_disk_fs_sibling` in
-  `tests/unit/sdk/` and `tests/integration/cli/` (a module opts in with
-  `pytest.mark.usefixtures`). `tests/conftest.py` holds only
+  directories' autouse `fast_browser_debounce`. `tests/conftest.py` holds only
   session-wide setup (the fixed timezone, Rich seeing no terminal and 80
-  columns, the hypothesis profiles, applying the `pilot` marker).
+  columns, the SDK's disk cache in a temporary directory, the hypothesis
+  profiles, applying the `pilot` marker).
 
 A hand-written fake standing in for an SDK class (`Repository`, `Catalog`,
 `Session`, `UnitProvider`, `ContentSource`, `DedupRepo`, `ObjectStore`, ...)
@@ -159,10 +172,13 @@ carries `@faithful_to(Real)` from `tests/support/fakes.py`, which fails
 collection when a public method the fake (or a subclass) defines differs
 from the real one's parameters or sync/async-ness; a fake of an object
 implementing several protocols names them all (`@faithful_to(UnitProvider,
-SupportsDirectRefLookup)`). Members a fake adds (counters, gates,
+SupportsDirectRefLookup)`). A fake of a class with a `@final` method
+subclasses it and keeps that method: a `UnitProvider` fake subclasses
+`UnitProvider` (or `ClosableUnitProvider`) and implements `_open`, so its `unit`
+refuses an unavailable node as a real provider's does. Members a fake adds (counters, gates,
 switches) are underscore-prefixed or plain attributes. A fake with no real
 class to compare against — a third-party API (`boto3`, `azure`,
-`smbclient`, `dissect`, `ntnx_*`) or an `examples/` seam loaded at test
+`smbclient`, `ntnx_*`) or an `examples/` seam loaded at test
 time — carries `@unchecked_fake("<what it stands in for>")` instead.
 `tests/unit/support/test_fakes_conventions.py` checks that every fake-shaped
 class under `tests/` carries one of the two.
@@ -191,7 +207,11 @@ so the profile scales every property alike.
 `tests/support/recording/fixture_store.py`'s `RecordingStore` (built on the
 SDK's `InstrumentedStore`) wraps a real `ObjectStore` and records every
 call/result pair, a `NotFoundError` as a recorded miss; its `ReplayStore`
-answers the same calls with zero real I/O. An unrecorded call raises
+answers the same calls with zero real I/O. A read is answered from the
+recorded bytes of its object when recorded reads cover its range, recorded
+as that call or not: concurrent reads can cut the same bytes differently
+from run to run (a bucket batch skips the chunks another batch cached
+first). An unrecorded call, or a read of bytes never recorded, raises
 `UnrecordedCallError`, which is not an SDK error, and `record_target` fails
 the test at teardown for any unrecorded call, even one the code under test
 caught, so a stale fixture fails loudly. `ReplayStore` reads only the
@@ -207,12 +227,11 @@ or hashing real bytes as a structural oracle where needed — never
 backed-up content's own meaning (a real file's content, a message's
 subject, a photo). A code path that can't be proven without asserting on
 content's meaning gets a synthetic test instead. `record_target` installs
-a `ContentRecordingBlocked` guard on every `RestorableUnit.of()`'s content
-and on `BucketReader.read_chunk`/`read_chunks`/`read_chunk_blocks`, on a
-replay as on a recording, so a test that reads real content fails the same
-way whether or not the fixture covers the read;
-`record_target(name, allow_content=True)` is the opt-out for a
-test that needs real content bytes as a structural oracle (see
+a `ContentRecordingBlocked` guard on every `RestorableUnit.from_node()`'s
+content and on `BucketReader.read_chunk_blocks`, on a replay as on a
+recording, so a test that reads real content fails the same way whether or
+not the fixture covers the read; `record_target(name, allow_content=True)`
+is the opt-out for a test that needs real content bytes as a structural oracle (see
 `tests/integration/sdk/test_dedup_repository.py`). If a replay test can't
 prove real-data resolution without materializing content (e.g. a
 `LazyArtifact`, whose `.size` is `None` until assembled), assert on the
@@ -238,10 +257,11 @@ A committed `.json.gz` diffs as binary by default; `CONTRIBUTING.md`'s
 diffs.
 
 **Detects call-sequence drift, not semantic drift.** `ReplayStore` fails
-only on a call it never recorded. If production code starts interpreting
-the *same* recorded bytes differently, the test keeps passing against the
-stale interpretation, so a fixture needs re-recording whenever a code
-path's *meaning* changes, not only its call shape.
+only on a call it never recorded (for a read, on bytes it never recorded).
+If production code starts interpreting the *same* recorded bytes
+differently, the test keeps passing against the stale interpretation, so a
+fixture needs re-recording whenever a code path's *meaning* changes, not
+only its call shape.
 
 ### Anonymized fields and sample constants
 
@@ -250,8 +270,13 @@ fixture, every test's source, every environment variable a test reads by
 name. `tests/unit/support/test_recording_fixture_privacy.py` checks the
 fixtures: it decodes every read and every chunk of each one and fails on an
 email address outside the reserved domains (`example.com`, `.test`, ...), a
-Windows domain SID other than the synthetic one, a tar member owned by
-anyone but root, or a gzip header carrying a file name or timestamp.
+Windows domain SID, a private IPv4 address, an auto-generated Windows
+computer name or a user profile name in a `Users`/`home` path, each other
+than its synthetic form or a Windows built-in one, a tar member owned by
+anyone but root, or a gzip header carrying a file name or timestamp. A
+recorded guest volume's chunks hold what that system wrote about itself (its
+registry, logs, directory entries), so these checks cover a VM's own network,
+machine and user names.
 
 A test that navigates to a specific target uses a **canonical**
 ref (`#@cat:<id>/wl:<id>/ver:<uid>`, optionally `/device:<id>/object:<id>`)
@@ -268,10 +293,11 @@ value fetched in the same session** — any field the anonymization scrubs
 a SaaS site/team/group name, ...); a synthetic unit test covers the logic
 with a fake name. Prefer a structural check (row/line count, shape) to a
 negative one (`not in`, `!=`) against a placeholder string: placeholder
-text can change when a fixture is re-recorded. Fields it leaves alone may be asserted literally: a version's
-`display_name` (a timestamp, see "Timezone-rendered assertions"), the fixed
-`gws_domain` `gwsdemo.example.com`, `subtitle`, `workload_type`,
-`sub_type`, disk content names.
+text can change when a fixture is re-recorded. Fields it leaves alone may be
+asserted literally: a version's `display_name` (a timestamp, see
+"Timezone-rendered assertions"), the fixed `gws_domain`
+`gwsdemo.example.com`, `subtitle`, `workload_type`, `sub_type`, disk
+content names.
 
 **Sample constants live in `tests/support/recording/sample_constants.py`**
 — a sample's own generated artifacts that replay tests need verbatim, not
@@ -283,12 +309,12 @@ synthetic values (e.g. a hand-built `"AliceKey0001@<base64>"` key string).
 
 `tests/fixtures/tiny_*.raw.gz`/`tiny_*.raw.tar.gz` are small,
 purpose-built ext4/XFS/Btrfs/NTFS/APFS disk images, real bytes but no
-repository data (nothing recorded or anonymized), so the
-`tests/unit/sdk/test_units_content_disk_fs*.py` files that parse them with
-`dissect.*` are unit tests. Each image's build recipe and storage format
-(plain gzip, or a sparse tar for the larger ones) is in the docstring of the
-module that uses it; `tests/unit/sdk/disk_fs_fakes.py`'s `raw_image`/
-`extracted_image` load one at most once per test process.
+repository data (nothing recorded or anonymized), so
+`tests/unit/sdk/test_units_volumes_tree.py`, which browses them through
+fs-inspect, is a unit test. Each image's build recipe and storage format
+(plain gzip, or a sparse tar for the larger ones) is in
+`tests/support/disk_images.py`'s docstring; its `image(name)` loads one at
+most once per test process.
 
 ## Timezone-rendered assertions
 
@@ -352,7 +378,7 @@ has fired (`count_progress_ticks`).
 
 A test that constructs a `UnitProvider` directly (`RawObjectProvider.create()`,
 `DeviceProvider.create()`, `FsProvider(...)`, `saas_provider_for()`, ...)
-rather than through `Catalog.provider()` (whose providers the `Repository`
+rather than through `Catalog.open_version()` (whose `VersionViews` the `Repository`
 closes) owns its `SqliteSource`/`aiosqlite` connection and closes it under
 `async with`, as for every `ClosableUnitProvider` (the SDK README's Design
 Conventions). A helper that returns a still-open provider leaves closing to
@@ -390,8 +416,9 @@ commit"). `make test-fast` (pytest only), `make test-quick` (pytest
 without the Textual `Pilot` tests), `make test-unit` and
 `make test-integration` are quicker loops; every pytest run replays the
 committed `tests/integration/` fixtures, and re-recording one is a
-separate step (see "Detects call-sequence drift, not semantic drift"). `tests/conftest.py` marks every test in a
-module that drives a `Pilot` (itself or through a `tests/` module it
-imports) with `pilot`, so `-m pilot` selects only those.
+separate step (see "Detects call-sequence drift, not semantic drift").
+`tests/conftest.py` marks every test in a module that drives a `Pilot`
+(itself or through a `tests/` module it imports) with `pilot`, so
+`-m pilot` selects only those.
 
 See [`CONTRIBUTING.md`](../CONTRIBUTING.md) for commit message conventions.

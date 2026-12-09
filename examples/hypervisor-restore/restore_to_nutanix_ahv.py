@@ -3,7 +3,7 @@
 Flow (Nutanix v4 has no random-access write to a VM vdisk, so the bytes go through
 Nutanix Volumes over iSCSI):
 
-1. Resolve the ref and list its disks; detect the firmware from the first one.
+1. Resolve the ref and list its disks; read the firmware they boot under.
 2. Create a Volume Group (VG) with one same-sized disk per source disk, and allow
    this host's initiator IQN to log in over iSCSI.
 3. ``run_export`` each source disk into a ``BlockSink`` bound to the LUN whose number is its Volume Group
@@ -64,10 +64,11 @@ from apm_restore_common import (
     run_main,
     warn,
 )
-from synology_apm_repo.sdk import Session
+from synology_apm_repo.sdk import Session, Unused
 from synology_apm_repo.sdk.export import (
     AbortOutcome,
     ExportTuning,
+    Holes,
     RandomAccessExportSink,
     SinkCaps,
     SinkDescriptor,
@@ -219,7 +220,7 @@ class BlockSink(RandomAccessExportSink):
     def preallocated(self) -> bool:
         return False
 
-    async def open(self, logical_size: int, *, sparse: bool) -> None:
+    async def open(self, logical_size: int, *, holes: Holes) -> None:
         writer = await asyncio.to_thread(self._factory)
         block_size, block_count = writer.geometry()
         if block_size not in BLOCK_SIZES:
@@ -796,7 +797,9 @@ async def restore(args: argparse.Namespace, password: str) -> None:
     ref = parse_ref(args.ref)
     async with Session() as session:
         repo = await open_repository(session, ref, profile=args.profile, key=args.key)
-        plan = await plan_restore(repo, ref, firmware=args.firmware)
+        plan = await plan_restore(
+            repo, ref, firmware=args.firmware, holes=Holes(args.holes), unused=Unused(args.unused)
+        )
         describe_plan(plan, requested_firmware=args.firmware)
         if args.dry_run:
             return

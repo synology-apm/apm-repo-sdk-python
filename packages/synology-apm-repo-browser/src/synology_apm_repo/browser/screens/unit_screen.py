@@ -22,23 +22,28 @@ from textual.containers import Horizontal, VerticalScroll
 from textual.widgets import DataTable, Footer, Input, Static, Tree
 from textual.worker import get_current_worker
 
-from synology_apm_repo.browser.core.app.model import FolderExport, jobs_occupy_slot
-from synology_apm_repo.browser.core.unit.cmd import CloseProvider, UnitCmd
+from synology_apm_repo.browser.core.app.model import ExportTarget, jobs_occupy_slot
+from synology_apm_repo.browser.core.keys import ViewsHandle
+from synology_apm_repo.browser.core.unit.cmd import CloseViews, UnitCmd
 from synology_apm_repo.browser.core.unit.detail import detail_view
 from synology_apm_repo.browser.core.unit.model import GotoState, Landing, UnitModel, UnitPurpose
 from synology_apm_repo.browser.core.unit.msg import (
     ChildrenRequested,
     DetailRequested,
+    ExportRequested,
     FilterClosed,
     FilterOpened,
     FilterTextChanged,
     FolderSelected,
+    FolderSizeRequested,
     GotoRequested,
-    LoadMoreRequested,
+    PageDirection,
+    PageRequested,
     RootRequested,
     UnitMsg,
     UnitOpenRequested,
     VerboseSet,
+    ViewSwitched,
 )
 from synology_apm_repo.browser.core.unit.select import (
     column_headers_for,
@@ -46,6 +51,8 @@ from synology_apm_repo.browser.core.unit.select import (
     file_table_rows,
     find_node_in_model,
     folder_tree_spec,
+    page_label,
+    view_label,
 )
 from synology_apm_repo.browser.core.unit.update import update
 from synology_apm_repo.browser.keymap import (
@@ -55,6 +62,7 @@ from synology_apm_repo.browser.keymap import (
     GOTO_REF_BINDING,
     NAV_BINDINGS,
     REFRESH_BINDING,
+    SWITCH_VIEW_BINDING,
     UNIT_BINDINGS,
     VERIFY_BINDING,
     WORKLIST_BINDING,
@@ -78,9 +86,11 @@ from synology_apm_repo.browser.strings import (
     UNIT_COPY_REF_NOTIFY,
     UNIT_FILTER_PARTIAL_LOAD_WARNING,
     UNIT_FILTER_PLACEHOLDER,
+    UNIT_FOLDER_SIZE_NOTHING_SELECTED_WARNING,
     UNIT_HEX_NEEDS_VERBOSE_WARNING,
     UNIT_HEX_NOTHING_SELECTED_WARNING,
     UNIT_NOTHING_SELECTED_WARNING,
+    UNIT_VIEW_BREADCRUMB,
 )
 from synology_apm_repo.browser.view.reconcile import Binding, find_node, move_cursor_keyed
 from synology_apm_repo.browser.widgets.fast_tree import FastLabelTree
@@ -92,6 +102,7 @@ from synology_apm_repo.sdk import (
     NodeRef,
     RestorableUnit,
     Version,
+    View,
 )
 from synology_apm_repo.sdk.presentation import safe
 
@@ -107,6 +118,7 @@ class UnitScreen(StoreScreen[UnitModel, UnitMsg, UnitCmd]):
         dataclasses.replace(FILTER_BINDING, show=False),
         COPY_REF_BINDING,
         GOTO_REF_BINDING,
+        SWITCH_VIEW_BINDING,
         dataclasses.replace(WORKLIST_BINDING, show=False),
     ]
 
@@ -154,9 +166,12 @@ class UnitScreen(StoreScreen[UnitModel, UnitMsg, UnitCmd]):
     @override
     def on_mount(self) -> None:
         super().on_mount()
-        self._update_breadcrumb_text(safe(self._version.display_name))
         self._open_store(
-            UnitModel(verbose=self.app_state.verbose, goto=self._initial_goto),
+            UnitModel(
+                verbose=self.app_state.verbose,
+                goto=self._initial_goto,
+                has_object_index=self._version.is_saas,
+            ),
             update,
             lambda cmd: self.effects.perform(cmd),
         )
@@ -171,8 +186,10 @@ class UnitScreen(StoreScreen[UnitModel, UnitMsg, UnitCmd]):
             unit_tree=lambda: self.unit_tree,
             detail_sink=lambda is_current: DetailLoadingSink(self._detail_pane, is_current),
             show_unit=self._show_unit,
+            open_export=self._open_export,
         )
         self.file_table.cursor_type = "row"
+        self.store.subscribe(lambda model: model.view, self._show_view, init=True)
         self.store.subscribe(lambda model: model.root, self._on_root_changed, init=False)
         self.store.subscribe(detail_view, self._detail_pane.render, init=True)
         self.store.subscribe(folder_tree_spec, self._folder_tree.render, init=True)
@@ -189,29 +206,42 @@ class UnitScreen(StoreScreen[UnitModel, UnitMsg, UnitCmd]):
         # Scoped to model.selected so a sibling folder's load doesn't
         # rebuild the table.
         self.store.subscribe(lambda model: file_table_rows(model, model.selected), self._file_table.render, init=True)
+        self.store.subscribe(lambda model: page_label(model, model.selected), self._file_table.label_page, init=True)
         # Last: a landing moves the cursor onto the tree nodes and file-table
         # rows the subscriptions above just rendered.
         self.store.subscribe(lambda model: model.landing, self._land, init=False)
         # init=False: the dispatch below already uses the current verbose
         # state; init=True would reload a SaaS tree twice on mount.
         self.watch(self.app, "verbose", self.refresh_for_verbose_mode, init=False)
-        self.store.dispatch(RootRequested(invalidate=False, force_raw=self.app_state.verbose))
+        self.store.dispatch(RootRequested(invalidate=False))
 
     @override
     async def _after_store_closed(self) -> None:
-        """Closes this screen's provider on pop, now that no worker of this
-        screen can use it. The close runs via ``UnitEffects`` hosted on the
-        App so unmounting can't cancel it (``ApmRepoBrowserApp.on_unmount``
-        waits for it)."""
-        provider = self.store.model.provider
-        if provider is not None:
-            self.effects.perform(CloseProvider(provider=provider))
+        """Closes this screen's version views (``CloseViews``) on pop, now that no
+        worker of this screen can use them."""
+        handle = self.store.model.views
+        if handle is not None:
+            self.effects.perform(CloseViews(views=handle))
+
+    @override
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        """``switch_view`` only for a version of disks, the one kind with two views."""
+        if action == "switch_view":
+            return self._version.holds_disks
+        return super().check_action(action, parameters)
+
+    def _show_view(self, view: View) -> None:
+        """The breadcrumb: the version, and for a version of disks what ``view`` shows."""
+        name = safe(self._version.display_name)
+        if self._version.holds_disks:
+            name = UNIT_VIEW_BREADCRUMB.format(version=name, view=view_label(view))
+        self._update_breadcrumb_text(name)
 
     # -- tree rendering (Store subscriptions) -----------------------------
 
     def _on_root_changed(self, root: Node | None) -> None:
         """Fires only when the root itself changes (fresh load, refresh,
-        verbose reload), not on descendant changes. ``root is None`` marks
+        verbose reload, switch of view), not on descendant changes. ``root is None`` marks
         a reset in flight (which also clears the model's detail)."""
         if root is None:
             return
@@ -255,7 +285,7 @@ class UnitScreen(StoreScreen[UnitModel, UnitMsg, UnitCmd]):
             return
         node = self._file_table.node_at(event.cursor_row)
         if node is None:
-            return  # out of range (defensive), or the synthetic error row -- nothing to do
+            return  # out of range (defensive), or the synthetic error row or a folder-note row -- nothing to do
         if node.is_leaf:
             self._show_detail(node)
             return
@@ -273,7 +303,7 @@ class UnitScreen(StoreScreen[UnitModel, UnitMsg, UnitCmd]):
     def _selected_node(self) -> Node | None:
         """The focused folder tree's or file table's selection, else the
         detail pane's node. ``None`` if nothing was ever selected or the
-        cursor is on the synthetic error row."""
+        cursor is on the synthetic error row or a folder-note row."""
         focused = self.focused
         if isinstance(focused, Tree):
             return self._folder_tree.node_of(focused.cursor_node)
@@ -291,24 +321,22 @@ class UnitScreen(StoreScreen[UnitModel, UnitMsg, UnitCmd]):
         self.store.dispatch(DetailRequested(node=node))
 
     def action_export_selected(self) -> None:
-        """Exports the selected file, or everything below the selected folder."""
+        """Exports the selected file, or everything below the selected folder; a file whose
+        content is not in the backup is a warning instead."""
         node = self._selected_node()
-        repo = self.app_state.current_repo
-        if node is None or self.store.model.provider is None:
+        if node is None:
             self.notify(UNIT_NOTHING_SELECTED_WARNING, severity="warning")
             return
-        if node.is_leaf:
-            self.store.dispatch(UnitOpenRequested(node=node, purpose=UnitPurpose.EXPORT))
-        elif repo is not None:
-            folder = FolderExport(repo, self._catalog, self._version, self.app_state.verbose, node, node.name)
-            self.app.push_screen(ExportScreen(folder))
-        else:
-            self.notify(UNIT_NOTHING_SELECTED_WARNING, severity="warning")
+        self.store.dispatch(ExportRequested(node=node))
+
+    def _open_export(self, views: ViewsHandle, node: Node) -> None:
+        """``OpenExport``: pushes the export dialog for ``node``."""
+        self.app.push_screen(ExportScreen(ExportTarget(views, node, node.name)))
 
     def _show_unit(self, unit: RestorableUnit, purpose: UnitPurpose) -> None:
         """``ShowUnit``: pushes the screen ``purpose`` names for ``unit``."""
-        screen = ExportScreen(unit) if purpose is UnitPurpose.EXPORT else HexPreviewScreen(unit.content, unit.name)
-        self.app.push_screen(screen)
+        del purpose  # a unit is opened only for its hex preview
+        self.app.push_screen(HexPreviewScreen(unit.content, unit.name))
 
     @override
     def _close_open_filter(self) -> bool:
@@ -317,6 +345,16 @@ class UnitScreen(StoreScreen[UnitModel, UnitMsg, UnitCmd]):
         self._close_filter()
         return True
 
+    # -- folder size (``s``) ----------------------------------------------
+
+    def action_folder_size(self) -> None:
+        """Sums up what the selected folder holds below it, in a notification."""
+        node = self._selected_node()
+        if node is None or node.is_leaf or self.store.model.root is None:
+            self.notify(UNIT_FOLDER_SIZE_NOTHING_SELECTED_WARNING, severity="warning")
+            return
+        self.store.dispatch(FolderSizeRequested(node=node))
+
     # -- hex preview (``x``, verbose-mode only) -------------------------
 
     def action_hex_preview(self) -> None:
@@ -324,7 +362,7 @@ class UnitScreen(StoreScreen[UnitModel, UnitMsg, UnitCmd]):
             self.notify(UNIT_HEX_NEEDS_VERBOSE_WARNING, severity="warning")
             return
         node = self._selected_node()
-        if node is None or not node.is_leaf or self.store.model.provider is None:
+        if node is None or not node.is_leaf or self.store.model.root is None:
             self.notify(UNIT_HEX_NOTHING_SELECTED_WARNING, severity="warning")
             return
         self.store.dispatch(UnitOpenRequested(node=node, purpose=UnitPurpose.HEX_PREVIEW))
@@ -349,28 +387,50 @@ class UnitScreen(StoreScreen[UnitModel, UnitMsg, UnitCmd]):
             return
         self._refresh(invalidate=False)
 
-    # busy=False: UnitEffects.perform's worker already shows progress.
+    # -- switch view (``b``) ----------------------------------------------
+
     @work(busy=False)
-    async def _refresh(self, *, invalidate: bool) -> None:
-        """Cancels and drains this screen's other workers before dispatching
-        ``RootRequested``, so none reads through the provider it closes."""
+    async def action_switch_view(self) -> None:
+        """Reads the version in its other view, landing where the selection is there.
+        Drains this screen's other workers first, as ``_refresh`` does."""
+        node = self._selected_node()
         current = get_current_worker()
         stale = [w for w in self._own_workers(cancel=False) if w is not current]
         for worker in stale:
             worker.cancel()
         await drain(stale)
-        self.store.dispatch(RootRequested(invalidate=invalidate, force_raw=self.app_state.verbose))
+        self.store.dispatch(ViewSwitched(place=node))
 
-    # -- load more (``+``) -----------------------------------------------
+    # busy=False: UnitEffects.perform's worker already shows progress.
+    @work(busy=False)
+    async def _refresh(self, *, invalidate: bool) -> None:
+        """Cancels and drains this screen's other workers before dispatching
+        ``RootRequested``, so none reads through the views it closes."""
+        current = get_current_worker()
+        stale = [w for w in self._own_workers(cancel=False) if w is not current]
+        for worker in stale:
+            worker.cancel()
+        await drain(stale)
+        self.store.dispatch(RootRequested(invalidate=invalidate))
 
-    def action_load_more(self) -> None:
-        """Dispatches ``LoadMoreRequested`` for ``model.selected`` (not the
-        tree cursor, which can lag it); ``update()`` handles the guards."""
+    # -- pages (``+``/``-``) ----------------------------------------------
+
+    def action_page_forward(self) -> None:
+        """The selected folder's next page in place of the one shown."""
+        self._turn_page(PageDirection.NEXT)
+
+    def action_page_back(self) -> None:
+        """The selected folder's previous page in place of the one shown."""
+        self._turn_page(PageDirection.PREVIOUS)
+
+    def _turn_page(self, direction: PageDirection) -> None:
+        """Dispatches ``PageRequested`` for ``model.selected`` (not the tree
+        cursor, which can lag it); ``update()`` handles the guards."""
         ref = self.store.model.selected
         node = find_node_in_model(self.store.model, ref) if ref is not None else None
         if node is None:
             return
-        self.store.dispatch(LoadMoreRequested(node=node))
+        self.store.dispatch(PageRequested(node=node, direction=direction))
 
     # -- filter (``/``) -------------------------------------------------
 
@@ -381,7 +441,7 @@ class UnitScreen(StoreScreen[UnitModel, UnitMsg, UnitCmd]):
         level = self.store.model.loaded.get(ref)
         if level is None:
             return  # nothing loaded under this level yet — nothing to filter
-        if not level.exhausted:
+        if not level.whole:
             self.notify(UNIT_FILTER_PARTIAL_LOAD_WARNING.format(loaded=len(level.children)), severity="warning")
         self.store.dispatch(FilterOpened(ref=ref))
         self._filter.open()
@@ -408,6 +468,10 @@ class UnitScreen(StoreScreen[UnitModel, UnitMsg, UnitCmd]):
     # -- goto ref (``g``) -------------------------------------------------
     # A ref in this same version is resolved by the store; any other opens
     # through NavigableScreen._goto_elsewhere.
+
+    @override
+    def _goto_view(self) -> View:
+        return self.store.model.view
 
     @override
     def _goto(self, node_ref: NodeRef) -> None:

@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 
 from support.fakes import faithful_to
+from synology_apm_repo.sdk import Admit
 from synology_apm_repo.sdk.errors import StorageBackendError
 from synology_apm_repo.sdk.storage.base import Entry, ObjectStore
 
@@ -21,8 +22,8 @@ class WrappingStore:
     def __init__(self, backing: ObjectStore) -> None:
         self._backing = backing
 
-    async def read(self, path: str, offset: int = 0, length: int | None = None) -> bytes:
-        return await self._backing.read(path, offset, length)
+    async def read(self, path: str, offset: int = 0, length: int | None = None, *, admit: Admit = Admit.CACHE) -> bytes:
+        return await self._backing.read(path, offset, length, admit=admit)
 
     async def size(self, path: str) -> int:
         return await self._backing.size(path)
@@ -48,11 +49,11 @@ class BlockingStore(WrappingStore):
         self.blocked = asyncio.Event()
         self._never_released = asyncio.Event()
 
-    async def read(self, path: str, offset: int = 0, length: int | None = None) -> bytes:
+    async def read(self, path: str, offset: int = 0, length: int | None = None, *, admit: Admit = Admit.CACHE) -> bytes:
         if self.armed:
             self.blocked.set()
             await self._never_released.wait()
-        return await super().read(path, offset, length)
+        return await super().read(path, offset, length, admit=admit)
 
 
 class CountingStore(WrappingStore):
@@ -62,9 +63,9 @@ class CountingStore(WrappingStore):
         super().__init__(backing)
         self.read_count = 0
 
-    async def read(self, path: str, offset: int = 0, length: int | None = None) -> bytes:
+    async def read(self, path: str, offset: int = 0, length: int | None = None, *, admit: Admit = Admit.CACHE) -> bytes:
         self.read_count += 1
-        return await super().read(path, offset, length)
+        return await super().read(path, offset, length, admit=admit)
 
 
 class LoopCheckingStore(WrappingStore):
@@ -84,9 +85,9 @@ class LoopCheckingStore(WrappingStore):
         elif self._bound_loop is not loop:
             raise RuntimeError("Event loop is closed")
 
-    async def read(self, path: str, offset: int = 0, length: int | None = None) -> bytes:
+    async def read(self, path: str, offset: int = 0, length: int | None = None, *, admit: Admit = Admit.CACHE) -> bytes:
         self._check_loop()
-        return await super().read(path, offset, length)
+        return await super().read(path, offset, length, admit=admit)
 
     async def size(self, path: str) -> int:
         self._check_loop()
@@ -108,7 +109,7 @@ class CloseCountingStore:
     def __init__(self) -> None:
         self.close_count = 0
 
-    async def read(self, path: str, offset: int = 0, length: int | None = None) -> bytes:
+    async def read(self, path: str, offset: int = 0, length: int | None = None, *, admit: Admit = Admit.CACHE) -> bytes:
         return b""
 
     async def size(self, path: str) -> int:
@@ -129,7 +130,7 @@ class FailingStore:
     """An ``ObjectStore`` whose every call but ``close()`` raises
     ``StorageBackendError("down")``."""
 
-    async def read(self, path: str, offset: int = 0, length: int | None = None) -> bytes:
+    async def read(self, path: str, offset: int = 0, length: int | None = None, *, admit: Admit = Admit.CACHE) -> bytes:
         raise StorageBackendError("down", ref=path)
 
     async def size(self, path: str) -> int:

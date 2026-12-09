@@ -7,23 +7,22 @@ from textual.app import App, ComposeResult
 from textual.containers import VerticalScroll
 from textual.widgets import Static
 
+from support.refs import browse_ref
 from synology_apm_repo.browser.core.unit.detail import DetailView
 from synology_apm_repo.browser.core.unit.model import (
     DetailBody,
     DetailError,
     DetailIdle,
     DetailLoading,
-    DetailNote,
     DetailOverview,
     DetailPreview,
 )
 from synology_apm_repo.browser.screens.detail_pane import DetailPane
 from synology_apm_repo.sdk.units.base import Node, NodeRole, UnitKind
-from synology_apm_repo.sdk.units.node_ref import NodeRef
 
 
 def _leaf(name: str = "item", **kwargs: object) -> Node:
-    return Node(ref=NodeRef("repo", ("root", name)), name=name, is_leaf=True, **kwargs)  # type: ignore[arg-type]
+    return Node(ref=browse_ref("repo", "root", name), name=name, is_leaf=True, **kwargs)  # type: ignore[arg-type]
 
 
 def _view(node: Node | None, body: DetailBody, *, verbose: bool = False) -> DetailView:
@@ -83,7 +82,7 @@ async def test_render_of_no_selection_clears_the_pane() -> None:
 
 
 async def test_render_toggles_wide_on_both_the_static_and_its_scroll_container() -> None:
-    overview = Node(ref=NodeRef("repo", ("list",)), name="L", is_leaf=False, role=NodeRole.LIST_OVERVIEW)
+    overview = Node(ref=browse_ref("repo", "list"), name="L", is_leaf=False, role=NodeRole.LIST_OVERVIEW)
     app = _FakeApp()
     async with app.run_test():
         pane = DetailPane(app)  # type: ignore[arg-type]
@@ -149,18 +148,6 @@ async def test_an_error_with_no_selection_is_the_panes_whole_text() -> None:
         pane.render(_view(None, DetailError("root failed")))
 
         assert _shown(app) == "error: root failed"
-
-
-async def test_a_note_renders_the_message_without_the_error_label() -> None:
-    app = _FakeApp()
-    async with app.run_test():
-        pane = DetailPane(app)  # type: ignore[arg-type]
-
-        pane.render(_view(_leaf("item"), DetailNote("cloud-sync placeholder -- no local data at backup time")))
-
-        assert "note:" in _shown(app)
-        assert "error:" not in _shown(app)
-        assert "cloud-sync placeholder -- no local data at backup time" in _shown(app)
 
 
 async def test_an_overview_with_no_rows_shows_a_placeholder() -> None:

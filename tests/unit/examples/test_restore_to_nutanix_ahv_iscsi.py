@@ -15,9 +15,10 @@ from typing import Any
 
 import pytest
 
+from support.content_fakes import ReadsThroughRead
 from support.fakes import faithful_to, unchecked_fake
 from synology_apm_repo.sdk.dedup.export_sink import WorkerTarget
-from synology_apm_repo.sdk.export import ExportResult, run_export
+from synology_apm_repo.sdk.export import ExportContext, ExportResult, Holes, run_export
 from synology_apm_repo.sdk.units.base import ContentSource
 
 _MIB = 1 << 20
@@ -250,7 +251,7 @@ class _FakeWriter:
 
 async def _open_sink(ex: ModuleType, writer: _FakeWriter, size: int = 2 * _MIB, descriptor: Any = None) -> Any:
     sink = ex.BlockSink(lambda: writer, descriptor)
-    await sink.open(size, sparse=True)
+    await sink.open(size, holes=Holes.LEAVE)
     return sink
 
 
@@ -266,7 +267,7 @@ async def test_sink_open_rejects_a_lun_that_is_too_small_and_closes_it(ex: Modul
     sink = ex.BlockSink(lambda: writer)
 
     with pytest.raises(ValueError, match="cannot hold"):
-        await sink.open(10 * _MIB, sparse=True)
+        await sink.open(10 * _MIB, holes=Holes.LEAVE)
 
     assert writer.closed == 1
 
@@ -288,7 +289,7 @@ async def test_sink_open_rejects_any_other_block_size_and_closes_the_lun(ex: Mod
     sink = ex.BlockSink(lambda: writer)
 
     with pytest.raises(ValueError, match="block size is"):
-        await sink.open(2 * _MIB, sparse=True)
+        await sink.open(2 * _MIB, holes=Holes.LEAVE)
 
     assert writer.closed == 1
 
@@ -298,7 +299,7 @@ async def test_sink_open_rejects_a_size_that_is_not_a_block_multiple(ex: ModuleT
     sink = ex.BlockSink(lambda: writer)
 
     with pytest.raises(ValueError, match="multiple of the block size"):
-        await sink.open(4096 + 512, sparse=True)
+        await sink.open(4096 + 512, holes=Holes.LEAVE)
 
     assert writer.closed == 1
 
@@ -307,7 +308,7 @@ async def test_sink_open_accepts_a_lun_whose_capacity_is_exactly_the_expected_on
     writer = _FakeWriter(block_size=512, block_count=4096)  # 2 MiB
     sink = ex.BlockSink(lambda: writer, capacity=2 * _MIB)
 
-    await sink.open(2 * _MIB, sparse=True)
+    await sink.open(2 * _MIB, holes=Holes.LEAVE)
 
     assert writer.closed == 0  # it stays open for the export
 
@@ -320,7 +321,7 @@ async def test_sink_open_rejects_a_lun_whose_capacity_differs_from_its_volume_gr
     sink = ex.BlockSink(lambda: writer, capacity=2 * _MIB)  # a bigger LUN is wrong too: it is another disk's
 
     with pytest.raises(ValueError, match="not the LUN of that disk"):
-        await sink.open(2 * _MIB, sparse=True)
+        await sink.open(2 * _MIB, holes=Holes.LEAVE)
 
     assert writer.closed == 1
 
@@ -329,7 +330,7 @@ async def test_sink_without_an_expected_capacity_accepts_a_larger_lun(ex: Module
     writer = _FakeWriter(block_size=512, block_count=8192)  # 4 MiB
     sink = ex.BlockSink(lambda: writer)
 
-    await sink.open(2 * _MIB, sparse=True)
+    await sink.open(2 * _MIB, holes=Holes.LEAVE)
 
     assert writer.closed == 0  # it stays open for the export
 
@@ -433,7 +434,7 @@ async def test_sink_notes_worker_writes_so_abort_reports_them(ex: ModuleType) ->
 
 
 @faithful_to(ContentSource)
-class _FakeContent:
+class _FakeContent(ReadsThroughRead):
     """A ``ContentSource`` that exports two runs through whatever sink it is given."""
 
     size = 2 * _MIB
@@ -448,9 +449,7 @@ class _FakeContent:
     async def planned_bytes(self, start: int, end: int) -> int:
         return end - start
 
-    async def export_range(
-        self, sink: Any, start: int, end: int, *, sparse: bool = True, progress: Any = None, tuning: object = None
-    ) -> ExportResult:
+    async def export_range(self, sink: Any, start: int, end: int, ctx: ExportContext, /) -> ExportResult:
         await sink.write_at(0, b"A" * 4096)
         await sink.write_at(_MIB, b"B" * 4096)
         return ExportResult(bytes_written=8192, logical_size=self.size, holes=0, zeros=0)
@@ -472,9 +471,7 @@ async def test_run_export_aborts_the_sink_when_the_export_fails(ex: ModuleType) 
         async def planned_bytes(self, start: int, end: int) -> int:
             return end - start
 
-        async def export_range(
-            self, sink: Any, start: int, end: int, *, sparse: bool = True, progress: Any = None, tuning: object = None
-        ) -> ExportResult:
+        async def export_range(self, sink: Any, start: int, end: int, ctx: ExportContext, /) -> ExportResult:
             await sink.write_at(0, b"A" * 4096)
             raise RuntimeError("source went away")
 

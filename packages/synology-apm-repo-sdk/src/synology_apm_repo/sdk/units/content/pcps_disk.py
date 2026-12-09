@@ -14,25 +14,27 @@ from __future__ import annotations
 import dataclasses
 import heapq
 import itertools
-from collections.abc import AsyncIterator
+from collections.abc import Buffer, Sequence
+from typing import override
 
 from ...concurrency import bounded_gather_first_error
 from ...dedup import export_scheduler
 from ...dedup.chunk_walk import count_planned_bytes
 from ...dedup.dedup_file import (
-    DEFAULT_STREAM_BLOCK,
     DedupFile,
-    clamp_read_length,
-    stream_via_read,
+    RandomAccessContent,
+    checked_reads,
+    read_into_length,
     validate_export_range,
-    validate_read_args,
+    writable_view,
+    zero_fill,
 )
-from ...dedup.export_scheduler import ExportTuning
-from ...dedup.export_sink import ExportWriter, WrittenBytesCallback
-from ...dedup.extent import ExportResult
+from ...dedup.export_scheduler import ExportContext
+from ...dedup.export_sink import ExportWriter
+from ...dedup.extent import ExportResult, Spans
 from ...dedup.pool_descriptor import PoolDescriptor
 
-#: Fragments one ``read()`` reads from at once; each fragment's
+#: Fragments one read reads from at once; each fragment's
 #: ``DedupFile.read()`` in turn fetches several buckets at once.
 _FRAGMENTS_IN_FLIGHT = 4
 
@@ -78,7 +80,7 @@ def _winning_segments(fragments: list[DiskFragment]) -> list[tuple[DiskFragment,
     return segments
 
 
-class VirtualDiskContentSource:
+class VirtualDiskContentSource(RandomAccessContent):
     """A PC/PS physical disk's fragments as one ``ContentSource`` spanning
     ``[0, size)``.
 
@@ -87,61 +89,112 @@ class VirtualDiskContentSource:
     real data in the later region while the earlier one pads it with a
     ``ZERO`` declaration. Where more than one fragment covers a byte, the
     one with the higher ``start`` wins. The disk is split once into
-    disjoint winning segments (``_winning_segments``) that ``read`` and
+    disjoint winning segments (``_winning_segments``) that reads and
     ``export_range`` both use, so neither depends on write order.
     """
 
     def __init__(self, size: int, fragments: list[DiskFragment]) -> None:
-        self.size = size
+        self._size = size
         self.fragments = sorted(fragments, key=lambda f: f.start)
         self._segments = _winning_segments(self.fragments)
 
-    async def read(self, offset: int = 0, length: int | None = None) -> bytes | bytearray:
-        """``ContentSource.read``; a request past ``size`` is clamped."""
-        validate_read_args(offset, length)
-        length = clamp_read_length(offset, length, self.size)
-        end = offset + length
-        if end == offset:
-            return b""
-        touching = [segment for segment in self._segments if segment[1] < end and segment[2] > offset]
-        if not touching:
-            # Fast path: nothing registered here at all -- a pure hole.
-            return bytes(end - offset)
-        frag, seg_start, seg_end = touching[0]
-        if len(touching) == 1 and seg_start <= offset and end <= seg_end:
-            # Fast path: one segment covers the whole range, so skip assembly.
-            return await frag.dedup_file.read(offset, end - offset)
-        out = bytearray(end - offset)
+    @property
+    @override
+    def size(self) -> int:
+        """The whole disk's capacity."""
+        return self._size
 
-        async def fill(segment: tuple[DiskFragment, int, int]) -> None:
-            frag, seg_start, seg_end = segment
-            start, stop = max(seg_start, offset), min(seg_end, end)
-            data = await frag.dedup_file.read(start, stop - start)
-            # Sized by what came back, so a short read leaves a zero tail
-            # rather than resizing ``out`` under the other fills.
-            out[start - offset : start - offset + len(data)] = data
+    @override
+    def once(self) -> VirtualDiskContentSource:
+        """See ``units.base.ContentSource.once``: each fragment's ``DedupFile.once()``."""
+        return VirtualDiskContentSource(
+            self._size, [dataclasses.replace(f, dedup_file=f.dedup_file.once()) for f in self.fragments]
+        )
 
-        await bounded_gather_first_error(touching, fill, max_concurrent=_FRAGMENTS_IN_FLIGHT)
+    async def _fill(self, targets: Sequence[tuple[int, memoryview]], *, zeroed: bool) -> None:
+        """Fill each ``(offset, view)`` of ``targets`` with the disk at
+        ``offset``: each winning segment's piece read from its fragment
+        straight into ``view``, the rest zeros (written unless ``zeroed``).
+        Each fragment gets one ``read_ranges`` with all its pieces."""
+        pieces: dict[int, tuple[DiskFragment, list[tuple[int, memoryview]]]] = {}
+        for lo, view in targets:
+            hi = lo + len(view)
+            covered = lo
+            for frag, seg_start, seg_end in self._segments:
+                if seg_end <= lo:
+                    continue
+                if seg_start >= hi:
+                    break
+                a, b = max(seg_start, lo), min(seg_end, hi)
+                if not zeroed and a > covered:
+                    zero_fill(view, covered - lo, a - lo)
+                pieces.setdefault(id(frag), (frag, []))[1].append((a, view[a - lo : b - lo]))
+                covered = b
+            if not zeroed and covered < hi:
+                zero_fill(view, covered - lo, hi - lo)
+
+        async def fill(item: tuple[DiskFragment, list[tuple[int, memoryview]]]) -> None:
+            frag, reads = item
+            await frag.dedup_file.read_ranges(reads)
+
+        await bounded_gather_first_error(pieces.values(), fill, max_concurrent=_FRAGMENTS_IN_FLIGHT)
+
+    @override
+    async def read_into(self, offset: int, buf: Buffer, /) -> int:
+        """``ContentSource.read_into``; a range no fragment covers reads as zeros."""
+        view = writable_view(buf)
+        n = read_into_length(offset, view, self.size)
+        await self._fill([(offset, view[:n])], zeroed=False)
+        return n
+
+    @override
+    async def _read_fresh(self, offset: int, view: memoryview) -> int:
+        n = read_into_length(offset, view, self.size)
+        await self._fill([(offset, view[:n])], zeroed=True)
+        return n
+
+    @override
+    async def read_ranges(self, reads: Sequence[tuple[int, Buffer]], /) -> None:
+        """``RandomAccessContent.read_ranges``: each fragment's pieces of all
+        the reads as one ``DedupFile.read_ranges``.
+
+        Raises:
+            ValueError: A read starts before 0 or reaches past the disk's end.
+            TypeError: A ``buf`` is read-only.
+        """
+        await self._fill(checked_reads(reads, self.size), zeroed=False)
+
+    @override
+    async def data_ranges(self, start: int, end: int, /) -> list[tuple[int, int]]:
+        """``RandomAccessContent.data_ranges``: each winning segment's
+        fragment's data there; what no fragment covers is a hole.
+
+        Raises:
+            ValueError: ``[start, end)`` is not a range.
+        """
+        if not 0 <= start <= end:
+            raise ValueError(f"data_ranges({start}, {end}): not a range")
+        out: list[tuple[int, int]] = []
+        for frag, seg_start, seg_end in self._segments:
+            a, b = max(seg_start, start), min(seg_end, end)
+            if b <= a:
+                continue
+            for off, length in await frag.dedup_file.data_ranges(a, b):
+                if out and out[-1][0] + out[-1][1] == off:
+                    out[-1] = (out[-1][0], off + length - out[-1][0])
+                else:
+                    out.append((off, length))
         return out
 
-    def stream(self, block: int = DEFAULT_STREAM_BLOCK) -> AsyncIterator[tuple[int, bytes | bytearray]]:
-        return stream_via_read(self, block)
-
+    @override
     async def export_range(
-        self,
-        writer: ExportWriter,
-        start: int,
-        end: int,
-        *,
-        sparse: bool = True,
-        progress: WrittenBytesCallback | None = None,
-        tuning: ExportTuning | None = None,
+        self, writer: ExportWriter, start: int, end: int, ctx: ExportContext, /, *, within: Spans | None = None
     ) -> ExportResult:
         """Exports the disk's ``[start, end)`` into ``writer`` at offsets
-        relative to ``start``, one winning segment at a time, so overlaps
-        are neither written nor counted twice. Gaps between fragments are
-        holes: left unwritten when ``sparse=True`` and the writer allows
-        it, zero-filled otherwise.
+        relative to ``start``, one winning segment at a time through the
+        dedup export engine, so overlaps are neither written nor counted
+        twice. Gaps between fragments, and with ``within`` the data outside
+        its spans, are holes, written as ``ctx.options.holes`` says.
 
         Raises:
             ValueError: The range is not inside the disk.
@@ -153,7 +206,7 @@ class VirtualDiskContentSource:
             if seg_start < end and seg_end > start
         ]
         return await export_scheduler.export_fragments_to_writer(
-            segments, writer, span=(start, end), sparse=sparse, progress=progress, tuning=tuning
+            segments, writer, ctx, span=(start, end), within=within
         )
 
     def pool_descriptor(self) -> PoolDescriptor | None:
@@ -162,7 +215,8 @@ class VirtualDiskContentSource:
         descriptors = {frag.dedup_file.pool_descriptor() for frag in self.fragments}
         return descriptors.pop() if len(descriptors) == 1 else None
 
-    async def planned_bytes(self, start: int, end: int) -> int:
+    @override
+    async def planned_bytes(self, start: int, end: int, /) -> int:
         validate_export_range(start, end, self.size)
         return sum(
             [

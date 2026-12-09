@@ -10,6 +10,8 @@ from textual.widgets import DataTable, Static, Tree
 from support.fakes import faithful_to
 from support.model_factories import make_version
 from support.pilot import settle, wait_for_detail_content, wait_for_workers, wait_until
+from support.refs import browse_ref
+from synology_apm_repo.browser.core.unit import select as select_module
 from synology_apm_repo.browser.core.unit.model import (
     DETAIL_GROUP,
     DETAIL_SLOT,
@@ -18,11 +20,9 @@ from synology_apm_repo.browser.core.unit.model import (
     DetailPreview,
 )
 from synology_apm_repo.browser.core.unit.msg import DetailResolved
-from synology_apm_repo.browser.runtime import preview as preview_module
 from synology_apm_repo.browser.screens.unit_screen import UnitScreen
-from synology_apm_repo.sdk.errors import ApmRepoError, ContentUnavailableError
-from synology_apm_repo.sdk.units.base import ContentSource, FileState, Node, RestorableUnit, UnitKind
-from synology_apm_repo.sdk.units.node_ref import NodeRef
+from synology_apm_repo.sdk.errors import StorageBackendError
+from synology_apm_repo.sdk.units.base import ContentSource, Lack, Node, RestorableUnit, Unavailable, UnitKind
 from unit.browser.unit_screen_fakes import (
     ConfigurableProvider,
     FakeApp,
@@ -33,7 +33,7 @@ from unit.browser.unit_screen_fakes import (
 
 
 async def test_detail_shows_ref_and_attrs_only_in_verbose_mode() -> None:
-    root_ref = NodeRef("repo", ("root",))
+    root_ref = browse_ref("repo", "root")
     root = Node(ref=root_ref, name="root", is_leaf=False)
     leaf = leaf_node("item.bin", "item", details={"custom": "value"})
     provider = ConfigurableProvider(root, {str(root_ref): [leaf]})
@@ -59,7 +59,7 @@ async def test_detail_shows_ref_and_attrs_only_in_verbose_mode() -> None:
 async def test_content_only_kind_shows_no_header_outside_verbose_mode() -> None:
     """Mail/Calendar-event/Contact leaves get no header outside verbose
     mode (``is_content_only_preview``)."""
-    root_ref = NodeRef("repo", ("root",))
+    root_ref = browse_ref("repo", "root")
     root = Node(ref=root_ref, name="root", is_leaf=False)
     leaf = leaf_node("mail-1.eml", "mail-1", kind=UnitKind.MAIL, details={"custom": "value"})
     provider = ConfigurableProvider(root, {str(root_ref): [leaf]})
@@ -83,7 +83,7 @@ async def test_content_only_kind_shows_no_header_outside_verbose_mode() -> None:
 
 
 async def test_content_only_kind_preview_has_no_header_or_separator() -> None:
-    root_ref = NodeRef("repo", ("root",))
+    root_ref = browse_ref("repo", "root")
     root = Node(ref=root_ref, name="root", is_leaf=False)
     leaf = leaf_node("mail-1.eml", "mail-1", kind=UnitKind.MAIL)
     provider = ConfigurableProvider(root, {str(root_ref): [leaf]})
@@ -113,8 +113,8 @@ async def test_content_only_kind_preview_failure_shows_an_inline_error_not_a_bla
     def _raise(data: bytes) -> str:
         raise ValueError("malformed preview bytes")
 
-    monkeypatch.setattr(preview_module, "preview_renderer_for", lambda node: _raise)
-    root_ref = NodeRef("repo", ("root",))
+    monkeypatch.setitem(select_module._PREVIEW_RENDERERS, UnitKind.MAIL, _raise)
+    root_ref = browse_ref("repo", "root")
     root = Node(ref=root_ref, name="root", is_leaf=False)
     leaf = leaf_node("mail-1.eml", "mail-1", kind=UnitKind.MAIL)
     unit = RestorableUnit(ref=leaf.ref, name=leaf.name, is_leaf=True, content=FakeContentSource(b"anything"))  # type: ignore[arg-type]
@@ -131,19 +131,18 @@ async def test_content_only_kind_preview_failure_shows_an_inline_error_not_a_bla
         assert "malformed preview bytes" in detail
 
 
-async def test_content_unavailable_preview_failure_shows_a_note_not_an_error() -> None:
-
+async def test_selecting_a_cloud_file_says_why_in_its_header_and_reads_nothing() -> None:
     @faithful_to(ContentSource)
-    class _UnavailableContentSource:
+    class _NeverRead:
         size: int | None = None
 
         async def read(self, offset: int = 0, length: int | None = None) -> bytes:
-            raise ContentUnavailableError("cloud-sync placeholder -- no data at backup time")
+            raise AssertionError("a cloud-only file is never read")
 
-    root_ref = NodeRef("repo", ("root",))
+    root_ref = browse_ref("repo", "root")
     root = Node(ref=root_ref, name="root", is_leaf=False)
-    leaf = leaf_node("cloud.bin", "cloud", file_state=FileState.CLOUD_ONLY)
-    unit = RestorableUnit(ref=leaf.ref, name=leaf.name, is_leaf=True, content=_UnavailableContentSource())  # type: ignore[arg-type]
+    leaf = leaf_node("cloud.html", "cloud", size=2048, access=Unavailable(Lack.CLOUD_ONLY))
+    unit = RestorableUnit(ref=leaf.ref, name=leaf.name, is_leaf=True, content=_NeverRead())  # type: ignore[arg-type]
     provider = ConfigurableProvider(root, {str(root_ref): [leaf]}, units_by_ref={str(leaf.ref): unit})
     app = FakeApp(make_version(), FakeRepo(provider))
     async with app.run_test() as pilot:
@@ -152,10 +151,12 @@ async def test_content_unavailable_preview_failure_shows_a_note_not_an_error() -
         await wait_until(pilot, lambda: root_ref in screen.store.model.loaded)
 
         screen._show_detail(leaf)
-        await wait_for_detail_content(pilot, screen, contains="cloud-sync placeholder")
+        await wait_for_workers(pilot)
         detail = str(screen.query_one("#detail", Static).render())
-        assert "note:" in detail
+        assert "size: 2.0 KiB — a cloud file not downloaded when it was backed up" in detail
         assert "error:" not in detail
+        assert screen.store.model.detail is not None
+        assert screen.store.model.detail.body == DetailIdle()
 
 
 def _fake_channel_msg_div(i: int) -> str:
@@ -169,7 +170,7 @@ def _fake_channel_msg_div(i: int) -> str:
 async def test_teams_chat_message_preview_reads_the_tail_when_content_exceeds_the_read_cap() -> None:
     """Teams/Chat content beyond ``PREVIEW_READ_LIMIT`` is read from the
     end (``prefers_recent_content``), keeping the newest message."""
-    root_ref = NodeRef("repo", ("root",))
+    root_ref = browse_ref("repo", "root")
     root = Node(ref=root_ref, name="root", is_leaf=False)
     leaf = leaf_node("General", "channel-1", kind=UnitKind.TEAMS_CHAT_MESSAGE)
     body = "".join(_fake_channel_msg_div(i) for i in range(3000))
@@ -195,11 +196,11 @@ async def test_teams_chat_message_preview_reads_the_tail_when_content_exceeds_th
         assert "message number 0" not in detail
 
 
-async def test_detail_pane_size_line_notes_a_cloud_files_data_may_not_be_on_disk() -> None:
-    root_ref = NodeRef("repo", ("root",))
+async def test_detail_pane_size_line_says_a_cloud_files_content_is_not_in_the_backup() -> None:
+    root_ref = browse_ref("repo", "root")
     root = Node(ref=root_ref, name="root", is_leaf=False)
     normal_leaf = leaf_node("normal.bin", "normal", size=1572864)
-    cloud_leaf = leaf_node("cloud.bin", "cloud", size=1572864, file_state=FileState.CLOUD_ONLY)
+    cloud_leaf = leaf_node("cloud.bin", "cloud", size=1572864, access=Unavailable(Lack.CLOUD_ONLY))
     provider = ConfigurableProvider(root, {str(root_ref): [normal_leaf, cloud_leaf]})
     app = FakeApp(make_version(), FakeRepo(provider))
     async with app.run_test() as pilot:
@@ -212,15 +213,17 @@ async def test_detail_pane_size_line_notes_a_cloud_files_data_may_not_be_on_disk
         screen._show_detail(cloud_leaf)
         cloud_detail = str(screen.query_one("#detail", Static).render())
 
-        assert "size: 1.5 MiB" in normal_detail
-        assert "cloud-sync file" not in normal_detail
-        assert "size: 1.5 MiB (cloud-sync file — data may not be on disk)" in cloud_detail
+        assert "size: 1.5 MiB" in normal_detail.splitlines()
+        assert (
+            "size: 1.5 MiB — a cloud file not downloaded when it was backed up; its content is not in this backup"
+            in cloud_detail
+        )
 
 
-async def test_detail_pane_size_line_has_no_cloud_caveat_for_an_encrypted_file() -> None:
-    root_ref = NodeRef("repo", ("root",))
+async def test_detail_pane_size_line_says_an_encrypted_file_cannot_be_read() -> None:
+    root_ref = browse_ref("repo", "root")
     root = Node(ref=root_ref, name="root", is_leaf=False)
-    encrypted_leaf = leaf_node("secret.docx", "secret", size=1572864, file_state=FileState.ENCRYPTED)
+    encrypted_leaf = leaf_node("secret.docx", "secret", size=1572864, access=Unavailable(Lack.ENCRYPTED))
     provider = ConfigurableProvider(root, {str(root_ref): [encrypted_leaf]})
     app = FakeApp(make_version(), FakeRepo(provider))
     async with app.run_test() as pilot:
@@ -231,17 +234,16 @@ async def test_detail_pane_size_line_has_no_cloud_caveat_for_an_encrypted_file()
         screen._show_detail(encrypted_leaf)
         encrypted_detail = str(screen.query_one("#detail", Static).render())
 
-        assert "size: 1.5 MiB" in encrypted_detail
-        assert "cloud-sync file" not in encrypted_detail
+        assert "size: 1.5 MiB — encrypted by the guest system; its content cannot be read" in encrypted_detail
 
 
 async def test_file_table_label_shows_the_cloud_file_icon() -> None:
     """The icon column shows ``FILE_STATE_ICON``'s glyph for ``Node.file_state``."""
-    root_ref = NodeRef("repo", ("root",))
+    root_ref = browse_ref("repo", "root")
     root = Node(ref=root_ref, name="root", is_leaf=False)
     normal_leaf = leaf_node("normal.txt", "normal")
-    cloud_leaf = leaf_node("cloud.txt", "cloud", file_state=FileState.CLOUD_ONLY)
-    encrypted_leaf = leaf_node("secret.docx", "secret", file_state=FileState.ENCRYPTED)
+    cloud_leaf = leaf_node("cloud.txt", "cloud", access=Unavailable(Lack.CLOUD_ONLY))
+    encrypted_leaf = leaf_node("secret.docx", "secret", access=Unavailable(Lack.ENCRYPTED))
     provider = ConfigurableProvider(root, {str(root_ref): [normal_leaf, cloud_leaf, encrypted_leaf]})
     app = FakeApp(make_version(), FakeRepo(provider))
     async with app.run_test() as pilot:
@@ -256,9 +258,9 @@ async def test_file_table_label_shows_the_cloud_file_icon() -> None:
 async def test_a_name_shaped_like_rich_markup_does_not_crash_the_tree_or_the_file_table() -> None:
     """A name like ``"a[/]b"`` is escaped, so painting ``Tree`` and
     ``DataTable`` does not raise ``MarkupError``."""
-    root_ref = NodeRef("repo", ("root",))
+    root_ref = browse_ref("repo", "root")
     root = Node(ref=root_ref, name="root", is_leaf=False)
-    folder = Node(ref=NodeRef("repo", ("root", "folder")), name="a[/]b folder", is_leaf=False)
+    folder = Node(ref=browse_ref("repo", "root", "folder"), name="a[/]b folder", is_leaf=False)
     leaf = leaf_node("a[/]b.txt", "leaf")
     provider = ConfigurableProvider(root, {str(root_ref): [folder, leaf]})
     app = FakeApp(make_version(), FakeRepo(provider))
@@ -271,7 +273,7 @@ async def test_a_name_shaped_like_rich_markup_does_not_crash_the_tree_or_the_fil
 
 
 async def test_a_version_display_name_shaped_like_rich_markup_does_not_crash_the_breadcrumb_or_tree_root() -> None:
-    root_ref = NodeRef("repo", ("root",))
+    root_ref = browse_ref("repo", "root")
     root = Node(ref=root_ref, name="root", is_leaf=False)
     provider = ConfigurableProvider(root, {str(root_ref): []})
     marked_up_version = make_version(display_name="a[/]b")
@@ -285,14 +287,14 @@ async def test_a_version_display_name_shaped_like_rich_markup_does_not_crash_the
         await wait_until(pilot, lambda: "a[/]b" in str(breadcrumb.render()))
 
 
-async def test_show_detail_fetches_nothing_without_a_provider() -> None:
-    """With no provider (``catalog.provider()`` failed), ``_show_detail`` starts no fetch."""
-    app = FakeApp(make_version(), FakeRepo(None, provider_error=ApmRepoError("boom")))
+async def test_show_detail_fetches_nothing_without_views() -> None:
+    """With no views (``catalog.open_version()`` failed), ``_show_detail`` starts no fetch."""
+    app = FakeApp(make_version(), FakeRepo(None, provider_error=StorageBackendError("boom")))
     async with app.run_test() as pilot:
         screen = app.screen
         assert isinstance(screen, UnitScreen)
         await wait_until(pilot, lambda: screen.store.model.root_error is not None)
-        assert screen.store.model.provider is None
+        assert screen.store.model.views is None
 
         leaf = leaf_node("item.bin", "item")
         screen._show_detail(leaf)
@@ -303,7 +305,7 @@ async def test_show_detail_fetches_nothing_without_a_provider() -> None:
 
 
 async def test_late_preview_for_a_node_the_user_moved_away_from_is_discarded() -> None:
-    root_ref = NodeRef("repo", ("root",))
+    root_ref = browse_ref("repo", "root")
     root = Node(ref=root_ref, name="root", is_leaf=False)
     leaf = leaf_node("item.bin", "item")
     unit = RestorableUnit(
@@ -326,3 +328,26 @@ async def test_late_preview_for_a_node_the_user_moved_away_from_is_discarded() -
         assert str(screen.query_one("#detail", Static).render()) == header_only
         assert "hello world" not in header_only
         assert screen.store.model.detail.node is root  # type: ignore[union-attr]
+
+
+async def test_dragging_across_the_detail_selects_its_text() -> None:
+    """Selecting with the mouse needs the screen's ``screen--selection`` style;
+    UnitScreen once lacked it and the drag raised ``KeyError``."""
+    root_ref = browse_ref("repo", "root")
+    root = Node(ref=root_ref, name="root", is_leaf=False)
+    leaf = leaf_node("item.bin", "item")
+    provider = ConfigurableProvider(root, {str(root_ref): [leaf]})
+    app = FakeApp(make_version(), FakeRepo(provider))
+    async with app.run_test() as pilot:
+        screen = app.screen
+        assert isinstance(screen, UnitScreen)
+        await wait_until(pilot, lambda: root_ref in screen.store.model.loaded)
+        screen._show_detail(leaf)
+        await settle(pilot)
+
+        await pilot.mouse_down("#detail", offset=(0, 0))
+        await pilot.hover("#detail", offset=(4, 0))
+        await pilot.mouse_up("#detail", offset=(4, 0))
+        await settle(pilot)
+
+        assert screen.get_selected_text()

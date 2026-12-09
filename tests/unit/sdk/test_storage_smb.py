@@ -190,6 +190,7 @@ class _FakeSmbClientModule:
             def stat(self_inner) -> Any:
                 class _Stat:
                     st_size = len(files[self_inner.name])
+                    st_chgtime_ns = 0x10 + len(files[self_inner.name])
 
                 return _Stat()
 
@@ -762,12 +763,18 @@ class TestRepr:
 
 
 class TestListdirSizes:
-    async def test_files_carry_their_size_and_a_directory_none_sorted(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def test_files_carry_their_size_and_change_time_a_directory_none_sorted(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         fake = _FakeSmbClientModule({"b.bin": b"12345", "a.bin": b"", "sub/": b""})
         _patch_smbclient(monkeypatch, fake)
         store = SmbStore("share", server="host")
 
-        assert await store.listdir("d") == [Entry("a.bin", 0), Entry("b.bin", 5), Entry("sub/", None)]
+        assert await store.listdir("d") == [
+            Entry("a.bin", 0, version="10"),
+            Entry("b.bin", 5, version="15"),
+            Entry("sub/", None, is_dir=True),
+        ]
 
     async def test_an_entry_whose_stat_fails_reports_no_size(self, monkeypatch: pytest.MonkeyPatch) -> None:
         class _Entry:

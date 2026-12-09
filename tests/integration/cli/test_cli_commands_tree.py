@@ -14,17 +14,13 @@ from collections.abc import Callable
 
 import pytest
 
-import synology_apm_repo.sdk.units.device as device_module
 from support.cli import invoke
 from support.recording.sample_constants import VAULT_PLAIN_VM_REF, VAULT_PLAIN_VM_VERSION_UID
 
 
 @pytest.fixture(autouse=True)
-def _replay(patch_profile_store: Callable[..., None], monkeypatch: pytest.MonkeyPatch) -> None:
+def _replay(patch_profile_store: Callable[..., None]) -> None:
     patch_profile_store("cli_tree_vault_plain.json.gz")
-    # tree --depth would expand the disk image's "(filesystem)" sibling,
-    # whose disk reads this fixture doesn't record.
-    monkeypatch.setattr(device_module, "disk_fs_available", lambda: False)
 
 
 def test_depth_limits_the_catalog_tree_replayed() -> None:
@@ -58,12 +54,12 @@ def test_disambiguates_colliding_workload_names_replayed() -> None:
 
 
 def test_json_tree_of_device_items_replayed() -> None:
-    result = invoke(["--json", "tree", f"{VAULT_PLAIN_VM_REF}/device:241", "--profile", "anything"])
-    (entry,) = json.loads(result.stdout)
+    result = invoke(["--json", "tree", f"{VAULT_PLAIN_VM_REF}/device:241", "--no-browse", "--profile", "anything"])
+    (entry,) = json.loads(result.stdout)["entries"]
     names = {c["name"] for c in entry["children"]}
     assert "0bab024f-b2c8-4fe4-90e0-877b9a9974fb.img" in names
 
 
 def test_human_output_actually_prints_the_ref_replayed() -> None:
-    result = invoke(["tree", f"{VAULT_PLAIN_VM_REF}/device:241", "--ref", "--profile", "anything"])
+    result = invoke(["tree", f"{VAULT_PLAIN_VM_REF}/device:241", "--no-browse", "--ref", "--profile", "anything"])
     assert f"cat:1/wl:2/ver:{VAULT_PLAIN_VM_VERSION_UID}" in result.output

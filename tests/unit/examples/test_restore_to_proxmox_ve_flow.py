@@ -17,6 +17,7 @@ from typing import Any, ClassVar
 import pytest
 
 from support.fakes import unchecked_fake
+from synology_apm_repo.sdk import GuestOs
 from unit.examples.hypervisor_restore_fakes import GIB, make_plan
 
 _NODE = "pve1"
@@ -51,6 +52,24 @@ def _no_waiting(ex: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 # -- vm_config and multipart_framing ---------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("given", "os", "ostype"),
+    [
+        ("auto", GuestOs.WINDOWS, "win10"),
+        ("auto", GuestOs.LINUX, "l26"),
+        ("auto", GuestOs.MACOS, "other"),
+        ("auto", None, "other"),
+        ("win11", GuestOs.LINUX, "win11"),
+    ],
+)
+def test_vm_config_takes_the_ostype_of_the_guest_system_unless_given(
+    ex: ModuleType, given: str, os: GuestOs | None, ostype: str
+) -> None:
+    config = ex.vm_config(_args(ostype=given), make_plan(ex, GIB, os=os), ["st:import/a-0.vmdk"], vmid=120)
+
+    assert config["ostype"] == ostype
 
 
 def test_vm_config_imports_each_disk_on_sata(ex: ModuleType) -> None:

@@ -13,6 +13,8 @@ from synology_apm_repo.sdk.presentation.format import (
     format_rate,
     format_timestamp,
     pluralize,
+    quote,
+    visible,
 )
 
 
@@ -82,3 +84,34 @@ def test_format_timestamp_renders_in_the_pinned_local_timezone() -> None:
     # tests/conftest.py's _fixed_timezone pins local time to Asia/Taipei (+08:00, no DST).
     dt = datetime.fromtimestamp(0, UTC)
     assert format_timestamp(dt) == "1970-01-01 08:00:00"
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        pytest.param("Local Disk (C)", '"Local Disk (C)"', id="plain_text_is_only_quoted"),
+        pytest.param('say "hi"', r'"say \"hi\""', id="a_quote_is_escaped"),
+        pytest.param("C:\\Users", r'"C:\\Users"', id="a_backslash_is_escaped"),
+        pytest.param("it's", '"it\'s"', id="an_apostrophe_is_kept"),
+        pytest.param("a\tb\nc\rd\0", r'"a\tb\nc\rd\0"', id="common_control_characters_use_their_short_escape"),
+        pytest.param("\x1b[1m\x7f\x85", r'"\u{1b}[1m\u{7f}\u{85}"', id="other_control_characters_use_their_code"),
+        pytest.param("報告.pdf", '"報告.pdf"', id="other_text_is_kept"),
+    ],
+)
+def test_quote(text: str, expected: str) -> None:
+    assert quote(text) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        pytest.param("Local Disk (C:)", "Local Disk (C:)", id="plain_text_is_kept"),
+        pytest.param("a\tb\nc\rd\0", r"a\tb\nc\rd\0", id="common_control_characters_use_their_short_escape"),
+        pytest.param("\x1b\x7f\x85", r"\u{1b}\u{7f}\u{85}", id="c0_del_and_c1_use_their_code"),
+        pytest.param("a\u202eb\u2066c\u200f", r"a\u{202e}b\u{2066}c\u{200f}", id="bidi_controls_use_their_code"),
+        pytest.param('C:\\a "b"', 'C:\\a "b"', id="a_backslash_and_a_quote_are_kept"),
+        pytest.param("שלום 報告", "שלום 報告", id="other_text_is_kept"),
+    ],
+)
+def test_visible(text: str, expected: str) -> None:
+    assert visible(text) == expected

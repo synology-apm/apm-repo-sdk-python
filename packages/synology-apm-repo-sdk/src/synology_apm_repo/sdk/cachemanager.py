@@ -20,8 +20,8 @@ from .asynccache import AsyncKeyedCache, CacheStats
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class CacheLimits:
-    """The bound of every cache this SDK sizes by count. Each field says what
-    one entry costs, since that is what the number trades against.
+    """The bound of every SDK cache. Each field says what one entry costs,
+    since that is what the number trades against.
 
     Attributes:
         bucket_readers: ``Pool``'s bucket-reader LRU, and the default bound of
@@ -31,14 +31,14 @@ class CacheLimits:
             them; no open file.
         bucket_readers_interactive: The same LRU for the ``Pool`` that
             ``Repository`` shares among interactive consumers; one directory
-            listing under a PC/VM disk image can touch several dozen buckets.
+            listing under a PC/VM disk image can touch several dozen buckets,
+            and a session browsing a few levels deep about a hundred.
         chunks: ``Pool``'s decoded-chunk LRU; 4 KiB per entry, 16 MiB total.
-        composition_records: The repo-wide ``CompositionRecord`` LRU. Each
-            record's page cache is bounded by ``composition_pages``, so the
-            worst case is records * pages * 2048 * 20 bytes (about 320 MiB at
-            the defaults); a miss just cold-refetches.
-        composition_pages: Chunk-map pages one record keeps; 2048 entries of
-            20 bytes (about 40 KiB) per page.
+        composition_records: The repo-wide ``CompositionRecord`` LRU; a
+            record holds its head and the span of each chunk-map page read.
+        composition_page_bytes: The bytes of the repo-wide chunk-map page
+            LRU, shared by every record, in 40 KiB pages; an array a record's
+            first search reads whole is at most half of it.
         saas_streams: ``SaasStreamCache`` LRU; each stream holds 2 sqlite
             connections (snapshot and version files), 4 when a bare placeholder
             sits beside a numbered generation, so this caps open connections at
@@ -58,10 +58,10 @@ class CacheLimits:
     """
 
     bucket_readers: int = 16
-    bucket_readers_interactive: int = 64
+    bucket_readers_interactive: int = 256
     chunks: int = 4096
     composition_records: int = 64
-    composition_pages: int = 128
+    composition_page_bytes: int = 32 << 20
     saas_streams: int = 8
     dir_scan: int = 256
     dir_fixed: int = 64
@@ -132,10 +132,8 @@ class CacheManager:
                 return
             # Wait for fetches in flight; a result from before the invalidation
             # is never stored.
-            errors = await cache.quiesce()
+            await cache.quiesce()
             cache.invalidate()
-            if errors:
-                raise ExceptionGroup(f"cache {name!r}: a fetch in flight failed", errors)
 
         self._add(name, _Entry(_invalidate, lambda: {name: cache.stats()}, bounded_by or f"maxsize={maxsize}"))
         return cache

@@ -1,6 +1,6 @@
 """Unit tests for ``synology_apm_repo.sdk.asynccache`` — the generic
 memoizing cache the SDK's caches (``Pool``'s, ``BucketReaderCache``,
-``DirCache``, ``CompositionRecord``'s page cache, ``DedupRepo``'s, ...) are
+``DirCache``, ``CompositionRoot``'s, ``DedupRepo``'s, ...) are
 built from. Each of those only needs to test its own wiring (right ``maxsize``, right
 ``fetch``); the actual cache mechanics — hits, misses, eviction, in-flight
 dedup, error propagation — are tested exactly once, here.
@@ -11,10 +11,11 @@ from __future__ import annotations
 import asyncio
 import gc
 import logging
+from collections.abc import Awaitable, Callable, Mapping
 
 import pytest
 
-from synology_apm_repo.sdk.asynccache import AsyncKeyedCache
+from synology_apm_repo.sdk.asynccache import Admit, AsyncKeyedCache
 
 
 class _CountingFetcher:
@@ -108,21 +109,6 @@ class TestPut:
         assert 1 in cache
         assert 2 not in cache
         assert 3 in cache
-
-
-class TestPutMany:
-    async def test_stores_every_item_in_order_and_evicts_the_oldest_once_at_the_end(self) -> None:
-        cache: AsyncKeyedCache[int, str] = AsyncKeyedCache(maxsize=2)
-        cache.put(0, "a")
-        cache.put_many([(1, "b"), (2, "c"), (3, "d")])
-        assert dict(cache) == {2: "c", 3: "d"}
-        assert cache.evictions == 2
-
-    async def test_an_existing_key_is_overwritten_and_made_most_recent(self) -> None:
-        cache: AsyncKeyedCache[int, str] = AsyncKeyedCache(maxsize=2)
-        cache.put_many([(0, "a"), (1, "b")])
-        cache.put_many([(0, "a2"), (2, "c")])
-        assert dict(cache) == {0: "a2", 2: "c"}
 
 
 class TestMappingInterface:
@@ -285,7 +271,7 @@ class TestPerCallFetchOverride:
         assert owner_calls == [1]
 
     async def test_no_fetch_needed_at_all_for_an_already_settled_key(self) -> None:
-        """A cache with no fetch bound (``DedupRepo._composition_records``)
+        """A cache with no fetch bound (``CompositionRoot.records``)
         still serves a settled key."""
         cache: AsyncKeyedCache[int, str] = AsyncKeyedCache()
         cache.put(1, "value-1")
@@ -434,16 +420,20 @@ class TestInFlightDeduplication:
         await asyncio.gather(task_a, task_b)
         assert sorted(calls) == [1, 2]  # both keys genuinely fetched, independently
 
-    async def test_an_exception_during_fetch_propagates_to_every_waiter(self) -> None:
+    async def test_a_failed_fetch_s_error_goes_to_its_caller_and_a_joiner_fetches_anew(self) -> None:
         started = asyncio.Event()
         release = asyncio.Event()
+        calls: list[int] = []
 
-        async def failing_fetch(key: int) -> str:
-            started.set()
-            await release.wait()
-            raise ValueError("boom")
+        async def fetch(key: int) -> str:
+            calls.append(key)
+            if len(calls) == 1:
+                started.set()
+                await release.wait()
+                raise ValueError("boom")
+            return f"value-{key}"
 
-        cache: AsyncKeyedCache[int, str] = AsyncKeyedCache(failing_fetch)
+        cache: AsyncKeyedCache[int, str] = AsyncKeyedCache(fetch)
         task_a = asyncio.ensure_future(cache.resolve(1))
         await started.wait()
         task_b = asyncio.ensure_future(cache.resolve(1))
@@ -452,9 +442,9 @@ class TestInFlightDeduplication:
 
         with pytest.raises(ValueError, match="boom"):
             await task_a
-        with pytest.raises(ValueError, match="boom"):
-            await task_b
-        assert len(cache) == 0  # a failed fetch must never be cached
+        assert await task_b == "value-1"
+        assert calls == [1, 1]
+        assert cache[1] == "value-1"
 
     async def test_a_cancelled_owner_hands_the_fetch_to_a_joiner_that_was_not_cancelled(self) -> None:
         """One TUI preview cancelled mid-fetch must not fail another reader
@@ -512,7 +502,7 @@ class TestInFlightDeduplication:
     async def test_a_failed_fetch_with_no_waiters_does_not_warn_about_an_unretrieved_exception(
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
-        # With no joiner nobody awaits the owner's future, so resolve() must mark its exception retrieved itself.
+        # No future may be left holding an exception nobody awaits.
         async def failing_fetch(key: int) -> str:
             raise ValueError("boom")
 
@@ -541,26 +531,6 @@ class TestInFlightDeduplication:
 
 
 class TestSettleAll:
-    async def test_a_fetch_raising_type_error_is_reported_not_mistaken_for_no_fetch_bound(self) -> None:
-        release = asyncio.Event()
-
-        async def buggy_fetch(key: int) -> str:
-            await release.wait()
-            raise TypeError("a bug inside the fetch")
-
-        cache: AsyncKeyedCache[int, str] = AsyncKeyedCache()
-        owner = asyncio.ensure_future(cache.resolve(1, buggy_fetch))
-        await asyncio.sleep(0)
-        settle = asyncio.ensure_future(cache.settle_all())
-        await asyncio.sleep(0)
-        release.set()
-
-        settled, errors = await settle
-        assert settled == {}
-        assert [str(e) for e in errors] == ["a bug inside the fetch"]
-        with pytest.raises(TypeError, match="a bug inside the fetch"):
-            await owner
-
     async def test_never_starts_a_fetch_even_with_one_bound(self) -> None:
         calls: list[int] = []
 
@@ -571,10 +541,9 @@ class TestSettleAll:
         cache: AsyncKeyedCache[int, str] = AsyncKeyedCache(fetch)
         await cache.resolve(1)
 
-        settled, errors = await cache.settle_all()
+        settled = await cache.settle_all()
 
         assert settled == {1: "value-1"}
-        assert errors == []
         assert calls == [1]
 
     async def test_waits_for_a_fetch_that_starts_while_it_waits_on_another(self) -> None:
@@ -596,9 +565,8 @@ class TestSettleAll:
         assert not settle_task.done()  # key 2 is still in flight
         gates[2].set()
 
-        settled, errors = await settle_task
+        settled = await settle_task
         assert settled == {1: "value-1", 2: "value-2"}
-        assert errors == []
         await asyncio.gather(first, second)
 
     async def test_returns_a_value_evicted_by_a_fetch_landing_during_the_wait(self) -> None:
@@ -617,9 +585,8 @@ class TestSettleAll:
         await asyncio.sleep(0)
         gate.set()  # key 2 lands and evicts key 1, which still needs closing
 
-        settled, errors = await settle_task
+        settled = await settle_task
         assert settled == {1: "value-1", 2: "value-2"}
-        assert errors == []
         await second
 
     async def test_settles_both_an_already_resolved_and_a_still_in_flight_key(self) -> None:
@@ -640,13 +607,12 @@ class TestSettleAll:
         settle_task = asyncio.ensure_future(cache.settle_all())
         await asyncio.sleep(0)
         release.set()
-        settled, errors = await settle_task
+        settled = await settle_task
         await task
 
         assert settled == {1: "value-1", 2: "value-2"}
-        assert errors == []
 
-    async def test_a_genuine_fetch_failure_is_reported_as_its_own_error(self) -> None:
+    async def test_a_failed_fetch_adds_nothing(self) -> None:
         started = asyncio.Event()
         release = asyncio.Event()
 
@@ -662,13 +628,9 @@ class TestSettleAll:
         settle_task = asyncio.ensure_future(cache.settle_all())
         await asyncio.sleep(0)  # let settle_all() start awaiting the still-in-flight key
         release.set()
-        settled, errors = await settle_task
+        assert await settle_task == {}
         with pytest.raises(ValueError, match="boom"):
             await task
-
-        assert settled == {}
-        assert len(errors) == 1
-        assert isinstance(errors[0], ValueError)
 
     async def test_a_fetch_whose_caller_was_cancelled_is_skipped_not_propagated(self) -> None:
         """The caller that owns an in-flight fetch is cancelled (a TUI worker
@@ -690,10 +652,9 @@ class TestSettleAll:
         settle_task = asyncio.ensure_future(cache.settle_all())
         await asyncio.sleep(0)  # settle_all() is now awaiting key 1's in-flight fetch
         owner.cancel()
-        settled, errors = await settle_task
+        settled = await settle_task
 
         assert settled == {0: "value-0"}
-        assert errors == []
         with pytest.raises(asyncio.CancelledError):
             await owner
 
@@ -748,11 +709,10 @@ class TestSettleAll:
             await task_bad  # the real failure already went to its own direct caller
         release_ok.set()  # let key 1 (and therefore settle_all()) proceed
 
-        settled, errors = await settle_task
+        settled = await settle_task
         await task_ok
 
         assert settled == {1: "value-ok"}
-        assert errors == []
 
 
 class TestStats:
@@ -815,7 +775,7 @@ class TestQuiesce:
         assert not waiting.done()
         gate.set()
 
-        assert await waiting == []
+        await waiting
         await pending
         assert cache.stats().hits == 0  # key 1 was never resolved again
 
@@ -835,34 +795,282 @@ class TestQuiesce:
         await asyncio.sleep(0)
         owner.cancel()
 
-        assert await waiting == []
+        await waiting
         with pytest.raises(asyncio.CancelledError):
             await owner
-
-    async def test_returns_the_exceptions_of_failed_fetches(self) -> None:
-        gate = asyncio.Event()
-
-        async def failing(key: int) -> str:
-            await gate.wait()
-            raise OSError("boom")
-
-        cache: AsyncKeyedCache[int, str] = AsyncKeyedCache(failing)
-        pending = asyncio.create_task(cache.resolve(1))
-        await asyncio.sleep(0)
-        waiting = asyncio.create_task(cache.quiesce())
-        await asyncio.sleep(0)
-        gate.set()
-
-        errors = await waiting
-        assert [type(e) for e in errors] == [OSError]
-        with pytest.raises(OSError, match="boom"):
-            await pending
 
     async def test_with_nothing_in_flight_returns_immediately(self) -> None:
         cache: AsyncKeyedCache[int, str] = AsyncKeyedCache(_CountingFetcher())
 
-        assert await cache.quiesce() == []
+        await cache.quiesce()
+
+
+class TestResolveMany:
+    """A batch: hits served, keys in flight joined, the rest fetched by one call."""
+
+    async def test_hits_are_served_and_the_misses_fetched_in_one_call(self) -> None:
+        calls: list[list[int]] = []
+
+        async def fetch_many(keys: list[int]) -> dict[int, str]:
+            calls.append(keys)
+            return {key: f"value-{key}" for key in keys}
+
+        cache: AsyncKeyedCache[int, str] = AsyncKeyedCache(maxsize=10)
+        cache.put(2, "cached-2")
+
+        got = await cache.resolve_many([1, 2, 3, 1], fetch_many)
+
+        assert got == {1: "value-1", 2: "cached-2", 3: "value-3"}
+        assert calls == [[1, 3]]
+        assert dict(cache) == got
+        assert (cache.hits, cache.misses) == (1, 2)
+
+    async def test_overlapping_batches_share_each_key_s_fetch(self) -> None:
+        release = asyncio.Event()
+        calls: list[list[int]] = []
+
+        async def fetch_many(keys: list[int]) -> dict[int, str]:
+            calls.append(keys)
+            await release.wait()
+            return {key: f"value-{key}" for key in keys}
+
+        cache: AsyncKeyedCache[int, str] = AsyncKeyedCache()
+        first = asyncio.ensure_future(cache.resolve_many([1, 2], fetch_many))
+        await asyncio.sleep(0)
+        second = asyncio.ensure_future(cache.resolve_many([2, 3], fetch_many))
+        single = asyncio.ensure_future(cache.resolve(1, _value))
+        await asyncio.sleep(0)
+        release.set()
+
+        assert await first == {1: "value-1", 2: "value-2"}
+        assert await second == {2: "value-2", 3: "value-3"}
+        assert await single == "value-1"
+        assert calls == [[1, 2], [3]]
+
+    async def test_a_failed_fetch_s_joiners_fetch_their_keys_anew_and_nothing_is_cached(self) -> None:
+        release = asyncio.Event()
+        calls: list[list[int]] = []
+
+        async def failing(keys: list[int]) -> dict[int, str]:
+            calls.append(keys)
+            await release.wait()
+            raise ValueError("boom")
+
+        cache: AsyncKeyedCache[int, str] = AsyncKeyedCache()
+        owner = asyncio.ensure_future(cache.resolve_many([1, 2], failing))
+        await asyncio.sleep(0)
+        batch_joiner = asyncio.ensure_future(cache.resolve_many([2, 3], _values))
+        single_joiner = asyncio.ensure_future(cache.resolve(1, _value))
+        await asyncio.sleep(0)
+        release.set()
+
+        with pytest.raises(ValueError, match="boom"):
+            await owner
+        assert await batch_joiner == {2: "value-2", 3: "value-3"}
+        assert await single_joiner == "value-1"
+        assert calls == [[1, 2]]
+        assert dict(cache) == {1: "value-1", 2: "value-2", 3: "value-3"}
+
+    async def test_a_key_left_out_by_the_fetch_is_a_key_error(self) -> None:
+        async def short(keys: list[int]) -> dict[int, str]:
+            return {}
+
+        cache: AsyncKeyedCache[int, str] = AsyncKeyedCache()
+        with pytest.raises(KeyError, match="1"):
+            await cache.resolve_many([1], short)
+        assert await cache.resolve_many([1], _values) == {1: "value-1"}
+
+    async def test_a_joined_key_whose_owner_is_cancelled_is_fetched_anew(self) -> None:
+        started = asyncio.Event()
+
+        async def hanging(keys: list[int]) -> dict[int, str]:
+            started.set()
+            await asyncio.Event().wait()
+            raise AssertionError("never released")
+
+        cache: AsyncKeyedCache[int, str] = AsyncKeyedCache()
+        owner = asyncio.ensure_future(cache.resolve_many([1, 2], hanging))
+        await started.wait()
+        joiner = asyncio.ensure_future(cache.resolve_many([2, 3], _values))
+        await asyncio.sleep(0)
+
+        owner.cancel()
+
+        assert await joiner == {2: "value-2", 3: "value-3"}
+        with pytest.raises(asyncio.CancelledError):
+            await owner
+        assert 1 not in cache
+
+    async def test_an_invalidate_during_the_fetch_keeps_its_result_out(self) -> None:
+        release = asyncio.Event()
+
+        async def fetch_many(keys: list[int]) -> dict[int, str]:
+            await release.wait()
+            return {key: f"value-{key}" for key in keys}
+
+        cache: AsyncKeyedCache[int, str] = AsyncKeyedCache()
+        owner = asyncio.ensure_future(cache.resolve_many([1, 2], fetch_many))
+        await asyncio.sleep(0)
+        cache.invalidate(1)
+        release.set()
+
+        assert await owner == {1: "value-1", 2: "value-2"}
+        assert dict(cache) == {2: "value-2"}
+
+
+async def _values(keys: list[int]) -> dict[int, str]:
+    return {key: f"value-{key}" for key in keys}
 
 
 async def _value(key: int) -> str:
     return f"value-{key}"
+
+
+async def _passing(
+    cache: AsyncKeyedCache[int, str], keys: list[int], fetch_many: Callable[[list[int]], Awaitable[dict[int, str]]]
+) -> dict[int, str]:
+    """``resolve_each`` with ``Admit.PASS``, its values collected."""
+    out: dict[int, str] = {}
+
+    async def fetch(missing: list[int], deliver: Callable[[Mapping[int, str]], None]) -> None:
+        deliver(await fetch_many(missing))
+
+    await cache.resolve_each(keys, fetch, out.__setitem__, admit=Admit.PASS)
+    return out
+
+
+class TestAdmitPass:
+    """``resolve_each(..., admit=Admit.PASS)``: a read made once."""
+
+    async def test_a_read_made_once_is_served_by_what_is_held_and_stores_and_refreshes_nothing(self) -> None:
+        fetcher = _CountingFetcher()
+        cache: AsyncKeyedCache[int, str] = AsyncKeyedCache(fetcher, maxsize=2)
+        cache.put(1, "held-1")
+        cache.put(3, "held-3")
+
+        got = await _passing(cache, [1, 2], _many(fetcher))
+
+        assert got == {1: "held-1", 2: "value-2"}
+        assert fetcher.calls == [2]
+        assert 2 not in cache
+        cache.put(4, "held-4")  # 1, not refreshed by the read, is the least recently used
+        assert list(cache) == [3, 4]
+
+    async def test_a_caching_caller_joining_a_read_made_once_stores_its_keys(self) -> None:
+        gate = asyncio.Event()
+        fetcher = _CountingFetcher()
+
+        async def gated(keys: list[int]) -> dict[int, str]:
+            await gate.wait()
+            return await _many(fetcher)(keys)
+
+        cache: AsyncKeyedCache[int, str] = AsyncKeyedCache()
+        once = asyncio.ensure_future(_passing(cache, [1, 2], gated))
+        await asyncio.sleep(0)
+        kept = asyncio.ensure_future(cache.resolve_many([2], gated))
+        await asyncio.sleep(0)
+        gate.set()
+
+        assert await once == {1: "value-1", 2: "value-2"}
+        assert await kept == {2: "value-2"}
+        assert fetcher.calls == [1, 2]
+        assert list(cache) == [2]
+
+    async def test_a_read_made_once_joining_a_caching_fetch_takes_its_value(self) -> None:
+        gate = asyncio.Event()
+        fetcher = _CountingFetcher()
+
+        async def gated(keys: list[int]) -> dict[int, str]:
+            await gate.wait()
+            return await _many(fetcher)(keys)
+
+        cache: AsyncKeyedCache[int, str] = AsyncKeyedCache()
+        kept = asyncio.ensure_future(cache.resolve_many([1], gated))
+        await asyncio.sleep(0)
+        once = asyncio.ensure_future(_passing(cache, [1], gated))
+        await asyncio.sleep(0)
+        gate.set()
+
+        assert (await kept, await once) == ({1: "value-1"}, {1: "value-1"})
+        assert fetcher.calls == [1]
+        assert list(cache) == [1]
+
+
+def _many(fetcher: _CountingFetcher) -> Callable[[list[int]], Awaitable[dict[int, str]]]:
+    """``fetcher`` as a ``fetch_many``."""
+
+    async def many(keys: list[int]) -> dict[int, str]:
+        return {key: await fetcher(key) for key in keys}
+
+    return many
+
+
+class TestResolveEach:
+    """``resolve_each``: values handed on batch by batch, as the fetch
+    delivers them."""
+
+    async def test_each_batch_is_handed_on_and_stored_before_the_next_is_fetched(self) -> None:
+        cache: AsyncKeyedCache[int, int] = AsyncKeyedCache()
+        seen: list[tuple[int, int]] = []
+
+        async def fetch(keys: list[int], deliver: Callable[[dict[int, int]], None]) -> None:
+            deliver({keys[0]: keys[0] * 10})
+            # The first batch is out, and stored, before the second is fetched.
+            assert seen == [(keys[0], keys[0] * 10)]
+            assert keys[0] in cache
+            deliver({k: k * 10 for k in keys[1:]})
+
+        await cache.resolve_each([1, 2, 3], fetch, lambda k, v: seen.append((k, v)))
+        assert seen == [(1, 10), (2, 20), (3, 30)]
+
+    async def test_a_waiter_gets_its_key_from_the_batch_that_holds_it(self) -> None:
+        cache: AsyncKeyedCache[int, int] = AsyncKeyedCache()
+        first_out = asyncio.Event()
+        go_on = asyncio.Event()
+
+        async def fetch(keys: list[int], deliver: Callable[[dict[int, int]], None]) -> None:
+            deliver({1: 10})
+            first_out.set()
+            await go_on.wait()
+            deliver({2: 20})
+
+        owner = asyncio.create_task(cache.resolve_each([1, 2], fetch, lambda k, v: None))
+        await first_out.wait()
+        # Key 1 is delivered: a joiner has it while the owner still fetches key 2.
+        assert await cache.resolve_many([1], _never_fetch) == {1: 10}
+        go_on.set()
+        await owner
+
+    async def test_a_failed_fetch_keeps_what_it_delivered_and_drops_the_rest(self) -> None:
+        cache: AsyncKeyedCache[int, int] = AsyncKeyedCache()
+        seen: list[int] = []
+
+        async def fetch(keys: list[int], deliver: Callable[[dict[int, int]], None]) -> None:
+            deliver({1: 10})
+            raise OSError("the second batch failed")
+
+        with pytest.raises(OSError, match="second batch"):
+            await cache.resolve_each([1, 2], fetch, lambda k, v: seen.append(k))
+        assert seen == [1]
+        assert dict(cache) == {1: 10}
+        assert not cache._inflight
+
+    @pytest.mark.parametrize(
+        ("batches", "key"),
+        [([{3: 30}], 3), ([{1: 10}, {1: 10}], 1), ([{1: 10}], 2)],
+        ids=["a key not asked for", "a key twice", "a key left out"],
+    )
+    async def test_a_fetch_that_delivers_wrongly_is_a_key_error(self, batches: list[dict[int, int]], key: int) -> None:
+        cache: AsyncKeyedCache[int, int] = AsyncKeyedCache()
+
+        async def fetch(keys: list[int], deliver: Callable[[dict[int, int]], None]) -> None:
+            for batch in batches:
+                deliver(batch)
+
+        with pytest.raises(KeyError, match=f"^{key}$"):
+            await cache.resolve_each([1, 2], fetch, lambda k, v: None)
+        assert not cache._inflight
+
+
+async def _never_fetch(keys: list[int]) -> dict[int, int]:
+    raise AssertionError(f"fetched {keys}")

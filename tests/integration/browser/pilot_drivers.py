@@ -10,13 +10,14 @@ from typing import Any
 
 from textual.coordinate import Coordinate
 from textual.pilot import Pilot
-from textual.widgets import Button, DataTable, Input, Tree
+from textual.widgets import Button, DataTable, Tree
 
 from support.pilot import SDK_TIMEOUT, UI_TIMEOUT, focus_widget, move_cursor_to, wait_for_screen, wait_until
 from synology_apm_repo.browser.app import ApmRepoBrowserApp
 from synology_apm_repo.browser.core.unit.msg import ChildrenRequested
 from synology_apm_repo.browser.screens.browse_screen import BrowseScreen
 from synology_apm_repo.browser.screens.connect_dialog import ConnectDialog
+from synology_apm_repo.browser.screens.local_path_picker import LocalPathPicker
 from synology_apm_repo.browser.screens.unit_screen import UnitScreen
 from synology_apm_repo.sdk.api import Catalog
 from synology_apm_repo.sdk.units.base import Node
@@ -31,7 +32,7 @@ async def open_browser_pilot(app: ApmRepoBrowserApp, pilot: Pilot[Any], path: Pa
     ``path``, then expand the first repository, so ``BrowseScreen``'s
     ``#col-catalogs`` is populated with the cursor on its first connection."""
     dialog = await wait_for_screen(pilot, ConnectDialog)
-    dialog.query_one("#connect-local-path", Input).value = str(path)
+    dialog.query_one(LocalPathPicker).path = str(path)
     dialog.query_one("#connect-submit", Button).press()
     await wait_until(
         pilot,

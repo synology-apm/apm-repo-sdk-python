@@ -17,6 +17,7 @@ from synology_apm_repo.sdk.dedup.export_sink import (
     run_sink_export,
 )
 from synology_apm_repo.sdk.dedup.local_file_sink import LocalFileDescriptor
+from synology_apm_repo.sdk.export import Holes
 
 
 class TestNeedsZeroFill:
@@ -30,21 +31,19 @@ class TestNeedsZeroFill:
         return sink
 
     @pytest.mark.parametrize(
-        ("supports_sparse", "sparse", "expected"),
+        ("supports_sparse", "holes", "expected"),
         [
-            pytest.param(True, True, False, id="a_sparse_export_into_a_sparse_capable_sink_writes_none"),
-            pytest.param(True, False, True, id="a_dense_export_writes_them"),
-            pytest.param(False, True, True, id="a_sink_that_cannot_leave_holes_gets_them_even_for_a_sparse_export"),
+            pytest.param(True, Holes.LEAVE, False, id="holes_left_in_a_sparse_capable_sink_write_none"),
+            pytest.param(True, Holes.ZERO, True, id="zeroed_holes_are_written"),
+            pytest.param(False, Holes.LEAVE, True, id="a_sink_that_cannot_leave_holes_gets_them_even_when_left"),
         ],
     )
-    def test_needs_zero_fill(self, supports_sparse: bool, sparse: bool, expected: bool) -> None:
-        assert (
-            needs_zero_fill(self._sink(supports_sparse=supports_sparse, preallocated=False), sparse=sparse) is expected
-        )
+    def test_needs_zero_fill(self, supports_sparse: bool, holes: Holes, expected: bool) -> None:
+        assert needs_zero_fill(self._sink(supports_sparse=supports_sparse, preallocated=False), holes) is expected
 
     def test_a_preallocated_sink_needs_none_either_way(self) -> None:
-        assert not needs_zero_fill(self._sink(supports_sparse=True, preallocated=True), sparse=False)
-        assert not needs_zero_fill(self._sink(supports_sparse=False, preallocated=True), sparse=True)
+        assert not needs_zero_fill(self._sink(supports_sparse=True, preallocated=True), Holes.ZERO)
+        assert not needs_zero_fill(self._sink(supports_sparse=False, preallocated=True), Holes.LEAVE)
 
 
 class _RecordingSink(RandomAccessExportSink):
@@ -62,8 +61,8 @@ class _RecordingSink(RandomAccessExportSink):
         if name == self._fail_on:
             raise RuntimeError(f"synthetic {name} failure")
 
-    async def open(self, logical_size: int, *, sparse: bool) -> None:
-        self._record("open", (logical_size, sparse))
+    async def open(self, logical_size: int, *, holes: Holes) -> None:
+        self._record("open", (logical_size, holes))
 
     async def write_at(self, offset: int, data: bytes | memoryview) -> None:
         self._record("write_at", (offset, bytes(data)))
@@ -101,9 +100,9 @@ class TestRunSinkExport:
             await sink.write_at(0, b"x")
             return "result"
 
-        assert await run_sink_export(sink, 10, sparse=False, body=body) == "result"
+        assert await run_sink_export(sink, 10, holes=Holes.ZERO, body=body) == "result"
         assert [name for name, _ in sink.calls] == ["open", "write_at", "commit"]
-        assert sink.calls[0] == ("open", (10, False))
+        assert sink.calls[0] == ("open", (10, Holes.ZERO))
 
     async def test_a_body_failure_aborts_once_and_reraises(self) -> None:
         sink = _RecordingSink()
@@ -112,7 +111,7 @@ class TestRunSinkExport:
             raise ValueError("boom")
 
         with pytest.raises(ValueError, match="boom"):
-            await run_sink_export(sink, 10, sparse=True, body=body)
+            await run_sink_export(sink, 10, holes=Holes.LEAVE, body=body)
         assert [name for name, _ in sink.calls] == ["open", "abort"]
 
     async def test_an_open_failure_still_aborts(self) -> None:
@@ -122,7 +121,7 @@ class TestRunSinkExport:
             raise AssertionError("body must not run")
 
         with pytest.raises(RuntimeError, match="synthetic open failure"):
-            await run_sink_export(sink, 10, sparse=True, body=body)
+            await run_sink_export(sink, 10, holes=Holes.LEAVE, body=body)
         assert [name for name, _ in sink.calls] == ["open", "abort"]
 
     async def test_a_commit_failure_aborts(self) -> None:
@@ -132,7 +131,7 @@ class TestRunSinkExport:
             return None
 
         with pytest.raises(RuntimeError, match="synthetic commit failure"):
-            await run_sink_export(sink, 10, sparse=True, body=body)
+            await run_sink_export(sink, 10, holes=Holes.LEAVE, body=body)
         assert [name for name, _ in sink.calls] == ["open", "commit", "abort"]
 
     async def test_an_abort_failure_never_masks_the_original_error(self) -> None:
@@ -142,7 +141,7 @@ class TestRunSinkExport:
             raise ValueError("the real failure")
 
         with pytest.raises(ValueError, match="the real failure") as exc_info:
-            await run_sink_export(sink, 10, sparse=True, body=body)
+            await run_sink_export(sink, 10, holes=Holes.LEAVE, body=body)
         # The abort failure is reported on the real error, not dropped.
         assert len(exc_info.value.__notes__) == 1
         assert exc_info.value.__notes__[0].startswith("cleanup also failed:")
@@ -155,7 +154,7 @@ class TestRunSinkExport:
             entered.set()
             await asyncio.Event().wait()
 
-        task = asyncio.create_task(run_sink_export(sink, 10, sparse=True, body=body))
+        task = asyncio.create_task(run_sink_export(sink, 10, holes=Holes.LEAVE, body=body))
         await entered.wait()
         task.cancel()
         with pytest.raises(asyncio.CancelledError):

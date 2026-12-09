@@ -18,7 +18,7 @@ import pytest
 import zstandard
 
 from support.fakes import faithful_to
-from support.model_factories import make_version
+from support.model_factories import layout_only_repo, make_version
 from support.repo_builders import (
     write_repo_info,
     write_workload_config,
@@ -26,7 +26,7 @@ from support.repo_builders import (
 from synology_apm_repo.sdk.api.export import run_export
 from synology_apm_repo.sdk.catalog.version import Version
 from synology_apm_repo.sdk.dedup.dedup_file import DedupFile
-from synology_apm_repo.sdk.dedup.local_file_sink import LocalFileSink
+from synology_apm_repo.sdk.dedup.local_file_sink import Destination, LocalFileSink
 from synology_apm_repo.sdk.dedup.repository import DedupRepo
 from synology_apm_repo.sdk.errors import (
     DataCorruptError,
@@ -39,7 +39,7 @@ from synology_apm_repo.sdk.storage.layout import RepoKind, RepoLayout
 from synology_apm_repo.sdk.storage.local import LocalFsStore
 from synology_apm_repo.sdk.storage.sqlite_source import SqliteSource
 from synology_apm_repo.sdk.storage.table import Table
-from synology_apm_repo.sdk.units.base import Node, UnitKind
+from synology_apm_repo.sdk.units.base import ChatNaming, Node, RawChatId, UnitKind
 from synology_apm_repo.sdk.units.saas import teams_discovery as teams_discovery_module
 from synology_apm_repo.sdk.units.saas.context import SharedIndexObjectDb, SharedSaasContext
 from synology_apm_repo.sdk.units.saas.object_name_index import ObjectNameIndex
@@ -175,8 +175,8 @@ async def _channels_of(provider: TeamsChatProvider) -> list[Node]:
     """Every channel across the category level ``children(root())``
     inserts (fixtures here default to Standard, so normally one category)."""
     channels: list[Node] = []
-    for category in await provider.children(provider.root()):
-        channels.extend(await provider.children(category))
+    for category in (await provider.children(provider.root())).nodes:
+        channels.extend((await provider.children(category)).nodes)
     return channels
 
 
@@ -189,7 +189,7 @@ class TestChannelTree:
     ) -> None:
         # No fixture sets channel_type, so only Standard appears, never an
         # empty Private/Shared.
-        categories = await channel_provider.children(channel_provider.root())
+        categories = (await channel_provider.children(channel_provider.root())).nodes
         assert [c.name for c in categories] == ["Standard Channels"]
         assert all(not c.is_leaf for c in categories)
 
@@ -202,11 +202,11 @@ class TestChannelTree:
         for node in await _channels_of(channel_provider):
             assert node.is_leaf
             assert node.kind is UnitKind.TEAMS_CHAT_MESSAGE
-            assert node.degraded is None
+            assert node.incomplete is None
 
     async def test_pagination(self, channel_provider: TeamsChatProvider) -> None:
-        [category] = await channel_provider.children(channel_provider.root())
-        one = await channel_provider.children(category, offset=0, limit=1)
+        [category] = (await channel_provider.children(channel_provider.root())).nodes
+        one = (await channel_provider.children(category, offset=0, limit=1)).nodes
         assert len(one) == 1
 
     async def test_channels_are_listed_alphabetically_not_index_order(self, tmp_path: Path) -> None:
@@ -249,9 +249,9 @@ class TestChannelTree:
             SaasStreamCache(repo) as saas_streams,
             await TeamsChatProvider.create(repo, _version(), saas_streams) as provider,
         ):
-            categories = await provider.children(provider.root())
+            categories = (await provider.children(provider.root())).nodes
             assert [c.name for c in categories] == ["Standard Channels"]
-            names = {n.name for n in await provider.children(categories[0])}
+            names = {n.name for n in (await provider.children(categories[0])).nodes}
             assert names == {"Alpha", "chan-b"}  # chan-b falls back to its raw id -- no name row either
 
 
@@ -267,9 +267,21 @@ class TestChannelUnit:
         assert "hi from alpha" in page
         assert "Alpha" in page  # the channel name, in the page title/heading
 
-    async def test_unit_name_has_html_suffix(self, channel_provider: TeamsChatProvider) -> None:
+    async def test_a_read_once_renders_the_page_keeping_no_chunk(self, channel_provider: TeamsChatProvider) -> None:
         node = next(n for n in await _channels_of(channel_provider) if n.name == "Alpha")
-        assert (await channel_provider.unit(node)).name == "Alpha.html"
+        content = (await channel_provider.unit(node)).content
+        pool = channel_provider._dedup_file.pool
+        pool.release_caches()
+        page = await content.once().read()
+        assert b"hi from alpha" in page
+        assert len(pool._chunks) == 0
+        assert await content.read() == page
+        assert len(pool._chunks) > 0
+
+    async def test_unit_file_name_has_html_suffix(self, channel_provider: TeamsChatProvider) -> None:
+        node = next(n for n in await _channels_of(channel_provider) if n.name == "Alpha")
+        unit = await channel_provider.unit(node)
+        assert (unit.name, unit.file_name) == ("Alpha", "Alpha.html")
 
     async def test_exported_content_is_a_well_formed_self_contained_html_file(
         self, channel_provider: TeamsChatProvider, tmp_path: Path
@@ -278,7 +290,7 @@ class TestChannelUnit:
         unit = await channel_provider.unit(node)
         dst = tmp_path / "export" / "beta.html"
         dst.parent.mkdir(parents=True, exist_ok=True)
-        await run_export(unit.content, LocalFileSink(dst, staged=False))
+        await run_export(unit.content, LocalFileSink(dst, Destination.in_place()))
         page = dst.read_text(encoding="utf-8")
         assert "Bob" in page
         assert "hi from beta" in page
@@ -348,9 +360,7 @@ class TestDegradedReason:
                 provider._chat_schema_found = False
                 provider._labels = {}  # ensure this entity_id isn't already labeled
                 entity_id = next(iter(provider._entity_object_ids))
-                assert provider._degraded_reason(entity_id) == (
-                    "this backup has no chat names for this version — showing raw chat ids"
-                )
+                assert provider._raw_id(entity_id) == RawChatId(ChatNaming.NO_NAMES)
             finally:
                 await provider.close()
 
@@ -381,23 +391,23 @@ class TestChatFallback:
         list_db = chat_list_db([("chat-1", "Carol & Dave")], id_col="chat_id", label_col="topic")
         async with self._open(tmp_path, list_db) as provider:
             assert provider.root().name == "Chats"
-            node = (await provider.children(provider.root()))[0]
+            node = ((await provider.children(provider.root())).nodes)[0]
             assert node.name == "Carol & Dave"
-            assert node.degraded is None
+            assert node.incomplete is None
 
-    async def test_unrecognizable_columns_fall_back_to_raw_id_and_flag_degraded(self, tmp_path: Path) -> None:
+    async def test_unrecognizable_columns_fall_back_to_raw_id_and_flag_incomplete(self, tmp_path: Path) -> None:
         list_db = chat_list_db([("chat-1", "Carol & Dave")], id_col="weird_key", label_col="weird_value")
         async with self._open(tmp_path, list_db) as provider:
-            node = (await provider.children(provider.root()))[0]
+            node = ((await provider.children(provider.root())).nodes)[0]
             assert node.name == "chat-1"  # falls back to the raw chat id
-            assert node.degraded is not None
+            assert node.incomplete == RawChatId(ChatNaming.NO_TOPIC)
             # Only the listing is partial: the exported content is whole.
-            assert (await provider.unit(node)).degraded is None
+            assert (await provider.unit(node)).incomplete is None
 
     async def test_unit_on_a_chat_node_renders_the_real_message_html(self, tmp_path: Path) -> None:
         list_db = chat_list_db([("chat-1", "Carol & Dave")], id_col="chat_id", label_col="topic")
         async with self._open(tmp_path, list_db) as provider:
-            node = (await provider.children(provider.root()))[0]
+            node = ((await provider.children(provider.root())).nodes)[0]
             unit = await provider.unit(node)
             page = (await unit.content.read()).decode("utf-8")
             assert page.startswith("<!doctype html>")
@@ -485,7 +495,7 @@ class TestResolveMessageIndex:
         dedup_file = cast(DedupFile, object())
         shared = SharedSaasContext(dedup_file, object_name_index, SharedIndexObjectDb(dedup_file, object_name_index))
         with pytest.raises(UnsupportedDataFormatError, match="no Teams/Chat channel-or-chat index found for version"):
-            await TeamsChatProvider.create(cast(Any, object()), _version(), cast(Any, object()), shared=shared)
+            await TeamsChatProvider.create(layout_only_repo(), _version(), cast(Any, object()), shared=shared)
 
     async def test_a_failed_acquire_leaves_the_shared_hold_count_untouched(
         self, monkeypatch: pytest.MonkeyPatch
@@ -504,7 +514,7 @@ class TestResolveMessageIndex:
         hold = SharedIndexObjectDb(dedup_file, object_name_index)
         shared = SharedSaasContext(dedup_file, object_name_index, hold)
         with pytest.raises(RuntimeError, match="synthetic unexpected failure"):
-            await TeamsChatProvider.create(cast(Any, object()), _version(), cast(Any, object()), shared=shared)
+            await TeamsChatProvider.create(layout_only_repo(), _version(), cast(Any, object()), shared=shared)
         assert hold._holders == 0
 
     async def test_index_object_id_not_in_the_object_db_returns_none(self, monkeypatch: pytest.MonkeyPatch) -> None:

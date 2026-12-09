@@ -13,6 +13,7 @@ import itertools
 import zlib
 from collections.abc import Awaitable, Callable
 
+from support.composition import composition_root
 from synology_apm_repo.sdk.dedup.composition_reader import CompositionReader
 from synology_apm_repo.sdk.format.composition import CompositionStatus
 from synology_apm_repo.sdk.format.const import CHUNK_MAP_RECORD_LENGTH
@@ -31,7 +32,7 @@ _MAP_ARRAY_OFF = _HEAD_OFF + 32  # chunk_map_array_offset(64)
 
 async def _reader(record_target: Callable[[str], Awaitable[ObjectStore]]) -> CompositionReader:
     store = await record_target("dedup_composition_reader_c0_8_vault_plain.json.gz")
-    return CompositionReader(store, DirCache(store), _COMP_ROOT, _STREAM_ID, _SESSION_ID)
+    return CompositionReader(composition_root(store, DirCache(store), _COMP_ROOT), _STREAM_ID, _SESSION_ID)
 
 
 async def test_replayed_verify_header_matches_real_subfile_size_constant(

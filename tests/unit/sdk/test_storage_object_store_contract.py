@@ -167,6 +167,7 @@ class _FakeSmbStat:
     def __init__(self, size: int, mode: int = stat.S_IFREG) -> None:
         self.st_size = size
         self.st_mode = mode
+        self.st_chgtime_ns = 0
 
 
 @unchecked_fake("the smbclient module")
@@ -279,19 +280,19 @@ async def test_satisfies_the_object_store_protocol(store: ObjectStore) -> None:
 
 
 @pytest.mark.parametrize(
-    ("path", "kwargs", "expected"),
+    ("path", "offset", "length", "expected"),
     [
-        pytest.param("a.txt", {}, b"0123456789", id="whole_file"),
-        pytest.param("a.txt", {"offset": 3, "length": 4}, b"3456", id="with_offset_and_length"),
-        pytest.param("a.txt", {"offset": 8}, b"89", id="offset_only_reads_to_eof"),
+        pytest.param("a.txt", 0, None, b"0123456789", id="whole_file"),
+        pytest.param("a.txt", 3, 4, b"3456", id="with_offset_and_length"),
+        pytest.param("a.txt", 8, None, b"89", id="offset_only_reads_to_eof"),
         # A read past EOF is short, never an error (S3/Azure translate
         # InvalidRange/416 for it).
-        pytest.param("a.txt", {"offset": 8, "length": 100}, b"89", id="short_at_eof_does_not_raise"),
-        pytest.param("sub/b.txt", {}, b"hello world", id="nested_path"),
+        pytest.param("a.txt", 8, 100, b"89", id="short_at_eof_does_not_raise"),
+        pytest.param("sub/b.txt", 0, None, b"hello world", id="nested_path"),
     ],
 )
-async def test_read(store: ObjectStore, path: str, kwargs: dict[str, int], expected: bytes) -> None:
-    assert await store.read(path, **kwargs) == expected
+async def test_read(store: ObjectStore, path: str, offset: int, length: int | None, expected: bytes) -> None:
+    assert await store.read(path, offset, length) == expected
 
 
 async def test_read_missing_raises_not_found(store: ObjectStore) -> None:
@@ -321,10 +322,11 @@ async def test_exists(store: ObjectStore) -> None:
 
 
 async def test_listdir_is_sorted_entries_with_each_file_sized_and_directories_unsized(store: ObjectStore) -> None:
+    # Versions differ by backend; each backend's own tests check them.
     root = await store.listdir("")
-    assert root == [Entry("a.txt", 10), Entry("sub", None)]
+    assert [entry._replace(version=None) for entry in root] == [Entry("a.txt", 10), Entry("sub", None, is_dir=True)]
     assert all(isinstance(entry, Entry) for entry in root)
-    assert await store.listdir("sub") == [Entry("b.txt", 11)]
+    assert [entry._replace(version=None) for entry in await store.listdir("sub")] == [Entry("b.txt", 11)]
 
 
 async def test_list_names_is_listdir_names_alone(store: ObjectStore) -> None:
@@ -467,4 +469,4 @@ async def test_local_fs_store_concurrent_calls_return_correct_results(tmp_path: 
         assert results[i + 1] == b"hello world"
         assert results[i + 2] is True
         assert results[i + 3] is False
-        assert results[i + 4] == [Entry("a.txt", 10), Entry("sub", None)]
+        assert results[i + 4] == [Entry("a.txt", 10), Entry("sub", None, is_dir=True)]

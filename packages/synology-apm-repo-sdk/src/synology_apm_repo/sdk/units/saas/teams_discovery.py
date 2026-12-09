@@ -17,7 +17,7 @@ from ..._util.jsonparse import try_parse_json_array
 from ...catalog.version import Version
 from ...dedup.dedup_file import DedupFile
 from ...dedup.repository import DedupRepo
-from ...errors import NotFoundError
+from ...errors import DataMissingError, NotFoundError
 from ...storage.sqlite_source import SqliteSource
 from ...storage.table import Column, Table, as_int
 from .object_name_index import DEGRADABLE_OPEN_ERRORS, ObjectNameIndex
@@ -108,7 +108,7 @@ async def resolve_message_index(
     try:
         offset, length = await object_db.get(object_id)
         result = await inspect_object(dedup_file, offset, length)
-    except NotFoundError:
+    except (NotFoundError, DataMissingError):
         return None
     except DEGRADABLE_OPEN_ERRORS:
         return None
@@ -121,7 +121,7 @@ async def resolve_message_index(
         return None
     try:
         container_tables = await _is_container(dedup_file, object_db, container_object_id)
-    except NotFoundError:
+    except (NotFoundError, DataMissingError):
         return None
     except DEGRADABLE_OPEN_ERRORS:
         return None

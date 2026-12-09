@@ -39,6 +39,7 @@ from ..presentation.progress import Progress, ProgressCallback
 from .node_ref import canonical_ref_for
 from .saas.stream import SaasStreamCache
 from .verify_extents import composition_extents_for_version, unresolvable_finding
+from .views import BrowseView
 
 _BUCKET_BATCH_SIZE = 256
 """Buckets claimed before ``finalize_pending_buckets`` moves them into
@@ -81,7 +82,7 @@ class _ReachabilityWalker(ReachabilitySweep):
         """
         label = f"{workload.display_name}/{version.display_name}"
         # No store access, so every Finding below can carry it.
-        ref = str(canonical_ref_for(self._repo, version))
+        ref = str(canonical_ref_for(self._repo, version, view=BrowseView()))
         try:
             extents, resolution_findings = await composition_extents_for_version(
                 self._repo, version, self._saas_streams
@@ -97,7 +98,7 @@ class _ReachabilityWalker(ReachabilitySweep):
         return [dataclasses.replace(f, ref=ref) for f in findings]
 
 
-async def _listed[T](listing: Awaitable[list[T]], label: str, findings: list[Finding]) -> list[T]:
+async def listed[T](listing: Awaitable[list[T]], label: str, findings: list[Finding]) -> list[T]:
     """``await listing``; an ``ApmRepoError`` other than a
     ``StorageBackendError`` becomes an ``unresolvable_finding`` against ``label`` in ``findings``, and an empty
     list, so the walk skips that item and goes on with its siblings."""
@@ -145,9 +146,9 @@ async def verify_reachable(
     findings += await check_repo_info(repo)
 
     pairs: list[tuple[Workload, Version]] = []
-    for connection in await _listed(connections(repo), repo.layout.repo_root, findings):
-        for workload in await _listed(workloads(repo, connection), connection.display_name, findings):
-            vers = await _listed(versions(repo, workload, include_deleted=False), workload.display_name, findings)
+    for connection in await listed(connections(repo), repo.layout.repo_root, findings):
+        for workload in await listed(workloads(repo, connection), connection.display_name, findings):
+            vers = await listed(versions(repo, workload, include_deleted=False), workload.display_name, findings)
             pairs.extend((workload, version) for version in vers)
 
     walker = _ReachabilityWalker(repo, level, progress=progress, executor=executor, tuning=tuning)

@@ -6,9 +6,10 @@ because ``action_cancel_selected`` dispatches ``CancelJobRequested``."""
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, cast
 
 import pytest
+from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.reactive import var
 from textual.widgets import DataTable, Static
@@ -20,10 +21,11 @@ from synology_apm_repo.browser.core.app.msg import AppMsg, CancelJobRequested
 from synology_apm_repo.browser.core.app.update import update
 from synology_apm_repo.browser.core.keys import JobId
 from synology_apm_repo.browser.runtime.app_effects import AppEffects
-from synology_apm_repo.browser.runtime.load_gate import LoadGate
+from synology_apm_repo.browser.runtime.resources import ResourceTable
 from synology_apm_repo.browser.runtime.store import Store
 from synology_apm_repo.browser.screens.worklist_screen import WorklistScreen
 from synology_apm_repo.browser.strings import WORKLIST_HINT
+from synology_apm_repo.sdk.api import Session
 
 
 class _FakeApp(App[None]):
@@ -35,7 +37,7 @@ class _FakeApp(App[None]):
         # Seeded with the same `jobs`: update() ignores a cancel for an
         # unknown id.
         self.store: Store[AppModel, AppMsg, AppCmd] = Store(AppModel(jobs=jobs), update, self._perform)
-        self.effects = AppEffects(self, self.store, LoadGate())
+        self.effects = AppEffects(self, self.store, ResourceTable(cast(Session, object())))
         self.store.subscribe(lambda model: model.jobs, self._sync_jobs, init=False)
 
     def _perform(self, cmd: AppCmd) -> None:
@@ -225,3 +227,13 @@ async def test_a_folder_export_shows_its_position_beside_its_name() -> None:
         labels = [str(table.get_row_at(i)[0]) for i in range(table.row_count)]
 
         assert labels == ["export docs (file 2 of 3)", "export media (scanning...)"]
+
+
+async def test_a_jobs_label_is_shown_as_plain_text() -> None:
+    jobs = {JobId(1): Job(id=JobId(1), label="export [b]x[/b] [ref=a]", group="job-1")}
+    app = _FakeApp(jobs)
+    async with app.run_test() as pilot:
+        table = app.screen.query_one("#worklist-table", DataTable)
+        await wait_until(pilot, lambda: table.row_count == 1, timeout=UI_TIMEOUT, interval=0.02)
+
+        assert Text.from_markup(str(table.get_row_at(0)[0])).plain == "export [b]x[/b] [ref=a]"

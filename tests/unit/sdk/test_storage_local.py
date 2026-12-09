@@ -179,7 +179,7 @@ class TestIoError:
 class TestReadaheadHint:
     """``read()``'s readahead hint (``posix_fadvise(WILLNEED)`` on Linux,
     ``F_RDADVISE`` on macOS) for the merged multi-chunk reads
-    ``BucketReader.read_chunks`` issues."""
+    ``BucketReader.read_chunk_blocks`` issues."""
 
     async def test_fires_for_a_read_at_or_above_the_threshold(
         self, store: LocalFsStore, monkeypatch: pytest.MonkeyPatch
@@ -240,8 +240,8 @@ class TestReadaheadHint:
 
 class TestListdirSizes:
     async def test_files_carry_their_size_and_directories_none_sorted_by_name(self, store: LocalFsStore) -> None:
-        assert await store.listdir("") == [Entry("a.txt", 10), Entry("sub", None)]
-        assert await store.listdir("sub") == [Entry("b.txt", 11), Entry("nested", None)]
+        assert await store.listdir("") == [Entry("a.txt", 10), Entry("sub", None, is_dir=True)]
+        assert await store.listdir("sub") == [Entry("b.txt", 11), Entry("nested", None, is_dir=True)]
 
     @pytest.mark.parametrize(
         ("path", "match"),
@@ -262,9 +262,13 @@ class TestListdirSizes:
         class _VanishingEntry:
             def __init__(self, entry: os.DirEntry[str]) -> None:
                 self.name = entry.name
+                self._is_dir = entry.is_dir()
+
+            def is_dir(self) -> bool:
+                return self._is_dir
 
             def is_file(self) -> bool:
-                return True
+                return not self._is_dir
 
             def stat(self) -> object:
                 raise FileNotFoundError()
@@ -280,4 +284,4 @@ class TestListdirSizes:
                 self._inner.close()
 
         monkeypatch.setattr(os, "scandir", _Scan)
-        assert await store.listdir("sub") == [Entry("b.txt", None), Entry("nested", None)]
+        assert await store.listdir("sub") == [Entry("b.txt", None), Entry("nested", None, is_dir=True)]

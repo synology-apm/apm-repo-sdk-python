@@ -18,6 +18,7 @@ from support.model_factories import (
     make_version,
     make_workload,
 )
+from support.refs import browse_ref
 from synology_apm_repo.cli.commands.tree import (
     TreeEntry,
     _catalog_tree,
@@ -25,24 +26,40 @@ from synology_apm_repo.cli.commands.tree import (
     _version_entries,
     _workload_entries,
 )
+from synology_apm_repo.sdk import Page
 from synology_apm_repo.sdk.api import (
     Catalog,
     CatalogFrame,
     Connection,
     Frame,
-    NodeFrame,
+    RawFrame,
     RootFrame,
     Version,
     Workload,
     WorkloadFrame,
 )
-from synology_apm_repo.sdk.units.base import FileState, Node, UnitKind, UnitProvider
+from synology_apm_repo.sdk.units.base import (
+    Firmware,
+    FolderNote,
+    GuestInfo,
+    GuestOs,
+    Lack,
+    MissingObjects,
+    Node,
+    NoFileSystems,
+    Unavailable,
+    UnitKind,
+    Unreadable,
+    VolumeFacts,
+)
 from synology_apm_repo.sdk.units.node_ref import NodeRef
-from synology_apm_repo.sdk.units.provider_kit import diagnostic_node
+from synology_apm_repo.sdk.units.unit_provider import UnitProvider
 from unit.cli.listing_fakes import (
+    DiskVersionViews,
     FakeCatalog,
     FakeRepo,
     FlatProvider,
+    located_in,
     patch_walked_frame,
 )
 
@@ -231,12 +248,12 @@ async def test_root_catalog_entries_awaits_workload_entries_concurrently_not_ser
     assert [e.name for e in entries] == ["cat-a", "cat-b"]
 
 
-# -- tree command: leaf-ref branch (a NodeFrame on a leaf) -------------------
+# -- tree command: leaf-ref branch (a frame on a leaf) -------------------
 
 
 def test_tree_command_on_a_single_leaf_ref_prints_just_that_item(monkeypatch: pytest.MonkeyPatch) -> None:
-    leaf = Node(ref=NodeRef("repo", ("item",)), name="item.bin", is_leaf=True, size=42)
-    frame = NodeFrame(cast(Any, object()), leaf)
+    leaf = Node(ref=browse_ref("repo", "item"), name="item.bin", is_leaf=True, size=42)
+    frame = RawFrame(cast(Any, object()), leaf)
 
     patch_walked_frame(monkeypatch, frame)
 
@@ -247,49 +264,64 @@ def test_tree_command_on_a_single_leaf_ref_prints_just_that_item(monkeypatch: py
 
 def test_tree_command_on_a_single_leaf_ref_shows_the_cloud_file_icon(monkeypatch: pytest.MonkeyPatch) -> None:
     leaf = Node(
-        ref=NodeRef("repo", ("item",)),
+        ref=browse_ref("repo", "item"),
         name="item.bin",
         is_leaf=True,
         size=42,
-        file_state=FileState.CLOUD_ONLY,
+        access=Unavailable(Lack.CLOUD_ONLY),
     )
-    frame = NodeFrame(cast(Any, object()), leaf)
+    frame = RawFrame(cast(Any, object()), leaf)
 
     patch_walked_frame(monkeypatch, frame)
 
     assert invoke(["tree", "/some/path#item"]).stdout == snapshot("item.bin ☁\n")
     assert invoke(["--json", "tree", "/some/path#item"]).stdout == snapshot("""\
-[
-  {
-    "name": "item.bin",
-    "kind": "item",
-    "size": 42,
-    "is_leaf": true,
-    "file_state": "cloud_only",
-    "children": []
-  }
-]
+{
+  "entries": [
+    {
+      "name": "item.bin",
+      "kind": "item",
+      "size": 42,
+      "access": {
+        "state": "unavailable",
+        "why": "cloud_only"
+      },
+      "is_leaf": true,
+      "children": []
+    }
+  ],
+  "notes": []
+}
 """)
 
 
-def test_tree_command_on_a_single_leaf_ref_shows_the_diagnostic_marker(monkeypatch: pytest.MonkeyPatch) -> None:
-    leaf = diagnostic_node(NodeRef("repo", ("item",)), "(no filesystem recognized on this disk)", "x")
-    frame = NodeFrame(cast(Any, object()), leaf)
+def test_tree_json_of_a_versions_volumes_asks_nothing_of_its_disks(monkeypatch: pytest.MonkeyPatch) -> None:
+    root_node = Node(ref=browse_ref("repo", "ver"), name="Volumes", is_leaf=False)
+    views = DiskVersionViews(FlatProvider(root_node, []), GuestInfo((GuestOs.LINUX,), Firmware.BIOS, (), {}, None))
+    patch_walked_frame(monkeypatch, located_in(views, root_node))
 
-    patch_walked_frame(monkeypatch, frame)
+    assert json.loads(invoke(["--json", "tree", "/some/path#ver"]).output) == {"entries": [], "notes": []}
+    assert views.guest_calls == 0
 
-    assert invoke(["tree", "/some/path#item"]).stdout == snapshot("(no filesystem recognized on this disk) ⚠\n")
-    assert invoke(["--json", "tree", "/some/path#item"]).stdout == snapshot("""\
-[
-  {
-    "name": "(no filesystem recognized on this disk)",
-    "kind": "file",
-    "size": null,
-    "is_leaf": true,
-    "diagnostic": true,
-    "children": []
-  }
-]
+
+def test_tree_command_on_a_version_root_lists_its_notes_after_its_entries(monkeypatch: pytest.MonkeyPatch) -> None:
+    root_node = Node(ref=browse_ref("repo", "ver"), name="Volumes", is_leaf=False)
+    provider = FlatProvider(root_node, [], (NoFileSystems(),))
+    patch_walked_frame(monkeypatch, RawFrame(cast(Any, provider), root_node))
+
+    assert invoke(["tree", "/some/path#ver"]).stdout == snapshot("""\
+⚠ no file system was found on this version's disks; each disk image is still in \n\
+the version's backup items as a whole
+""")
+    assert invoke(["--json", "tree", "/some/path#ver"]).stdout == snapshot("""\
+{
+  "entries": [],
+  "notes": [
+    {
+      "kind": "no_file_systems"
+    }
+  ]
+}
 """)
 
 
@@ -316,7 +348,7 @@ def test_tree_command_at_bare_root_json_mode_is_a_plain_array(monkeypatch: pytes
     patch_walked_frame(monkeypatch, frame, repo)
 
     result = invoke(["--json", "tree", "/some/path", "--depth", "0"])
-    data = json.loads(result.output)
+    data = json.loads(result.output)["entries"]
     assert isinstance(data, list)
     assert data[0]["name"] == "Source"
     assert (data[0]["kind"], data[0]["size"]) == ("catalog", None)  # the keys ls --json gives a catalog row
@@ -330,10 +362,10 @@ def test_tree_command_at_bare_root_json_mode_is_a_plain_array(monkeypatch: pytes
 def test_tree_command_on_a_version_ref_at_provider_root_peels_the_synthetic_heading(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    root_node = Node(ref=NodeRef("repo", ("ver",)), name="Devices", is_leaf=False)
-    child = Node(ref=NodeRef("repo", ("ver", "disk0")), name="disk0.img", is_leaf=True, size=1)
+    root_node = Node(ref=browse_ref("repo", "ver"), name="Devices", is_leaf=False)
+    child = Node(ref=browse_ref("repo", "ver", "disk0"), name="disk0.img", is_leaf=True, size=1)
     provider = FlatProvider(root_node, [child])
-    frame = NodeFrame(cast(Any, provider), root_node)
+    frame = RawFrame(cast(Any, provider), root_node)
 
     patch_walked_frame(monkeypatch, frame)
 
@@ -342,21 +374,21 @@ def test_tree_command_on_a_version_ref_at_provider_root_peels_the_synthetic_head
     assert result.stderr == ""
 
 
-# -- tree command: per-row markers (Node.file_state, diagnostic placeholders) --
+# -- tree command: per-row markers (Node.access) and notes ----------
 
 
 def test_tree_command_shows_the_cloud_file_icon_in_human_and_json_output(monkeypatch: pytest.MonkeyPatch) -> None:
-    root_node = Node(ref=NodeRef("repo", ("ver",)), name="root", is_leaf=False)
-    normal_child = Node(ref=NodeRef("repo", ("ver", "normal.txt")), name="normal.txt", is_leaf=True, size=1)
+    root_node = Node(ref=browse_ref("repo", "ver"), name="root", is_leaf=False)
+    normal_child = Node(ref=browse_ref("repo", "ver", "normal.txt"), name="normal.txt", is_leaf=True, size=1)
     cloud_child = Node(
-        ref=NodeRef("repo", ("ver", "cloud.txt")),
+        ref=browse_ref("repo", "ver", "cloud.txt"),
         name="cloud.txt",
         is_leaf=True,
         size=1,
-        file_state=FileState.CLOUD_ONLY,
+        access=Unavailable(Lack.CLOUD_ONLY),
     )
     provider = FlatProvider(root_node, [normal_child, cloud_child])
-    frame = NodeFrame(cast(Any, provider), root_node)
+    frame = RawFrame(cast(Any, provider), root_node)
 
     patch_walked_frame(monkeypatch, frame)
 
@@ -366,59 +398,129 @@ cloud.txt ☁
 """)
     # frame.node is the provider's root, so its children print as a bare list.
     assert invoke(["--json", "tree", "/some/path#ver"]).stdout == snapshot("""\
-[
-  {
-    "name": "normal.txt",
-    "kind": "item",
-    "size": 1,
-    "is_leaf": true,
-    "children": []
-  },
-  {
-    "name": "cloud.txt",
-    "kind": "item",
-    "size": 1,
-    "is_leaf": true,
-    "file_state": "cloud_only",
-    "children": []
-  }
-]
+{
+  "entries": [
+    {
+      "name": "normal.txt",
+      "kind": "item",
+      "size": 1,
+      "access": {
+        "state": "readable"
+      },
+      "is_leaf": true,
+      "children": []
+    },
+    {
+      "name": "cloud.txt",
+      "kind": "item",
+      "size": 1,
+      "access": {
+        "state": "unavailable",
+        "why": "cloud_only"
+      },
+      "is_leaf": true,
+      "children": []
+    }
+  ],
+  "notes": []
+}
 """)
 
 
-def test_tree_command_shows_the_diagnostic_marker_in_human_and_json_output(monkeypatch: pytest.MonkeyPatch) -> None:
-    root_node = Node(ref=NodeRef("repo", ("ver",)), name="root", is_leaf=False)
-    normal_child = Node(ref=NodeRef("repo", ("ver", "normal.txt")), name="normal.txt", is_leaf=True, size=1)
-    diagnostic_child = diagnostic_node(
-        NodeRef("repo", ("ver", "(missing)")), "(1 registered object(s) not found in current data)", "x"
+def test_tree_command_shows_a_subfolders_notes_below_its_entries(monkeypatch: pytest.MonkeyPatch) -> None:
+    root_node = Node(ref=browse_ref("repo", "ver"), name="root", is_leaf=False)
+    folder = Node(ref=browse_ref("repo", "ver", "dev"), name="dev", is_leaf=False)
+    disk = Node(ref=browse_ref("repo", "ver", "dev", "d1"), name="Disk 1", is_leaf=True, size=1)
+    provider = _NestedProvider(
+        root_node, {root_node.ref: [folder], folder.ref: [disk]}, {folder.ref: (MissingObjects(1),)}
     )
-    provider = FlatProvider(root_node, [normal_child, diagnostic_child])
-    frame = NodeFrame(cast(Any, provider), root_node)
-
-    patch_walked_frame(monkeypatch, frame)
+    patch_walked_frame(monkeypatch, RawFrame(cast(Any, provider), root_node))
 
     assert invoke(["tree", "/some/path#ver"]).stdout == snapshot("""\
-normal.txt
-(1 registered object(s) not found in current data) ⚠
+dev/
+  Disk 1
+  ⚠ 1 registered object of this version is not in the current data and not \n\
+listed
 """)
     assert invoke(["--json", "tree", "/some/path#ver"]).stdout == snapshot("""\
-[
-  {
-    "name": "normal.txt",
-    "kind": "item",
-    "size": 1,
-    "is_leaf": true,
-    "children": []
-  },
-  {
-    "name": "(1 registered object(s) not found in current data)",
-    "kind": "file",
-    "size": null,
-    "is_leaf": true,
-    "diagnostic": true,
-    "children": []
-  }
-]
+{
+  "entries": [
+    {
+      "name": "dev",
+      "kind": "folder",
+      "size": null,
+      "access": {
+        "state": "readable"
+      },
+      "is_leaf": false,
+      "children": [
+        {
+          "name": "Disk 1",
+          "kind": "item",
+          "size": 1,
+          "access": {
+            "state": "readable"
+          },
+          "is_leaf": true,
+          "children": []
+        }
+      ],
+      "notes": [
+        {
+          "kind": "missing_objects",
+          "count": 1
+        }
+      ]
+    }
+  ],
+  "notes": []
+}
+""")
+
+
+def test_tree_command_shows_a_volume_by_its_name_and_why_it_cannot_be_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root_node = Node(ref=browse_ref("repo", "ver"), name="root", is_leaf=False)
+    volume = Node(
+        ref=browse_ref("repo", "ver", "p2"),
+        name="Data",
+        is_leaf=True,
+        access=Unavailable(Unreadable.DAMAGED),
+        of=VolumeFacts(key="p2", state=Unreadable.DAMAGED, fs="ntfs"),
+    )
+    provider = FlatProvider(root_node, [volume])
+    patch_walked_frame(monkeypatch, RawFrame(cast(Any, provider), root_node))
+
+    assert invoke(["tree", "/some/path#ver"]).stdout == snapshot(
+        "Data  ntfs, cannot be read: its structures are damaged\n"
+    )
+    assert invoke(["--json", "tree", "/some/path#ver"]).stdout == snapshot("""\
+{
+  "entries": [
+    {
+      "name": "Data",
+      "kind": "item",
+      "size": null,
+      "access": {
+        "state": "unavailable",
+        "why": "damaged"
+      },
+      "volume": {
+        "key": "p2",
+        "state": {
+          "state": "unreadable",
+          "why": "damaged"
+        },
+        "fs": "ntfs",
+        "disks": []
+      },
+      "is_leaf": true,
+      "children": []
+    }
+  ],
+  "notes": []
+}
 """)
 
 
@@ -427,16 +529,16 @@ normal.txt
 
 def test_tree_command_json_reports_kind_matching_ls(monkeypatch: pytest.MonkeyPatch) -> None:
     """Both commands take ``kind`` from ``units.base.node_kind_label``."""
-    root_node = Node(ref=NodeRef("repo", ("ver",)), name="root", is_leaf=False)
-    mail = Node(ref=NodeRef("repo", ("ver", "msg")), name="msg", is_leaf=True, kind=UnitKind.MAIL)
-    folder = Node(ref=NodeRef("repo", ("ver", "sub")), name="sub", is_leaf=False)
+    root_node = Node(ref=browse_ref("repo", "ver"), name="root", is_leaf=False)
+    mail = Node(ref=browse_ref("repo", "ver", "msg"), name="msg", is_leaf=True, kind=UnitKind.MAIL)
+    folder = Node(ref=browse_ref("repo", "ver", "sub"), name="sub", is_leaf=False)
     provider = FlatProvider(root_node, [mail, folder])
-    frame = NodeFrame(cast(Any, provider), root_node)
+    frame = RawFrame(cast(Any, provider), root_node)
 
     patch_walked_frame(monkeypatch, frame)
 
     json_result = invoke(["--json", "tree", "/some/path#ver", "--depth", "0"])
-    data = json.loads(json_result.output)
+    data = json.loads(json_result.output)["entries"]
     entries_by_name = {e["name"]: e for e in data}
     assert entries_by_name["msg"]["kind"] == "mail"
     assert entries_by_name["sub"]["kind"] == "folder"
@@ -446,34 +548,40 @@ def test_tree_command_json_reports_kind_matching_ls(monkeypatch: pytest.MonkeyPa
 
 
 @faithful_to(UnitProvider)
-class _NestedProvider:
+class _NestedProvider(UnitProvider):
     """A provider whose ``children()`` answers per parent node (ref-keyed), unlike ``FlatProvider``."""
 
-    def __init__(self, root_node: Node, children_by_ref: dict[NodeRef, list[Node]]) -> None:
+    def __init__(
+        self,
+        root_node: Node,
+        children_by_ref: dict[NodeRef, list[Node]],
+        notes_by_ref: dict[NodeRef, tuple[FolderNote, ...]] | None = None,
+    ) -> None:
         self._root_node = root_node
         self._children_by_ref = children_by_ref
+        self._notes_by_ref = notes_by_ref or {}
 
     def root(self) -> Node:
         return self._root_node
 
-    async def children(self, node: Node, offset: int = 0, limit: int | None = None) -> list[Node]:
-        return self._children_by_ref.get(node.ref, [])
+    async def children(self, node: Node, offset: int = 0, limit: int | None = None) -> Page:
+        return Page(self._children_by_ref.get(node.ref, []), self._notes_by_ref.get(node.ref, ()))
 
-    async def unit(self, node: Node) -> Any:
+    async def _open(self, node: Node) -> Any:
         raise NotImplementedError
 
 
 def _nested_frame() -> Frame:
     """A frame on ``ver``, below the provider's root, so ``tree`` prints it as the top entry."""
-    version = Node(ref=NodeRef("repo", ("ver",)), name="ver", is_leaf=False)
-    folder = Node(ref=NodeRef("repo", ("ver", "d")), name="d", is_leaf=False)
-    nested = Node(ref=NodeRef("repo", ("ver", "d", "f.txt")), name="f.txt", is_leaf=True, size=5)
-    top = Node(ref=NodeRef("repo", ("ver", "g.txt")), name="g.txt", is_leaf=True, size=1)
+    version = Node(ref=browse_ref("repo", "ver"), name="ver", is_leaf=False)
+    folder = Node(ref=browse_ref("repo", "ver", "d"), name="d", is_leaf=False)
+    nested = Node(ref=browse_ref("repo", "ver", "d", "f.txt"), name="f.txt", is_leaf=True, size=5)
+    top = Node(ref=browse_ref("repo", "ver", "g.txt"), name="g.txt", is_leaf=True, size=1)
     provider = _NestedProvider(
-        Node(ref=NodeRef("repo", ()), name="Devices", is_leaf=False),
+        Node(ref=browse_ref("repo"), name="Devices", is_leaf=False),
         {version.ref: [folder, top], folder.ref: [nested]},
     )
-    return NodeFrame(cast(Any, provider), version)
+    return RawFrame(cast(Any, provider), version)
 
 
 def _invoke_nested(monkeypatch: pytest.MonkeyPatch, args: list[str]) -> Any:
@@ -510,30 +618,52 @@ def test_tree_ref_adds_each_entrys_canonical_ref(monkeypatch: pytest.MonkeyPatch
 def test_tree_ref_in_json_adds_a_ref_to_every_entry(monkeypatch: pytest.MonkeyPatch) -> None:
     result = _invoke_nested(monkeypatch, ["--json", "tree", "/p#ver", "--depth", "1", "--ref"])
 
-    assert json.loads(result.stdout) == [
-        {
-            "name": "ver",
-            "kind": "folder",
-            "size": None,
-            "is_leaf": False,
-            "ref": "/p#ver",
-            "children": [
-                {"name": "d", "kind": "folder", "size": None, "is_leaf": False, "ref": "/p#ver/d", "children": []},
-                {"name": "g.txt", "kind": "item", "size": 1, "is_leaf": True, "ref": "/p#ver/g.txt", "children": []},
-            ],
-        }
-    ]
+    assert json.loads(result.stdout)["entries"] == snapshot(
+        [
+            {
+                "name": "ver",
+                "kind": "folder",
+                "size": None,
+                "ref": "/p#ver",
+                "access": {"state": "readable"},
+                "is_leaf": False,
+                "children": [
+                    {
+                        "name": "d",
+                        "kind": "folder",
+                        "size": None,
+                        "ref": "/p#ver/d",
+                        "access": {"state": "readable"},
+                        "is_leaf": False,
+                        "children": [],
+                    },
+                    {
+                        "name": "g.txt",
+                        "kind": "item",
+                        "size": 1,
+                        "ref": "/p#ver/g.txt",
+                        "access": {"state": "readable"},
+                        "is_leaf": True,
+                        "children": [],
+                    },
+                ],
+            }
+        ]
+    )
 
 
 def test_tree_json_without_ref_leaves_the_ref_out(monkeypatch: pytest.MonkeyPatch) -> None:
     result = _invoke_nested(monkeypatch, ["--json", "tree", "/p#ver", "--depth", "0"])
 
-    assert json.loads(result.stdout) == [
-        {
-            "name": "ver",
-            "kind": "folder",
-            "size": None,
-            "is_leaf": False,
-            "children": [],
-        }
-    ]
+    assert json.loads(result.stdout)["entries"] == snapshot(
+        [
+            {
+                "name": "ver",
+                "kind": "folder",
+                "size": None,
+                "access": {"state": "readable"},
+                "is_leaf": False,
+                "children": [],
+            }
+        ]
+    )

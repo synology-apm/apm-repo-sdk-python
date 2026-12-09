@@ -8,12 +8,13 @@ import enum
 from collections.abc import Mapping
 from typing import Any
 
-from .._util.jsonparse import json_object
+from .._util.jsonparse import json_object, parse_json_object
 from ..dedup.repository import DedupRepo
 from ..identifiers import WorkloadId, WorkloadUid
-from ..storage.table import Table, as_int, as_str, sql_placeholders
+from ..storage.table import Column, Table, as_int, as_str, sql_placeholders
 from .connection import Connection, workload_ids_by_connection
-from .workload_config import WORKLOAD_COLUMNS, workload_spec_from_row
+
+_WORKLOAD_COLUMNS = [Column("workload_id"), Column("workload_uid"), Column("workload_type"), Column("workload_spec")]
 
 
 class TargetType(enum.StrEnum):
@@ -31,6 +32,9 @@ class TargetType(enum.StrEnum):
 
 
 DEVICE_TARGET_TYPES = frozenset({TargetType.VM, TargetType.PC, TargetType.PS, TargetType.FS})
+#: The device types whose versions are disk images, read as the files in their volumes or
+#: as the images themselves.
+DISK_TARGET_TYPES = frozenset({TargetType.VM, TargetType.PC, TargetType.PS})
 SAAS_TARGET_TYPES = frozenset({TargetType.GWS, TargetType.M365})
 
 
@@ -88,6 +92,13 @@ class Workload:
         same-named workloads apart; ``sub_type``, else ``workload_type``."""
         return self.sub_type or self.workload_type
 
+    @property
+    def namespace(self) -> str | None:
+        """The workload's namespace, ``workload_spec.namespace``; ``None``
+        when absent or empty."""
+        value = self.spec.get("namespace")
+        return value if isinstance(value, str) and value else None
+
     def _spec_str(self, key: str) -> str | None:
         spec: Mapping[str, Any] = self.spec
         value = json_object(spec.get("spec")).get(key)
@@ -126,7 +137,7 @@ async def workloads(repo: DedupRepo, connection: Connection) -> list[Workload]:
     if not workload_ids:
         return []
     placeholders = sql_placeholders(len(workload_ids))
-    table = await Table.create(await repo.db("workload_config"), "workload_config", WORKLOAD_COLUMNS)
+    table = await Table.create(await repo.db("workload_config"), "workload_config", _WORKLOAD_COLUMNS)
     result = [_workload_from_row(row) async for row in table.select(f"workload_id IN ({placeholders})", workload_ids)]
     result.sort(key=lambda workload: workload.display_name.casefold())
     return result
@@ -138,14 +149,14 @@ async def workload_by_id(repo: DedupRepo, workload_id: WorkloadId) -> Workload |
     Raises:
         DataCorruptError: The row's ``workload_spec`` is not a JSON object.
     """
-    table = await Table.create(await repo.db("workload_config"), "workload_config", WORKLOAD_COLUMNS)
+    table = await Table.create(await repo.db("workload_config"), "workload_config", _WORKLOAD_COLUMNS)
     row = await table.select_one("workload_id = ?", (workload_id,))
     return _workload_from_row(row) if row is not None else None
 
 
 def _workload_from_row(row: dict[str, object]) -> Workload:
     workload_type = as_str(row["workload_type"])
-    spec_json = workload_spec_from_row(row)
+    spec_json = parse_json_object(as_str(row["workload_spec"]), "workload_spec", ref=str(row.get("workload_uid")))
     spec_inner = json_object(spec_json.get("spec"))
 
     sub_type: str | None

@@ -52,7 +52,7 @@ from synology_apm_repo.browser.screens.key_dialog import KeyDialog
 from synology_apm_repo.browser.view.reconcile import Binding
 from synology_apm_repo.browser.widgets import progress_hint
 from synology_apm_repo.sdk.api import Catalog, KeyStatus, Repository, Session, Version, Workload
-from synology_apm_repo.sdk.errors import ApmRepoError, KeyRequiredError
+from synology_apm_repo.sdk.errors import KeyRequiredError, StorageBackendError
 from synology_apm_repo.sdk.identifiers import (
     CatalogId,
 )
@@ -258,7 +258,7 @@ async def test_load_catalogs_for_failure_dispatches_catalogs_load_failed() -> No
     app = _FakeApp()
     async with app.run_test() as pilot:
         resources = ResourceTable(cast(Session, object()))
-        repo = _FakeRepo(catalogs_error=ApmRepoError("boom"))
+        repo = _FakeRepo(catalogs_error=StorageBackendError("boom"))
         handle = resources.put_repo(cast(Repository, repo))
         store, _effects = _make_store_and_effects(app, resources)
 
@@ -333,7 +333,7 @@ async def test_load_workloads_generic_error_dispatches_a_plain_failure() -> None
     app = _FakeApp()
     async with app.run_test() as pilot:
         resources = ResourceTable(cast(Session, object()))
-        catalog = cast(Catalog, _FakeCatalog("cat-1", workloads_error=ApmRepoError("boom")))
+        catalog = cast(Catalog, _FakeCatalog("cat-1", workloads_error=StorageBackendError("boom")))
         repo = _FakeRepo()
         handle = resources.put_repo(cast(Repository, repo))
         store, effects = _make_store_and_effects(app, resources)
@@ -375,7 +375,7 @@ async def test_load_versions_failure_dispatches_versions_load_failed() -> None:
     async with app.run_test() as pilot:
         resources = ResourceTable(cast(Session, object()))
         catalog_fake = _FakeCatalog("cat-1")
-        catalog_fake.versions_error = ApmRepoError("versions boom")
+        catalog_fake.versions_error = StorageBackendError("versions boom")
         catalog = cast(Catalog, catalog_fake)
         workload = make_workload(workload_id=1)
         repo = _FakeRepo()

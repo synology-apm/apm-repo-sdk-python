@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from typing import NamedTuple, Protocol, runtime_checkable
 
+from ..asynccache import Admit
 from ..errors import NotFoundError
 
 NETWORK_CONNECT_TIMEOUT = 5
@@ -36,6 +37,12 @@ class Entry(NamedTuple):
     """The file's size in bytes, from the listing itself (every built-in
     backend's listing carries it); ``None`` for a directory, or a size the
     backend did not report."""
+    is_dir: bool = False
+    """Whether it is a directory, as the listing says."""
+    version: str | None = None
+    """What changes whenever the file is rewritten (an object's ETag, an SMB
+    file's change time), from the listing; ``None`` when the backend lists
+    none, as a local directory does."""
 
 
 @runtime_checkable
@@ -58,11 +65,14 @@ class ObjectStore(Protocol):
     own exception.
     """
 
-    async def read(self, path: str, offset: int = 0, length: int | None = None) -> bytes:
+    async def read(self, path: str, offset: int = 0, length: int | None = None, *, admit: Admit = Admit.CACHE) -> bytes:
         """Return up to ``length`` bytes starting at ``offset`` in ``path``.
 
         ``length=None`` reads to end-of-file. Short reads at end-of-file return
-        fewer bytes than requested, never pad or raise.
+        fewer bytes than requested, never pad or raise. ``admit`` says whether
+        a store that keeps what it reads (``CachingStore``) keeps these bytes:
+        with ``Admit.PASS`` it serves them from what it holds but adds
+        nothing. Every other store ignores it, and a wrapper passes it on.
 
         Raises:
             NotFoundError: ``path`` does not exist.
@@ -122,7 +132,8 @@ class SyncReadable(Protocol):
     thread anyway (``LocalFsStore``), offering that call directly, so a
     caller already on a worker thread reads without a second hop. Optional:
     a wrapper such as ``TracingStore`` does not offer it, so its reads keep
-    going through the wrapper."""
+    going through the wrapper. ``read_sync`` takes no ``admit``, so only a
+    store that keeps nothing of what it reads offers it."""
 
     def read_sync(self, path: str, offset: int = 0, length: int | None = None) -> bytes:
         """``ObjectStore.read``'s contract, blocking the calling thread."""

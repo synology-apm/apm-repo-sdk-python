@@ -1,4 +1,4 @@
-"""Chunk pool: resolves a ``ChunkAddress`` to plaintext bytes.
+"""Chunk pool: resolves chunks to plaintext bytes.
 
 The only place chunk decrypt+decompress happens. Three collaborating
 classes: ``BucketReader`` (``_bucket_reader.py``; one ``.buk`` file's
@@ -11,17 +11,15 @@ instead of ``Pool``'s own).
 
 from __future__ import annotations
 
-import asyncio
-import contextlib
 import dataclasses
 import hashlib
-from collections.abc import AsyncIterator, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 
 from cryptography.hazmat.primitives.ciphers import algorithms
 
-from ...asynccache import AsyncKeyedCache, CacheStats
+from ...asynccache import Admit, AsyncKeyedCache, CacheStats
 from ...cachemanager import DEFAULT_LIMITS, CacheLimits
-from ...errors import DataCorruptError
+from ...errors import DataCorruptError, DataMissingError, NotFoundError
 from ...format.addressing import ChunkAddress, pool_layer_path, split_layer_leaf
 from ...format.crypto import build_aes_algorithm
 from ...identifiers import BucketId, ChunkIdx, StreamId
@@ -66,12 +64,11 @@ FULL_VERIFY = VerifyPolicy(ciphertext_crc=True, fingerprint=True)
 class Pool:
     """Repository-wide chunk pool entry point.
 
-    Resolves any ``ChunkAddress`` to its 4096-byte plaintext, with
-    two-level LRU caching: ``BucketReader``\\ s (cheap, kept many) and decoded
-    plaintext chunks (kept fewer). Both are shared ``AsyncKeyedCache``
-    instances, so concurrent callers missing the same key share one fetch;
-    ``backfill_chunks`` is the one direct insert that bypasses that, so its
-    callers take ``batch_fetch`` instead.
+    Resolves chunks of a bucket to their 4096-byte plaintext
+    (``place_chunks``), with two-level LRU caching: ``BucketReader``\\ s
+    (cheap, kept many) and decoded plaintext chunks (kept fewer). Both are
+    shared ``AsyncKeyedCache`` instances, so concurrent callers missing the
+    same key share one fetch.
 
     Args:
         store: The repository's ``ObjectStore``.
@@ -106,10 +103,7 @@ class Pool:
         self._chunks: AsyncKeyedCache[tuple[StreamId, BucketId, int], bytes] = AsyncKeyedCache(maxsize=limits.chunks)
         # Shared by every fingerprint lookup, so a .inf group's table is read once.
         self._fingerprints = FingerprintIndex(store, dir_cache, pool_root, maxsize=limits.allocation_tables)
-        self._release_epoch = 0
         self._aes_algorithm: algorithms.AES | None = None
-        # Per bucket: its lock and how many callers hold or await it.
-        self._batch_locks: dict[tuple[StreamId, BucketId], tuple[asyncio.Lock, list[int]]] = {}
 
     def release_caches(self) -> None:
         """Drop everything this pool holds in memory: decoded chunks, open
@@ -119,7 +113,6 @@ class Pool:
         self._buckets.invalidate()
         self._chunks.invalidate()
         self._fingerprints.clear()
-        self._release_epoch += 1
 
     def cache_stats(self) -> dict[str, CacheStats]:
         """Counters of this pool's three caches, keyed ``pool.buckets``,
@@ -129,14 +122,6 @@ class Pool:
             "pool.chunks": self._chunks.stats(),
             "pool.allocation_tables": self._fingerprints.stats(),
         }
-
-    @property
-    def release_epoch(self) -> int:
-        """Bumped once per ``release_caches()`` call. A caller fetching
-        plaintext outside ``read_chunk()`` (``dedup_file.py``'s
-        ``_resolve_bucket_group``) captures it first and skips
-        ``backfill_chunks`` if it changed."""
-        return self._release_epoch
 
     @property
     def store(self) -> ObjectStore:
@@ -204,15 +189,21 @@ class Pool:
         Every ``bucket()`` cache miss, this pool's own cache or a sweep's
         ``BucketReaderCache``, opens through it, as does a verify run's
         bucket check.
+
+        Raises:
+            DataMissingError: The bucket is not in the store.
         """
-        path = await self.bucket_path(stream_id, bucket_id)
-        return await BucketReader.open(
-            self._store,
-            path,
-            vault_key=self._vault_key,
-            algorithm=self._cached_aes_algorithm(),
-            verify_ciphertext_crc=self._verify.ciphertext_crc,
-        )
+        try:
+            path = await self.bucket_path(stream_id, bucket_id)
+            return await BucketReader.open(
+                self._store,
+                path,
+                vault_key=self._vault_key,
+                algorithm=self._cached_aes_algorithm(),
+                verify_ciphertext_crc=self._verify.ciphertext_crc,
+            )
+        except NotFoundError as exc:
+            raise DataMissingError(exc.safe_message, ref=exc.ref) from exc
 
     def _cached_aes_algorithm(self) -> algorithms.AES | None:
         """The AES-256 key schedule for ``vault_key``, built on first use and
@@ -229,103 +220,64 @@ class Pool:
     async def _open_bucket_by_key(self, key: tuple[StreamId, BucketId]) -> BucketReader:
         return await self.open_bucket_uncached(*key)
 
-    async def read_chunk(self, addr: ChunkAddress) -> bytes:
-        """Resolve ``addr`` to 4096 bytes of plaintext, cached, with this
-        pool's ``verify`` checks (a cache hit's fingerprint is checked too).
-        Bucket-major export and verify FULL read through
-        ``chunk_walk.read_verified_blocks`` instead.
-
-        Returns:
-            The plaintext chunk.
-
-        Raises:
-            NotFoundError: The bucket file is missing.
-            ChunkCompactedError: The chunk was reclaimed by compaction.
-            DataCorruptError: The bucket fails to decode, or a fingerprint or
-                CRC check fails.
-        """
-        key = (addr.stream_id, addr.bucket_id, addr.chunk_idx)
-
-        async def fetch_chunk(_key: tuple[StreamId, BucketId, int]) -> bytes:
-            reader = await self.bucket(addr.stream_id, addr.bucket_id)
-            return await reader.read_chunk(addr.chunk_idx, addr)
-
-        plain = await self._chunks.resolve(key, fetch_chunk)
-        await self.verify_fingerprints(addr.stream_id, addr.bucket_id, {int(addr.chunk_idx): plain})
-        return plain
-
-    def cached_chunks(
-        self, stream_id: StreamId, bucket_id: BucketId, chunk_indices: Iterable[int]
-    ) -> tuple[dict[int, bytes], list[int]]:
-        """``(hits, misses)`` for ``chunk_indices`` of one bucket: the
-        plaintext already cached, by index, and the indices that are not;
-        never fetches. Each lookup counts and refreshes recency as
-        ``read_chunk()``'s would. For batch callers (``dedup_file.py``) that
-        skip ``read_chunk()``."""
-        hits: dict[int, bytes] = {}
-        misses: list[int] = []
-        lookup = self._chunks.lookup
-        for chunk_idx in chunk_indices:
-            plain = lookup((stream_id, bucket_id, chunk_idx), None)
-            if plain is None:
-                misses.append(chunk_idx)
-            else:
-                hits[chunk_idx] = plain
-        return hits, misses
-
-    @contextlib.asynccontextmanager
-    async def batch_fetch(self, stream_id: StreamId, bucket_id: BucketId) -> AsyncIterator[None]:
-        """Held around a batch caller's ``cached_chunks``-fetch-``backfill_chunks``
-        of one bucket, so concurrent batches of the same bucket run one at a
-        time and a later one finds what an earlier one cached instead of
-        fetching it again."""
-        key = (stream_id, bucket_id)
-        lock, users = self._batch_locks.setdefault(key, (asyncio.Lock(), [0]))
-        users[0] += 1
-        try:
-            async with lock:
-                yield
-        finally:
-            users[0] -= 1
-            if not users[0]:
-                del self._batch_locks[key]
-
-    def backfill_chunks(
-        self, stream_id: StreamId, bucket_id: BucketId, plaintexts: Mapping[int, bytes | memoryview]
-    ) -> None:
-        """Cache decoded ``plaintexts`` (by ``chunk_idx``) of one bucket as if
-        ``read_chunk()`` had fetched them; a ``memoryview`` is copied, so the
-        cache never pins the buffer it views. Verifies no fingerprint; that
-        is the caller's job."""
-        self._chunks.put_many(
-            ((stream_id, bucket_id, chunk_idx), bytes(plain)) for chunk_idx, plain in plaintexts.items()
-        )
-
-    async def verify_fingerprints(
+    async def place_chunks(
         self,
         stream_id: StreamId,
         bucket_id: BucketId,
-        chunks: Mapping[int, bytes | memoryview],
+        chunk_indices: Iterable[int],
+        on_chunk: Callable[[int, bytes], None],
+        *,
+        admit: Admit = Admit.CACHE,
     ) -> None:
-        """Check every entry in ``chunks`` (decoded plaintext keyed by
-        ``chunk_idx``) against its stored ``.fgp`` digest when this pool's
-        ``verify.fingerprint`` is on: ``read_chunk``'s policy, for callers of
-        ``BucketReader.read_chunks``.
+        """``on_chunk(chunk_idx, plain)`` once for each of ``chunk_indices``
+        (chunks of one bucket) with its 4096-byte plaintext, through the
+        chunk cache. The chunks neither cached nor being fetched are decoded
+        together, neighbouring ones in one read, a decode block at a time:
+        each block's chunks are checked as this pool's ``verify`` says, cached
+        and placed before the next block decodes, so a read holds one block's plaintext,
+        not all of it. A cached chunk is not checked again; a chunk another
+        caller is fetching is waited for, and decoded here when that caller
+        fails or is cancelled, so an error is always about this call's own
+        chunks. A dedup-backed file's export and verify FULL read bucket-major
+        through ``chunk_walk.read_verified_blocks`` instead.
 
-        Args:
-            stream_id: Stream of the bucket.
-            bucket_id: The bucket the chunks belong to.
-            chunks: Plaintext by ``chunk_idx``.
+        ``Admit.PASS`` is for a read made once (``DedupFile.once``'s): cached
+        chunks still serve it, but what it decodes is not kept by the store,
+        nor cached unless an ``Admit.CACHE`` caller joins its fetch
+        (``AsyncKeyedCache.resolve_each``'s ``admit``).
 
         Raises:
-            DataCorruptError: Any chunk's plaintext SHA-256 doesn't
-                match its stored fingerprint, or a sidecar is corrupt.
-            NotFoundError: The group's ``.inf`` or ``.fgp`` file is missing.
-            FormatError: The ``.inf`` or ``.fgp`` file is truncated.
+            DataMissingError: The bucket file is missing.
+            ChunkCompactedError: A chunk was reclaimed by compaction.
+            DataCorruptError: The bucket fails to decode, or a fingerprint or
+                CRC check fails.
+            NotFoundError: A fingerprint check's ``.inf`` or ``.fgp`` file is
+                missing.
+            FormatError: A fingerprint check's ``.inf`` or ``.fgp`` file is
+                truncated.
         """
-        expected = await self.expected_fingerprints(stream_id, bucket_id, chunks)
-        if expected is not None:
-            self.check_fingerprints(stream_id, bucket_id, chunks, expected)
+
+        async def decode(
+            keys: list[tuple[StreamId, BucketId, int]],
+            deliver: Callable[[Mapping[tuple[StreamId, BucketId, int], bytes]], None],
+        ) -> None:
+            reader = await self.bucket(stream_id, bucket_id)
+            indices = sorted(key[2] for key in keys)
+            # The stored digests of the whole request, read once, after the first block decodes.
+            expected: list[dict[int, bytes] | None] = []
+
+            async def on_block(_block: object, decoded: Mapping[int, bytes | memoryview]) -> None:
+                if not expected:
+                    expected.append(await self.expected_fingerprints(stream_id, bucket_id, indices))
+                if (digests := expected[0]) is not None:
+                    self.check_fingerprints(stream_id, bucket_id, decoded, digests)
+                # Each its own bytes: a decoded chunk views a buffer its neighbours share.
+                deliver({(stream_id, bucket_id, idx): bytes(plain) for idx, plain in decoded.items()})
+
+            await reader.read_chunk_blocks(stream_id, bucket_id, _ascending_runs(indices), on_block, admit=admit)
+
+        keys = ((stream_id, bucket_id, idx) for idx in chunk_indices)
+        await self._chunks.resolve_each(keys, decode, lambda key, plain: on_chunk(key[2], plain), admit=admit)
 
     async def expected_fingerprints(
         self, stream_id: StreamId, bucket_id: BucketId, chunk_indices: Iterable[int]
@@ -362,3 +314,15 @@ class Pool:
             if sha256(plain).digest() != expected[chunk_idx]:
                 addr = ChunkAddress(stream_id, bucket_id, ChunkIdx(chunk_idx))
                 raise DataCorruptError(f"chunk fingerprint mismatch at {addr}", ref=self._pool_root)
+
+
+def _ascending_runs(chunk_indices: list[int]) -> list[tuple[int, int]]:
+    """Sorted, distinct ``chunk_indices`` as ``(start, length)`` runs of
+    consecutive indices, ``BucketReader.read_chunk_blocks``' ``ranges``."""
+    runs: list[tuple[int, int]] = []
+    for idx in chunk_indices:
+        if runs and runs[-1][0] + runs[-1][1] == idx:
+            runs[-1] = (runs[-1][0], runs[-1][1] + 1)
+        else:
+            runs.append((idx, 1))
+    return runs

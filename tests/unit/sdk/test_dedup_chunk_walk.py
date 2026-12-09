@@ -15,6 +15,7 @@ from typing import Any
 
 import pytest
 
+from support.composition import composition_root
 from support.format_builders import (
     mapping_record,
 )
@@ -24,6 +25,7 @@ from support.repo_builders import (
     write_inf_and_fgp,
 )
 from support.store_fakes import BlockingStore, CountingStore, WrappingStore
+from synology_apm_repo.sdk import Admit
 from synology_apm_repo.sdk.dedup.chunk_walk import (
     _MAX_MERGED_RUN,
     ChunkPlan,
@@ -34,7 +36,6 @@ from synology_apm_repo.sdk.dedup.chunk_walk import (
     _merge_and_flush_writes,
     _validate_window_start,
     _walk_extents,
-    ascending_runs,
     count_planned_bytes,
     exec_chunks,
     iter_bucket_keys,
@@ -137,7 +138,7 @@ def _build_multi_bucket_dedup_file(tmp_path: Path, num_buckets: int) -> DedupFil
         write_bucket(tmp_path / "Pool" / "0" / f"{b}.buk", _multi_bucket_plaintexts(b))
     store = LocalFsStore(tmp_path)
     dir_cache = DirCache(store)
-    comp_reader = CompositionReader(store, dir_cache, "Composition", STREAM_ID, SESSION_ID)
+    comp_reader = CompositionReader(composition_root(store, dir_cache), STREAM_ID, SESSION_ID)
     pool = Pool(store, "Pool", dir_cache)
     return DedupFile(comp_reader, pool, HEAD_OFF, size=num_buckets * bucket_span)
 
@@ -151,7 +152,7 @@ def _build_blocking_multi_bucket_dedup_file(tmp_path: Path, num_buckets: int) ->
         write_bucket(tmp_path / "Pool" / "0" / f"{b}.buk", _multi_bucket_plaintexts(b))
     store = BlockingStore(LocalFsStore(tmp_path))
     dir_cache = DirCache(store)
-    comp_reader = CompositionReader(store, dir_cache, "Composition", STREAM_ID, SESSION_ID)
+    comp_reader = CompositionReader(composition_root(store, dir_cache), STREAM_ID, SESSION_ID)
     pool = Pool(store, "Pool", dir_cache)
     return DedupFile(comp_reader, pool, HEAD_OFF, size=num_buckets * bucket_span), store
 
@@ -703,7 +704,7 @@ class TestExecChunks:
         write_bucket(tmp_path / "Pool" / "0" / "0.buk", plaintexts)
         store = CountingStore(LocalFsStore(tmp_path))
         dir_cache = DirCache(store)
-        comp_reader = CompositionReader(store, dir_cache, "Composition", STREAM_ID, SESSION_ID)
+        comp_reader = CompositionReader(composition_root(store, dir_cache), STREAM_ID, SESSION_ID)
         pool = Pool(store, "Pool", dir_cache)
         size = 13 * 4096
         file = DedupFile(comp_reader, pool, HEAD_OFF, size=size)
@@ -737,7 +738,7 @@ class TestExecChunks:
         write_bucket(tmp_path / "Pool" / "0" / "0.buk", plaintexts)
         store = LocalFsStore(tmp_path)
         dir_cache = DirCache(store)
-        comp_reader = CompositionReader(store, dir_cache, "Composition", STREAM_ID, SESSION_ID)
+        comp_reader = CompositionReader(composition_root(store, dir_cache), STREAM_ID, SESSION_ID)
         pool = Pool(store, "Pool", dir_cache)
         size = (len(plaintexts) + repeat_len) * 4096
         file = DedupFile(comp_reader, pool, HEAD_OFF, size=size)
@@ -763,9 +764,9 @@ class _PathLog(WrappingStore):
         super().__init__(backing)
         self.read_paths: list[str] = []
 
-    async def read(self, path: str, offset: int = 0, length: int | None = None) -> bytes:
+    async def read(self, path: str, offset: int = 0, length: int | None = None, *, admit: Admit = Admit.CACHE) -> bytes:
         self.read_paths.append(path)
-        return await super().read(path, offset, length)
+        return await super().read(path, offset, length, admit=admit)
 
 
 class TestReadVerifiedBlocks:
@@ -917,11 +918,11 @@ class _SelectiveBlockingStore(WrappingStore):
     def _unblock(self) -> None:
         self._release.set()
 
-    async def read(self, path: str, offset: int = 0, length: int | None = None) -> bytes:
+    async def read(self, path: str, offset: int = 0, length: int | None = None, *, admit: Admit = Admit.CACHE) -> bytes:
         if path == self._blocked_path and offset > 0:
             self.blocked.set()
             await self._release.wait()
-        return await self._backing.read(path, offset, length)
+        return await self._backing.read(path, offset, length, admit=admit)
 
 
 def _build_selective_blocking_multi_bucket_dedup_file(
@@ -937,7 +938,7 @@ def _build_selective_blocking_multi_bucket_dedup_file(
     blocked_path = f"Pool/0/{blocked_bucket_id}.buk"
     store = _SelectiveBlockingStore(LocalFsStore(tmp_path), blocked_path)
     dir_cache = DirCache(store)
-    comp_reader = CompositionReader(store, dir_cache, "Composition", STREAM_ID, SESSION_ID)
+    comp_reader = CompositionReader(composition_root(store, dir_cache), STREAM_ID, SESSION_ID)
     pool = Pool(store, "Pool", dir_cache)
     return DedupFile(comp_reader, pool, HEAD_OFF, size=num_buckets * bucket_span), store
 
@@ -1073,7 +1074,7 @@ class _ConcurrencyTrackingStore(WrappingStore):
         self.active = 0
         self.peak = 0
 
-    async def read(self, path: str, offset: int = 0, length: int | None = None) -> bytes:
+    async def read(self, path: str, offset: int = 0, length: int | None = None, *, admit: Admit = Admit.CACHE) -> bytes:
         if "Pool/" in path and offset >= 16384:
             self.active += 1
             self.peak = max(self.peak, self.active)
@@ -1082,10 +1083,10 @@ class _ConcurrencyTrackingStore(WrappingStore):
             try:
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(self._peak_reached.wait(), timeout=2.0)
-                return await self._backing.read(path, offset, length)
+                return await self._backing.read(path, offset, length, admit=admit)
             finally:
                 self.active -= 1
-        return await self._backing.read(path, offset, length)
+        return await self._backing.read(path, offset, length, admit=admit)
 
 
 def _build_split_run_dedup_file(tmp_path: Path, *, expected_peak: int) -> tuple[DedupFile, _ConcurrencyTrackingStore]:
@@ -1104,7 +1105,7 @@ def _build_split_run_dedup_file(tmp_path: Path, *, expected_peak: int) -> tuple[
     write_bucket(tmp_path / "Pool" / "0" / "1.buk", [bytes([2]) * 4096])
     store = _ConcurrencyTrackingStore(LocalFsStore(tmp_path), expected_peak=expected_peak)
     dir_cache = DirCache(store)
-    comp_reader = CompositionReader(store, dir_cache, "Composition", STREAM_ID, SESSION_ID)
+    comp_reader = CompositionReader(composition_root(store, dir_cache), STREAM_ID, SESSION_ID)
     pool = Pool(store, "Pool", dir_cache)
     return DedupFile(comp_reader, pool, HEAD_OFF, size=12288), store
 
@@ -1144,7 +1145,7 @@ class TestExecChunksCombinedConcurrencyCeiling:
         write_composition_entries(tmp_path / "Composition", entries, session_id=SESSION_ID, stream_id=STREAM_ID)
         store = LocalFsStore(tmp_path)
         dir_cache = DirCache(store)
-        comp_reader = CompositionReader(store, dir_cache, "Composition", STREAM_ID, SESSION_ID)
+        comp_reader = CompositionReader(composition_root(store, dir_cache), STREAM_ID, SESSION_ID)
         size = 4 * 4096
         file = DedupFile(comp_reader, Pool(store, "Pool", dir_cache), HEAD_OFF, size=size)
         plan = await _reference_plan_chunks(file, 0, size, 0, write_zero_fill=None)
@@ -1158,9 +1159,3 @@ class TestExecChunksCombinedConcurrencyCeiling:
         )
 
         assert bytes(out) == b"".join(bytes([b, i]) * 2048 for b in range(2) for i in (0, 2))
-
-
-def test_ascending_runs_groups_consecutive_indices() -> None:
-    assert ascending_runs([]) == []
-    assert ascending_runs([0]) == [(0, 1)]
-    assert ascending_runs([0, 1, 2, 5, 6, 9]) == [(0, 3), (5, 2), (9, 1)]

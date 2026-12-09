@@ -5,8 +5,9 @@ Pure ``bytes -> dataclass`` decode, zero I/O. The Dedup Layer's
 hands ciphertext through ``format.crypto`` and ``compression``.
 
 In practice ``mode`` is ``COMPRESS|CHUNK_CRC`` (``0x03``), plus
-``VAULT_ENCRYPT`` (``0x83``) for an encrypted bucket, but readers test each
-bit rather than assume it (FORMAT-SPEC.md: Bucket header).
+``VAULT_ENCRYPT`` (``0x83``) for an encrypted bucket. Readers test COMPRESS
+and VAULT_ENCRYPT; a compressed bucket is read with the ChunkCrcStore
+trailer whether or not CHUNK_CRC is set (FORMAT-SPEC.md: Bucket layout).
 """
 
 from __future__ import annotations

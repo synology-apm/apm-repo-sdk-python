@@ -116,6 +116,7 @@ def _service_client_for(files: dict[str, bytes]) -> MagicMock:
                 item = MagicMock()
                 item.name = name
                 item.size = len(files[name])
+                item.etag = f'"0x{len(files[name]):X}"'
             items.append(item)
         return _as_async_iter(items)
 
@@ -344,11 +345,15 @@ class TestListdir:
 
 
 class TestListdirSizes:
-    async def test_blobs_carry_their_size_and_a_virtual_directory_has_none(self) -> None:
+    async def test_blobs_carry_their_size_and_etag_and_a_virtual_directory_has_none(self) -> None:
         files = {"dir/a.bin": b"12345", "dir/b.bin": b"", "dir/sub/nested.bin": b"x"}
         store = AzureStore("c", client=_service_client_for(files))
 
-        assert await store.listdir("dir") == [Entry("a.bin", 5), Entry("b.bin", 0), Entry("sub", None)]
+        assert await store.listdir("dir") == [
+            Entry("a.bin", 5, version='"0x5"'),
+            Entry("b.bin", 0, version='"0x0"'),
+            Entry("sub", None, is_dir=True),
+        ]
 
 
 class TestListContainers:

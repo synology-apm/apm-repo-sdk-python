@@ -30,6 +30,8 @@ class TestEnumValues:
             "DataMissing",
             "KeyMissing",
             "RepairedViaParity",
+            "Recovered",
+            "Unverified",
         }
 
     def test_verify_level_values(self) -> None:

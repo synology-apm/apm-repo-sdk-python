@@ -24,6 +24,12 @@ from synology_apm_repo.sdk.storage import DirCache
 from synology_apm_repo.sdk.storage.base import ObjectStore
 
 
+async def _read_chunk(pool: Pool, addr: ChunkAddress) -> bytes:
+    out: dict[int, bytes] = {}
+    await pool.place_chunks(addr.stream_id, addr.bucket_id, [addr.chunk_idx], out.__setitem__)
+    return out[addr.chunk_idx]
+
+
 async def test_replayed_plaintext_lz4_chunk_matches_known_fingerprint(
     record_target: Callable[..., Awaitable[ObjectStore]],
 ) -> None:
@@ -36,7 +42,7 @@ async def test_replayed_plaintext_lz4_chunk_matches_known_fingerprint(
     reader = await pool.bucket(StreamId(132), BucketId(0))
     assert reader.index[0].compress_type is CompressType.LZ4
 
-    plaintext = await pool.read_chunk(addr)
+    plaintext = await _read_chunk(pool, addr)
     assert len(plaintext) == 4096
     assert hashlib.sha256(plaintext).hexdigest() == "9cac786004e88257a6c49ce252c3f8956fa8799d64181d311a72d233edb6a54c"
 
@@ -57,7 +63,7 @@ async def test_replayed_encrypted_zstd_chunk_matches_known_fingerprint(
     store = await record_target("pool_vault_encrypted.json.gz", allow_content=True)
     pool = Pool(store, "@data/Pool", DirCache(store), vault_key=vault_key)
     addr = ChunkAddress(StreamId(247), BucketId(0), ChunkIdx(0))
-    plaintext = await pool.read_chunk(addr)
+    plaintext = await _read_chunk(pool, addr)
 
     assert len(plaintext) == 4096
     assert hashlib.sha256(plaintext).hexdigest() == "bce7cbcaaa49b7ff8852ab0a71c5076913df4338f10e53565765f06c5a395013"

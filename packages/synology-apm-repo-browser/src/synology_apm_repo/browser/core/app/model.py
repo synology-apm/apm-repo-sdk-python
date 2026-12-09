@@ -13,8 +13,9 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Literal
 
-from synology_apm_repo.browser.core.keys import JobId
-from synology_apm_repo.sdk import Catalog, Node, Repository, RestorableUnit, Version
+from synology_apm_repo.browser.core.keys import JobId, ViewsHandle
+from synology_apm_repo.sdk import Node, Unused
+from synology_apm_repo.sdk.export import Holes
 
 #: Cap on ``AppModel.recent``; only a still-open ``ExportScreen`` reads it,
 #: for its own job.
@@ -84,24 +85,14 @@ class JobOutcome:
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
-class FolderExport:
-    """What to export when it is a folder: every item below ``node``.
+class ExportTarget:
+    """What to export: ``node``, one item or every item below a folder, read through the
+    views ``views`` holds, those of the ``UnitScreen`` that offered it; its export holds
+    them (``HoldViews``) from when it is started or queued until it ends."""
 
-    Carries what the export needs to open its *own* provider when it starts,
-    because the ``UnitScreen`` that offered it releases its provider once the
-    user navigates away, while an export may still be queued or running.
-    ``force_raw`` is the verbose mode that screen had the provider opened with."""
-
-    repo: Repository
-    catalog: Catalog
-    version: Version
-    force_raw: bool
+    views: ViewsHandle
     node: Node
     name: str
-
-
-ExportTarget = RestorableUnit | FolderExport
-"""One resolved item, or a whole folder."""
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -111,7 +102,8 @@ class QueuedExport:
 
     target: ExportTarget
     dst: Path
-    sparse: bool
+    holes: Holes
+    unused: Unused
 
 
 @dataclasses.dataclass(frozen=True, slots=True)

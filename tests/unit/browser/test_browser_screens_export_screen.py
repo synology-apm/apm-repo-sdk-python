@@ -14,9 +14,10 @@ import pytest
 from textual.pilot import Pilot
 from textual.widgets import Button, Input, ProgressBar, Static
 
-from support.content_fakes import BlockingContentSource
+from support.content_fakes import BlockingContentSource, ReadsThroughRead
 from support.fakes import faithful_to
 from support.pilot import RUN_TEST_SIZE, SDK_TIMEOUT, UI_TIMEOUT, settle, step_until_pruned, wait_for_screen, wait_until
+from support.refs import browse_ref
 from synology_apm_repo.browser.app import ApmRepoBrowserApp
 from synology_apm_repo.browser.core.app.model import Job, JobStatus
 from synology_apm_repo.browser.core.app.msg import CancelJobRequested
@@ -30,15 +31,16 @@ from synology_apm_repo.browser.strings import (
     EXPORT_NOTHING_RUNNING_WARNING,
     EXPORT_RUNNING_STATUS_TEXT,
 )
-from synology_apm_repo.sdk.errors import ApmRepoError
-from synology_apm_repo.sdk.export import ExportResult, ExportWriter
+from synology_apm_repo.sdk.asynccache import Admit
+from synology_apm_repo.sdk.errors import StorageBackendError
+from synology_apm_repo.sdk.export import ExportContext, ExportResult, ExportWriter, Holes
 from synology_apm_repo.sdk.presentation import ProgressMeter
 from synology_apm_repo.sdk.units.base import ContentSource, RestorableUnit
 from synology_apm_repo.sdk.units.content.saas_artifact import LazyArtifact
-from synology_apm_repo.sdk.units.node_ref import NodeRef
+from unit.browser.unit_screen_fakes import export_target
 
 
-async def _unread_content() -> bytes:
+async def _unread_content(_: Admit) -> bytes:
     raise AssertionError("this test never reads a unit's content")
 
 
@@ -58,7 +60,7 @@ def open_export_screen() -> _OpenExportScreen:
         app = app if app is not None else ApmRepoBrowserApp()
         async with app.run_test(size=RUN_TEST_SIZE) as pilot:
             await wait_for_screen(pilot, ConnectDialog)
-            app.push_screen(ExportScreen(unit))
+            app.push_screen(ExportScreen(export_target(app.resources, unit)))
             # #export-dst is present once compose() has mounted.
             await wait_until(
                 pilot,
@@ -94,7 +96,7 @@ def test_export_dialog_suggested_filename(
 
     async def scenario() -> str:
         unit = RestorableUnit(
-            ref=NodeRef("repo", ("item",)),
+            ref=browse_ref("repo", "item"),
             name=name,
             is_leaf=True,
             size=0,
@@ -113,7 +115,7 @@ def test_export_dialog_ux_details(tmp_path: Path, open_export_screen: _OpenExpor
     async def scenario() -> tuple[bool, bool, str, str, bool, str, str, str]:
         content = BlockingContentSource()
         unit = RestorableUnit(
-            ref=NodeRef("repo", ("item",)),
+            ref=browse_ref("repo", "item"),
             name="item.bin",
             is_leaf=True,
             size=content.size,
@@ -196,16 +198,20 @@ def test_export_dialog_ux_details(tmp_path: Path, open_export_screen: _OpenExpor
     assert label_after == "Export", "the button must relabel back to Export once the export finishes/cancels"
 
 
-def test_export_screen_uses_the_apps_default_sparse_setting(open_export_screen: _OpenExportScreen) -> None:
-    """``ExportScreen`` has no sparse ``Checkbox``; it passes
-    ``ApmRepoBrowserApp.default_sparse`` through, checked for both values."""
+def test_export_screen_uses_the_apps_default_holes_setting(open_export_screen: _OpenExportScreen) -> None:
+    """``ExportScreen`` has no per-export choice; it passes
+    ``ApmRepoBrowserApp.default_holes`` through, checked for both values."""
 
-    async def scenario(default_sparse: bool) -> bool | None:
+    async def scenario(default_holes: Holes) -> Holes | None:
         content = BlockingContentSource()
         unit = RestorableUnit(
-            ref=NodeRef("repo", ("item",)), name="item.bin", is_leaf=True, size=content.size, content=content
+            ref=browse_ref("repo", "item"),
+            name="item.bin",
+            is_leaf=True,
+            size=content.size,
+            content=content,
         )
-        app = ApmRepoBrowserApp(default_sparse=default_sparse)
+        app = ApmRepoBrowserApp(default_holes=default_holes)
         async with open_export_screen(unit, app=app) as (app, pilot, export_screen):
             assert len(export_screen.query("#export-sparse")) == 0, "no per-export sparse Checkbox"
 
@@ -215,26 +221,26 @@ def test_export_screen_uses_the_apps_default_sparse_setting(open_export_screen: 
 
             await wait_until(
                 pilot,
-                lambda: content.received_sparse is not None,
+                lambda: content.received_holes is not None,
                 timeout=SDK_TIMEOUT,
                 interval=0.02,
                 message="export_range was never called",
             )
-            received_sparse = content.received_sparse
+            received_holes = content.received_holes
 
             export_screen.query_one("#export-start", Button).press()
             await wait_until(
                 pilot, lambda: not app.jobs, timeout=SDK_TIMEOUT, interval=0.02, message="job never finished"
             )
 
-            return received_sparse
+            return received_holes
 
-    assert asyncio.run(scenario(True)) is True
-    assert asyncio.run(scenario(False)) is False
+    assert asyncio.run(scenario(Holes.LEAVE)) is Holes.LEAVE
+    assert asyncio.run(scenario(Holes.ZERO)) is Holes.ZERO
 
 
 @faithful_to(ContentSource)
-class _InstantContentSource:
+class _InstantContentSource(ReadsThroughRead):
     """A ``ContentSource`` whose export finishes immediately."""
 
     size = 4096
@@ -248,22 +254,13 @@ class _InstantContentSource:
     async def planned_bytes(self, start: int, end: int) -> int:
         return end - start
 
-    async def export_range(
-        self,
-        sink: ExportWriter,
-        start: int,
-        end: int,
-        *,
-        sparse: bool = True,
-        progress: object = None,
-        tuning: object = None,
-    ) -> ExportResult:
+    async def export_range(self, sink: ExportWriter, start: int, end: int, ctx: ExportContext, /) -> ExportResult:
         await sink.write_at(0, b"x")
         return ExportResult(bytes_written=1, logical_size=1, holes=0, zeros=0)
 
 
 @faithful_to(ContentSource)
-class _ProgressingContentSource:
+class _ProgressingContentSource(ReadsThroughRead):
     """Reports two progress ticks 0.25 s apart on ``clock`` (the test hands
     it to the meter as its ``now``): enough elapsed time for a non-zero
     rate, and 2% done clears ``ProgressMeter``'s 1% ETA warm-up fraction, so
@@ -286,20 +283,10 @@ class _ProgressingContentSource:
     async def planned_bytes(self, start: int, end: int) -> int:
         return end - start
 
-    async def export_range(
-        self,
-        sink: ExportWriter,
-        start: int,
-        end: int,
-        *,
-        sparse: bool = True,
-        progress: object = None,
-        tuning: object = None,
-    ) -> ExportResult:
-        assert progress is not None
-        await progress(0)  # type: ignore[operator]
+    async def export_range(self, sink: ExportWriter, start: int, end: int, ctx: ExportContext, /) -> ExportResult:
+        await ctx.wrote(0)
         self.clock += 0.25
-        await progress(20)  # type: ignore[operator]
+        await ctx.wrote(20)
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(self.seen.wait(), timeout=30.0)
         await sink.write_at(0, b"x" * 20)
@@ -307,7 +294,7 @@ class _ProgressingContentSource:
 
 
 @faithful_to(ContentSource)
-class _ErroringContentSource:
+class _ErroringContentSource(ReadsThroughRead):
     """A ``ContentSource`` whose export raises ``ApmRepoError``."""
 
     size = 1000
@@ -321,23 +308,14 @@ class _ErroringContentSource:
     async def planned_bytes(self, start: int, end: int) -> int:
         return end - start
 
-    async def export_range(
-        self,
-        sink: ExportWriter,
-        start: int,
-        end: int,
-        *,
-        sparse: bool = True,
-        progress: object = None,
-        tuning: object = None,
-    ) -> ExportResult:
-        raise ApmRepoError("simulated export failure")
+    async def export_range(self, sink: ExportWriter, start: int, end: int, ctx: ExportContext, /) -> ExportResult:
+        raise StorageBackendError("simulated export failure")
 
 
 @faithful_to(ContentSource)
-class _UnexpectedlyFailingContentSource:
+class _UnexpectedlyFailingContentSource(ReadsThroughRead):
     """A ``ContentSource`` whose export raises a non-``ApmRepoError``, as a
-    leaked third-party (e.g. ``dissect.*``) failure would."""
+    leaked third-party (e.g. ``botocore``) failure would."""
 
     size = 1000
 
@@ -350,16 +328,7 @@ class _UnexpectedlyFailingContentSource:
     async def planned_bytes(self, start: int, end: int) -> int:
         return end - start
 
-    async def export_range(
-        self,
-        sink: ExportWriter,
-        start: int,
-        end: int,
-        *,
-        sparse: bool = True,
-        progress: object = None,
-        tuning: object = None,
-    ) -> ExportResult:
+    async def export_range(self, sink: ExportWriter, start: int, end: int, ctx: ExportContext, /) -> ExportResult:
         raise RuntimeError("simulated unexpected dependency failure")
 
 
@@ -371,7 +340,11 @@ def test_export_screen_renders_rate_and_eta_once_progress_ticks_arrive(
 
     async def scenario() -> str:
         unit = RestorableUnit(
-            ref=NodeRef("repo", ("item",)), name="item.bin", is_leaf=True, size=content.size, content=content
+            ref=browse_ref("repo", "item"),
+            name="item.bin",
+            is_leaf=True,
+            size=content.size,
+            content=content,
         )
         async with open_export_screen(unit) as (app, pilot, export_screen):
             dst = tmp_path / "export_target.bin"
@@ -406,7 +379,11 @@ def test_export_screen_export_failure_shows_the_error_and_resets_the_button(
     async def scenario() -> tuple[str, str]:
         content = _ErroringContentSource()
         unit = RestorableUnit(
-            ref=NodeRef("repo", ("item",)), name="item.bin", is_leaf=True, size=content.size, content=content
+            ref=browse_ref("repo", "item"),
+            name="item.bin",
+            is_leaf=True,
+            size=content.size,
+            content=content,
         )
         async with open_export_screen(unit) as (_app, pilot, export_screen):
             dst = tmp_path / "export_target.bin"
@@ -439,7 +416,11 @@ def test_export_screen_unexpected_non_apm_repo_error_shows_a_clean_error_too(
     async def scenario() -> tuple[str, str]:
         content = _UnexpectedlyFailingContentSource()
         unit = RestorableUnit(
-            ref=NodeRef("repo", ("item",)), name="item.bin", is_leaf=True, size=content.size, content=content
+            ref=browse_ref("repo", "item"),
+            name="item.bin",
+            is_leaf=True,
+            size=content.size,
+            content=content,
         )
         async with open_export_screen(unit) as (_app, pilot, export_screen):
             dst = tmp_path / "export_target.bin"
@@ -472,7 +453,11 @@ def test_export_screen_calling_start_twice_only_creates_one_job(
     async def scenario() -> int:
         content = BlockingContentSource()
         unit = RestorableUnit(
-            ref=NodeRef("repo", ("item",)), name="item.bin", is_leaf=True, size=content.size, content=content
+            ref=browse_ref("repo", "item"),
+            name="item.bin",
+            is_leaf=True,
+            size=content.size,
+            content=content,
         )
         async with open_export_screen(unit) as (app, pilot, export_screen):
             export_screen.query_one("#export-dst", Input).value = str(tmp_path / "out.bin")
@@ -500,7 +485,11 @@ def test_export_screen_empty_destination_warns_and_does_not_start(
     async def scenario() -> tuple[list[str], bool]:
         content = _InstantContentSource()
         unit = RestorableUnit(
-            ref=NodeRef("repo", ("item",)), name="item.bin", is_leaf=True, size=content.size, content=content
+            ref=browse_ref("repo", "item"),
+            name="item.bin",
+            is_leaf=True,
+            size=content.size,
+            content=content,
         )
         async with open_export_screen(unit) as (app, pilot, export_screen):
             warnings: list[str] = []
@@ -521,7 +510,11 @@ def test_export_screen_background_action(
     async def scenario() -> tuple[list[str], list[str], bool]:
         content = BlockingContentSource()
         unit = RestorableUnit(
-            ref=NodeRef("repo", ("item",)), name="item.bin", is_leaf=True, size=content.size, content=content
+            ref=browse_ref("repo", "item"),
+            name="item.bin",
+            is_leaf=True,
+            size=content.size,
+            content=content,
         )
         async with open_export_screen(unit) as (app, pilot, export_screen):
             warnings: list[str] = []
@@ -558,7 +551,11 @@ def test_export_screen_escape_pops_when_idle_and_cancels_when_running(
     async def scenario() -> tuple[bool, bool, bool]:
         content = BlockingContentSource()
         unit = RestorableUnit(
-            ref=NodeRef("repo", ("item",)), name="item.bin", is_leaf=True, size=content.size, content=content
+            ref=browse_ref("repo", "item"),
+            name="item.bin",
+            is_leaf=True,
+            size=content.size,
+            content=content,
         )
         async with open_export_screen(unit) as (app, pilot, export_screen):
             # Idle: Esc pops the screen.
@@ -567,7 +564,7 @@ def test_export_screen_escape_pops_when_idle_and_cancels_when_running(
             popped_while_idle = "ExportScreen" not in [type(s).__name__ for s in app.screen_stack]
 
             # Running: Esc cancels instead of popping.
-            app.push_screen(ExportScreen(unit))
+            app.push_screen(ExportScreen(export_target(app.resources, unit)))
             await wait_until(
                 pilot,
                 lambda: isinstance(app.screen, ExportScreen) and app.screen.is_mounted,
@@ -614,18 +611,26 @@ def test_export_screen_cancelling_a_queued_export_shows_cancelled_not_cancelling
     async def scenario() -> str:
         content_a = BlockingContentSource()
         unit_a = RestorableUnit(
-            ref=NodeRef("repo", ("a",)), name="a.bin", is_leaf=True, size=content_a.size, content=content_a
+            ref=browse_ref("repo", "a"),
+            name="a.bin",
+            is_leaf=True,
+            size=content_a.size,
+            content=content_a,
         )
         content_b = _InstantContentSource()
         unit_b = RestorableUnit(
-            ref=NodeRef("repo", ("b",)), name="b.bin", is_leaf=True, size=content_b.size, content=content_b
+            ref=browse_ref("repo", "b"),
+            name="b.bin",
+            is_leaf=True,
+            size=content_b.size,
+            content=content_b,
         )
         async with open_export_screen(unit_a) as (app, pilot, export_screen_a):
             export_screen_a.query_one("#export-dst", Input).value = str(tmp_path / "a_out.bin")
             export_screen_a.query_one("#export-start", Button).press()
             await wait_until(pilot, lambda: content_a.started, timeout=SDK_TIMEOUT)
 
-            app.push_screen(ExportScreen(unit_b))
+            app.push_screen(ExportScreen(export_target(app.resources, unit_b)))
             await wait_until(
                 pilot,
                 lambda: isinstance(app.screen, ExportScreen) and app.screen.is_mounted,
@@ -674,7 +679,7 @@ def test_export_screen_clears_stale_rate_text_when_the_next_job_is_queued(
 
     async def scenario() -> str:
         unit = RestorableUnit(
-            ref=NodeRef("repo", ("item",)),
+            ref=browse_ref("repo", "item"),
             name="item.bin",
             is_leaf=True,
             size=100,
@@ -701,7 +706,7 @@ def test_export_screen_status_text_flips_from_queued_to_exporting_on_promotion(
 
     async def scenario() -> tuple[str, str]:
         unit = RestorableUnit(
-            ref=NodeRef("repo", ("item",)),
+            ref=browse_ref("repo", "item"),
             name="item.bin",
             is_leaf=True,
             size=100,
@@ -735,7 +740,7 @@ def test_export_screen_progress_bar_treats_a_genuinely_zero_total_as_complete(
 
     async def scenario() -> tuple[float | None, float | None]:
         unit = RestorableUnit(
-            ref=NodeRef("repo", ("item",)),
+            ref=browse_ref("repo", "item"),
             name="empty.bin",
             is_leaf=True,
             size=0,
@@ -763,7 +768,11 @@ def test_export_screen_common_bindings_are_reachable_while_running(
     async def scenario() -> tuple[bool, str]:
         content = BlockingContentSource()
         unit = RestorableUnit(
-            ref=NodeRef("repo", ("item",)), name="item.bin", is_leaf=True, size=content.size, content=content
+            ref=browse_ref("repo", "item"),
+            name="item.bin",
+            is_leaf=True,
+            size=content.size,
+            content=content,
         )
         async with open_export_screen(unit) as (app, pilot, export_screen):
             export_screen.query_one("#export-dst", Input).value = str(tmp_path / "out.bin")
@@ -800,18 +809,26 @@ def test_export_screen_background_action_wording_for_a_queued_job(
     async def scenario() -> str:
         content_a = BlockingContentSource()
         unit_a = RestorableUnit(
-            ref=NodeRef("repo", ("a",)), name="a.bin", is_leaf=True, size=content_a.size, content=content_a
+            ref=browse_ref("repo", "a"),
+            name="a.bin",
+            is_leaf=True,
+            size=content_a.size,
+            content=content_a,
         )
         content_b = _InstantContentSource()
         unit_b = RestorableUnit(
-            ref=NodeRef("repo", ("b",)), name="b.bin", is_leaf=True, size=content_b.size, content=content_b
+            ref=browse_ref("repo", "b"),
+            name="b.bin",
+            is_leaf=True,
+            size=content_b.size,
+            content=content_b,
         )
         async with open_export_screen(unit_a) as (app, pilot, export_screen_a):
             export_screen_a.query_one("#export-dst", Input).value = str(tmp_path / "a_out.bin")
             export_screen_a.query_one("#export-start", Button).press()
             await wait_until(pilot, lambda: content_a.started, timeout=SDK_TIMEOUT)
 
-            app.push_screen(ExportScreen(unit_b))
+            app.push_screen(ExportScreen(export_target(app.resources, unit_b)))
             await wait_until(
                 pilot,
                 lambda: isinstance(app.screen, ExportScreen) and app.screen.is_mounted,
@@ -859,9 +876,13 @@ async def _queue_b_behind_a_running_export(
     await wait_until(pilot, lambda: content_a.started, timeout=SDK_TIMEOUT)
     content_b = _InstantContentSource()
     unit_b = RestorableUnit(
-        ref=NodeRef("repo", ("b",)), name="b.bin", is_leaf=True, size=content_b.size, content=content_b
+        ref=browse_ref("repo", "b"),
+        name="b.bin",
+        is_leaf=True,
+        size=content_b.size,
+        content=content_b,
     )
-    app.push_screen(ExportScreen(unit_b))
+    app.push_screen(ExportScreen(export_target(app.resources, unit_b)))
     await wait_until(
         pilot,
         lambda: isinstance(app.screen, ExportScreen) and app.screen.is_mounted and app.screen is not export_screen_a,
@@ -878,7 +899,7 @@ async def _queue_b_behind_a_running_export(
 
 
 def _unit_of(content: BlockingContentSource) -> RestorableUnit:
-    return RestorableUnit(ref=NodeRef("repo", ("a",)), name="a.bin", is_leaf=True, size=content.size, content=content)
+    return RestorableUnit(ref=browse_ref("repo", "a"), name="a.bin", is_leaf=True, size=content.size, content=content)
 
 
 def test_a_job_update_while_a_backgrounded_export_screen_is_being_removed_does_not_render_into_it(
@@ -913,7 +934,7 @@ def test_export_screen_does_not_rewrite_status_text_on_repeated_running_renders(
 
     async def scenario() -> list[object]:
         unit = RestorableUnit(
-            ref=NodeRef("repo", ("item",)),
+            ref=browse_ref("repo", "item"),
             name="item.bin",
             is_leaf=True,
             size=100,

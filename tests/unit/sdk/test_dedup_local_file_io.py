@@ -15,6 +15,7 @@ from synology_apm_repo.sdk.dedup.local_file_io import (
     ZERO_FILL_BLOCK,
     create_presized,
     preallocate,
+    rename_noreplace,
     write_zeros_at,
     zero_range,
 )
@@ -407,3 +408,93 @@ class TestZeroRange:
         monkeypatch.setattr(local_file_io, "write_zeros_at", write)
         zero_range(0, 0, 4096)
         assert calls == [("punch", 0, 4096)]
+
+
+class TestExclusiveCreate:
+    def test_a_new_file_is_made(self, tmp_path: Path) -> None:
+        create_presized(tmp_path / "out.bin", 8, sparse=True, exclusive=True)
+        assert (tmp_path / "out.bin").read_bytes() == bytes(8)
+
+    def test_a_file_there_is_refused_and_left_alone(self, tmp_path: Path) -> None:
+        (tmp_path / "out.bin").write_bytes(b"theirs")
+        opened: list[bool] = []
+
+        with pytest.raises(FileExistsError):
+            create_presized(tmp_path / "out.bin", 8, sparse=True, exclusive=True, on_open=lambda: opened.append(True))
+
+        assert ((tmp_path / "out.bin").read_bytes(), opened) == (b"theirs", [])
+
+
+def _without_system_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``rename_noreplace`` by its hard-link fallback, as on a file system without the
+    system's own call (Windows has only the system call)."""
+    if sys.platform == "win32":
+        pytest.skip("Windows renames without replacing in its one system call")
+    monkeypatch.setattr(local_file_io, "_system_rename_noreplace", lambda _src, _dst: False)
+
+
+@pytest.fixture(params=["system", "link"])
+def rename_way(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> str:
+    if request.param == "link":
+        _without_system_call(monkeypatch)
+    return str(request.param)
+
+
+class TestRenameNoreplace:
+    def test_a_new_name_is_taken(self, tmp_path: Path, rename_way: str) -> None:
+        (tmp_path / "a").write_bytes(b"one")
+
+        rename_noreplace(tmp_path / "a", tmp_path / "c")
+
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["c"]
+        assert (tmp_path / "c").read_bytes() == b"one"
+
+    def test_an_existing_name_is_refused_and_both_files_kept(self, tmp_path: Path, rename_way: str) -> None:
+        (tmp_path / "a").write_bytes(b"one")
+        (tmp_path / "b").write_bytes(b"two")
+
+        with pytest.raises(FileExistsError):
+            rename_noreplace(tmp_path / "a", tmp_path / "b")
+
+        assert ((tmp_path / "a").read_bytes(), (tmp_path / "b").read_bytes()) == (b"one", b"two")
+
+    def test_a_missing_source_fails_with_its_own_error(self, tmp_path: Path, rename_way: str) -> None:
+        with pytest.raises(FileNotFoundError):
+            rename_noreplace(tmp_path / "missing", tmp_path / "b")
+
+    def test_without_hard_links_the_name_is_checked_then_renamed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _without_system_call(monkeypatch)
+
+        def no_links(_src: object, _dst: object) -> None:
+            raise OSError(errno.EPERM, "no hard links here")
+
+        monkeypatch.setattr(os, "link", no_links)
+        (tmp_path / "a").write_bytes(b"one")
+        (tmp_path / "b").write_bytes(b"two")
+
+        with pytest.raises(FileExistsError):
+            rename_noreplace(tmp_path / "a", tmp_path / "b")
+        rename_noreplace(tmp_path / "a", tmp_path / "c")
+
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["b", "c"]
+
+    def test_a_link_left_under_two_names_is_undone(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        _without_system_call(monkeypatch)
+        real_unlink = os.unlink
+        calls: list[str] = []
+
+        def failing_first_unlink(path: object) -> None:
+            calls.append(str(path))
+            if len(calls) == 1:
+                raise PermissionError(errno.EACCES, "cannot remove the source")
+            real_unlink(path)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(os, "unlink", failing_first_unlink)
+        (tmp_path / "a").write_bytes(b"one")
+
+        with pytest.raises(PermissionError):
+            rename_noreplace(tmp_path / "a", tmp_path / "c")
+
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["a"]

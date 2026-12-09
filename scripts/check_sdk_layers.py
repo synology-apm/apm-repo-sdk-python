@@ -10,7 +10,8 @@ dependency between two layers. Rules:
   ``diagnostics.py`` and ``export.py`` are ``api``'s siblings and rank with
   it).
 * **Leaves.** The ``LEAVES`` packages import nothing outside the leaves, so
-  every layer can depend on them.
+  every layer can depend on them; a module ``_MODULE_RANK`` lists ranks with
+  its layer instead.
 * **Side module.** ``profiles`` (the stores it builds) imports only the
   leaves and ``storage``.
 * **Every top-level module is classified** as one of the above, so a new one
@@ -43,11 +44,16 @@ LAYER_ORDER = ("format", "storage", "dedup", "catalog", "units", "api", "diagnos
 #: Modules that rank with another layer rather than forming their own.
 _SAME_RANK_AS = {"diagnostics": "api", "export": "api"}
 
+#: Modules of a leaf package that rank with a layer instead, as they read its types: the
+#: wording of the Unit layer's variants.
+_MODULE_RANK: dict[tuple[str, ...], str] = {("presentation", "wording"): "units"}
+
 #: Cross-cutting packages that import no layered package at all.
 LEAVES = (
     "_util",
     "errors",
     "identifiers",
+    "names",
     "findings",
     "asynccache",
     "cachemanager",
@@ -227,7 +233,7 @@ def find_violations(root: Path | None = None) -> list[str]:
         parts = _module_parts(path, root)
         if not parts:
             continue
-        top = parts[0]
+        top = _MODULE_RANK.get(tuple(parts), parts[0])
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         relative = path.relative_to(root).as_posix()
         if top not in LEAVES and top not in _SIDE_PACKAGES and _rank(top) is None:
@@ -236,7 +242,7 @@ def find_violations(root: Path | None = None) -> list[str]:
         for lineno, target in _imported_modules(tree, parts, is_package=path.name == "__init__.py"):
             if not target:
                 continue
-            target_top = target[0]
+            target_top = _MODULE_RANK.get(tuple(target[:2]), target[0])
             dotted = ".".join(target)
             if top in LEAVES:
                 if target_top not in LEAVES:

@@ -27,6 +27,7 @@ from support.repo_builders import (
     write_vault_encryption_key_db,
 )
 from support.store_fakes import WrappingStore
+from synology_apm_repo.sdk import Admit
 from synology_apm_repo.sdk.asynccache import AsyncKeyedCache
 from synology_apm_repo.sdk.cachemanager import DEFAULT_LIMITS, CacheLimits
 from synology_apm_repo.sdk.dedup.composition_reader import CompositionRecord
@@ -35,11 +36,18 @@ from synology_apm_repo.sdk.dedup.keys import KeyMaterial
 from synology_apm_repo.sdk.dedup.pool import FULL_VERIFY
 from synology_apm_repo.sdk.dedup.pool_descriptor import PoolDescriptor, build_worker_pool, close_worker_store
 from synology_apm_repo.sdk.dedup.repository import DB_SOURCE_NAMES, DedupRepo
-from synology_apm_repo.sdk.errors import DataCorruptError, KeyMismatchError, KeyRequiredError, NotFoundError
+from synology_apm_repo.sdk.errors import (
+    DataCorruptError,
+    DataMissingError,
+    KeyMismatchError,
+    KeyRequiredError,
+    NotFoundError,
+)
 from synology_apm_repo.sdk.format.composition import RecordHead
-from synology_apm_repo.sdk.identifiers import CompOffset, SessionId, StreamId
+from synology_apm_repo.sdk.identifiers import BucketId, CompOffset, SessionId, StreamId
 from synology_apm_repo.sdk.storage.base import Entry, ObjectStore
 from synology_apm_repo.sdk.storage.dircache import DirCache
+from synology_apm_repo.sdk.storage.generations import Generations
 from synology_apm_repo.sdk.storage.layout import RepoKind, RepoLayout
 from synology_apm_repo.sdk.storage.local import LocalFsStore
 from synology_apm_repo.sdk.storage.sqlite_source import SqliteSource
@@ -228,7 +236,7 @@ class TestDb:
         store = LocalFsStore(tmp_path)
         async with await DedupRepo.open(store, vault_layout) as repo:
             # db/ is listed (and kept: a snapshot), then the file goes.
-            await repo._fixed_dir_cache.entry_sizes("db")
+            await repo._generations.dir_cache.entry_sizes("db")
             (tmp_path / "db" / "file_map").unlink()
             with pytest.raises(DataCorruptError, match="no such file") as raised:
                 await repo.db("file_map")
@@ -316,11 +324,11 @@ class TestLocateFile:
             assert loc.comp_offset == _HEAD_OFF
             assert loc.file_size == 4096
 
-    async def test_missing_path_raises_not_found(self, tmp_path: Path, vault_layout: RepoLayout) -> None:
+    async def test_missing_path_is_missing_data(self, tmp_path: Path, vault_layout: RepoLayout) -> None:
         _build_full_repo(tmp_path)
         store = LocalFsStore(tmp_path)
         async with await DedupRepo.open(store, vault_layout) as repo:
-            with pytest.raises(NotFoundError, match="no file_map entry for path"):
+            with pytest.raises(DataMissingError, match="no file_map entry for path"):
                 await repo.locate_file("no/such/path")
 
     async def test_deleted_renamed_path_still_resolves_via_its_own_triple(
@@ -418,7 +426,7 @@ class TestLocateFile:
             assert loc.file_size is None
 
     @pytest.mark.parametrize("status", [0, 1, 3])
-    async def test_not_yet_or_no_longer_complete_status_raises_not_found(
+    async def test_not_yet_or_no_longer_complete_status_is_missing_data(
         self, tmp_path: Path, vault_layout: RepoLayout, status: int
     ) -> None:
         # Initialized (0) / Written (1) / Compacted (3): neither known-bad
@@ -428,7 +436,7 @@ class TestLocateFile:
         write_file_map(tmp_path / "db" / "file_map", [(_PATH, _STREAM_ID, _SESSION_ID, _HEAD_OFF, 1, status)])
         store = LocalFsStore(tmp_path)
         async with await DedupRepo.open(store, vault_layout) as repo:
-            with pytest.raises(NotFoundError, match=r"file_map row for path .* not Complete"):
+            with pytest.raises(DataMissingError, match=r"file_map row for path .* not Complete"):
                 await repo.locate_file(_PATH)
 
     @pytest.mark.parametrize("status", [4, 5])
@@ -503,18 +511,16 @@ class TestOpenFileAndComposition:
         async with await DedupRepo.open(store, vault_layout) as repo:
             first = repo.open_composition(_STREAM_ID, _SESSION_ID, _HEAD_OFF, size=4096)
             second = repo.open_composition(_STREAM_ID, _SESSION_ID, _HEAD_OFF, size=4096)
-            assert await first.cached_record() is await second.cached_record()
+            assert await first.record() is await second.record()
 
-    async def test_composition_records_limit_propagates_from_open(
-        self, tmp_path: Path, vault_layout: RepoLayout
-    ) -> None:
+    async def test_composition_limits_propagate_from_open(self, tmp_path: Path, vault_layout: RepoLayout) -> None:
         _write_repo_info(tmp_path / "repo_info")
         write_vault_encryption_key_db(tmp_path / "db" / "vault_encryption_key", [("NoEncryption", "")])
         store = LocalFsStore(tmp_path)
-        async with await DedupRepo.open(
-            store, vault_layout, limits=dataclasses.replace(DEFAULT_LIMITS, composition_records=5)
-        ) as repo:
-            assert repo._composition_records.maxsize == 5
+        limits = dataclasses.replace(DEFAULT_LIMITS, composition_records=5, composition_page_bytes=7 * 40 * 1024 + 1)
+        async with await DedupRepo.open(store, vault_layout, limits=limits) as repo:
+            root = repo.composition_reader(_STREAM_ID, _SESSION_ID).root
+            assert (root.records.maxsize, root.pages.maxsize) == (5, 7)
 
 
 class TestCloseAndContextManager:
@@ -537,10 +543,11 @@ class TestCloseAndContextManager:
         _build_full_repo(tmp_path)
         store = LocalFsStore(tmp_path)
         repo = await DedupRepo.open(store, vault_layout)
-        await repo.open_composition(_STREAM_ID, _SESSION_ID, _HEAD_OFF, size=4096).cached_record()
-        assert len(repo._composition_records) > 0
+        await repo.open_composition(_STREAM_ID, _SESSION_ID, _HEAD_OFF, size=4096).record()
+        root = repo.composition_reader(_STREAM_ID, _SESSION_ID).root
+        assert len(root.records) > 0
         await repo.close()
-        assert repo._composition_records == {}
+        assert root.records == {}
 
     async def test_close_waits_for_a_composition_record_fetch_still_in_flight(
         self, tmp_path: Path, vault_layout: RepoLayout, monkeypatch: pytest.MonkeyPatch
@@ -563,17 +570,17 @@ class TestCloseAndContextManager:
 
         monkeypatch.setattr(dedup_file._comp_reader, "_build_record", _slow_build)
 
-        cache = repo._composition_records
+        cache = repo.composition_reader(_STREAM_ID, _SESSION_ID).root.records
         real_quiesce = cache.quiesce
         quiescing = asyncio.Event()
 
-        async def _signalling_quiesce() -> list[Exception]:
+        async def _signalling_quiesce() -> None:
             quiescing.set()
-            return await real_quiesce()
+            await real_quiesce()
 
         monkeypatch.setattr(cache, "quiesce", _signalling_quiesce)
 
-        resolve_task = asyncio.create_task(dedup_file.cached_record())
+        resolve_task = asyncio.create_task(dedup_file.record())
         await started.wait()  # the fetch is in flight (owner determined), not yet settled
 
         close_task = asyncio.create_task(repo.close())
@@ -584,7 +591,7 @@ class TestCloseAndContextManager:
         await resolve_task
         await close_task
 
-        assert repo._composition_records == {}
+        assert cache == {}
 
     async def test_a_db_call_still_in_flight_when_close_runs_still_gets_closed(
         self, tmp_path: Path, vault_layout: RepoLayout, monkeypatch: pytest.MonkeyPatch
@@ -601,7 +608,7 @@ class TestCloseAndContextManager:
         real_settle_all = repo._db_sources.settle_all
         settling = asyncio.Event()
 
-        async def _signalling_settle_all() -> tuple[dict[str, SqliteSource], list[Exception]]:
+        async def _signalling_settle_all() -> dict[str, SqliteSource]:
             settling.set()
             return await real_settle_all()
 
@@ -730,9 +737,9 @@ class _SpyStore(WrappingStore):
         super().__init__(backing)
         self.touched_paths: list[str] = []
 
-    async def read(self, path: str, offset: int = 0, length: int | None = None) -> bytes:
+    async def read(self, path: str, offset: int = 0, length: int | None = None, *, admit: Admit = Admit.CACHE) -> bytes:
         self.touched_paths.append(path)
-        return await self._backing.read(path, offset, length)
+        return await self._backing.read(path, offset, length, admit=admit)
 
     async def size(self, path: str) -> int:
         self.touched_paths.append(path)
@@ -775,7 +782,17 @@ class TestCacheRegistry:
         miss it."""
         _build_full_repo(tmp_path)
         async with await DedupRepo.open(LocalFsStore(tmp_path), vault_layout) as repo:
-            repo_caches = {name for name, value in vars(repo).items() if isinstance(value, AsyncKeyedCache | DirCache)}
+            repo_caches = {
+                name
+                for name, value in vars(repo).items()
+                if isinstance(value, AsyncKeyedCache | DirCache | Generations)
+            }
+            composition = repo.composition_reader(_STREAM_ID, _SESSION_ID).root
+            composition_caches = {
+                field.name
+                for field in dataclasses.fields(composition)
+                if isinstance(getattr(composition, field.name), AsyncKeyedCache)
+            }
             pool_caches = {
                 name
                 for name, value in vars(repo._pool).items()
@@ -784,10 +801,10 @@ class TestCacheRegistry:
             assert repo_caches == {
                 "_db_sources",
                 "_file_meta_table_cache",
-                "_composition_records",
                 "_dir_cache",
-                "_fixed_dir_cache",
+                "_generations",
             }
+            assert composition_caches == {"records", "pages"}
             assert pool_caches == {"_buckets", "_chunks", "_fingerprints"}
             assert repo.caches.names() == [
                 "dir_scan",
@@ -796,6 +813,7 @@ class TestCacheRegistry:
                 "db_sources",
                 "file_meta_table",
                 "composition_records",
+                "composition_pages",
             ]
             assert set(repo.caches.stats()) == {
                 "dir_scan",
@@ -806,6 +824,7 @@ class TestCacheRegistry:
                 "db_sources",
                 "file_meta_table",
                 "composition_records",
+                "composition_pages",
             }
 
     async def test_every_registered_cache_is_bounded_or_says_what_bounds_it(
@@ -871,7 +890,7 @@ class TestCacheRegistry:
 
             assert first._closed is True
             assert len(repo._db_sources) == 0
-            assert len(repo._composition_records) == 0
+            assert len(repo.composition_reader(_STREAM_ID, _SESSION_ID).root.records) == 0
             assert await (await repo.open_file(_PATH)).read(0, 4096) == _PLAINTEXT  # reopened on demand
             assert repo._db_sources["file_map"] is not first
 
@@ -921,16 +940,14 @@ class TestCacheRegistry:
             assert len(repo._file_meta_table_cache) == 0
             assert await (await repo.open_file(_PATH)).read(0, 4096) == _PLAINTEXT  # no closed-connection Table
 
-    async def test_invalidating_the_pool_bumps_its_release_epoch(
-        self, tmp_path: Path, vault_layout: RepoLayout
-    ) -> None:
+    async def test_invalidating_the_pool_releases_its_chunks(self, tmp_path: Path, vault_layout: RepoLayout) -> None:
         _build_full_repo(tmp_path)
         async with await DedupRepo.open(LocalFsStore(tmp_path), vault_layout) as repo:
-            before = repo._pool.release_epoch
+            repo._pool._chunks.put((StreamId(0), BucketId(0), 0), b"x")
 
             await repo.caches.invalidate("pool")
 
-            assert repo._pool.release_epoch == before + 1
+            assert len(repo._pool._chunks) == 0
 
     async def test_db_rejects_a_name_outside_the_closed_key_set(self, tmp_path: Path, vault_layout: RepoLayout) -> None:
         _build_full_repo(tmp_path)

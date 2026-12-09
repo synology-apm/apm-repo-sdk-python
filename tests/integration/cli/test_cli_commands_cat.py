@@ -22,13 +22,13 @@ def _replay(patch_profile_store: Callable[..., None]) -> None:
 
 
 def test_reads_a_real_mbr_gpt_header_replayed() -> None:
-    result = invoke(["cat", _DISK_REF, "--offset", "0", "--length", "520", "--profile", "anything"])
+    result = invoke(["cat", _DISK_REF, "--offset", "0", "--length", "520", "--no-browse", "--profile", "anything"])
     data = result.stdout_bytes
     assert data[510:512] == bytes.fromhex("55aa")
     assert data[512:520] == b"EFI PART"
 
 
 def test_a_folder_ref_fails_cleanly_replayed() -> None:
-    result = invoke(["cat", f"{VAULT_PLAIN_VM_REF}/device:241", "--profile", "anything"], exit_code=None)
+    result = invoke(["cat", f"{VAULT_PLAIN_VM_REF}/device:241", "--no-browse", "--profile", "anything"], exit_code=None)
     assert result.exit_code != 0
     assert "folder" in result.output

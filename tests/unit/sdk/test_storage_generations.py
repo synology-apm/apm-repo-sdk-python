@@ -1,5 +1,5 @@
-"""Unit tests for ``synology_apm_repo.sdk.storage.generations`` over real
-files under ``tmp_path`` (the module is directory listing plus
+"""Unit tests for ``synology_apm_repo.sdk.storage.generations``'s
+``Generations`` over real files under ``tmp_path`` (directory listing plus
 generation-number arithmetic). ``tests/integration/sdk/test_storage_generations.py``
 is the real-data counterpart."""
 
@@ -10,11 +10,23 @@ from pathlib import Path
 import pytest
 
 from support.format_builders import repo_transaction_bytes
+from support.store_fakes import CountingStore
 from synology_apm_repo.sdk.errors import NotFoundError
-from synology_apm_repo.sdk.storage.base import Entry, list_names
+from synology_apm_repo.sdk.storage.base import Entry, ObjectStore
 from synology_apm_repo.sdk.storage.dircache import DirCache
-from synology_apm_repo.sdk.storage.generations import latest_transaction_id, resolve_generation
+from synology_apm_repo.sdk.storage.generations import Generations
+from synology_apm_repo.sdk.storage.layout import RepoKind, RepoLayout
 from synology_apm_repo.sdk.storage.local import LocalFsStore
+
+_OBJECT_STORE = RepoLayout(kind=RepoKind.OBJECT_STORE, repo_root="")
+
+
+def _generations(store: ObjectStore, layout: RepoLayout = _OBJECT_STORE) -> Generations:
+    return Generations(store, layout, DirCache(store))
+
+
+async def _resolve(root: Path, name: str) -> str:
+    return await _generations(LocalFsStore(root)).resolve("db", name)
 
 
 def _write_transactions(root: Path, filename_to_txn_id: dict[int, int]) -> None:
@@ -29,35 +41,32 @@ class TestLatestTransactionId:
         # A file's embedded transaction_id runs ahead of its filename's number.
         _write_transactions(tmp_path, {73: 75, 96: 98, 98: 100})
         store = LocalFsStore(tmp_path)
-        assert await latest_transaction_id(store, "repo_transactions") == 100
+        assert await _generations(store).latest_transaction_id() == 100
 
     async def test_picks_the_largest_filename_not_the_largest_embedded_id(self, tmp_path: Path) -> None:
         # The latest file (by filename) holds the latest committed transaction,
         # whatever ids the other files embed.
         _write_transactions(tmp_path, {5: 999, 10: 50})
         store = LocalFsStore(tmp_path)
-        assert await latest_transaction_id(store, "repo_transactions") == 50
+        assert await _generations(store).latest_transaction_id() == 50
 
     async def test_no_transaction_files_raises_not_found(self, tmp_path: Path) -> None:
         (tmp_path / "repo_transactions").mkdir()
         store = LocalFsStore(tmp_path)
         with pytest.raises(NotFoundError, match=r"no repo_transaction\.<N> files found"):
-            await latest_transaction_id(store, "repo_transactions")
+            await _generations(store).latest_transaction_id()
 
     async def test_missing_directory_raises_not_found(self, tmp_path: Path) -> None:
         store = LocalFsStore(tmp_path)
         with pytest.raises(NotFoundError, match="no such directory"):
-            await latest_transaction_id(store, "repo_transactions")
+            await _generations(store).latest_transaction_id()
 
 
 class TestResolveGenerationPrimaryTables:
     async def test_no_suffixed_variant_falls_back_to_bare_name(self, tmp_path: Path) -> None:
         (tmp_path / "db").mkdir()
         (tmp_path / "db" / "file_map").write_bytes(b"")
-        store = LocalFsStore(tmp_path)
-        path = await resolve_generation(
-            store, "db", "file_map", transactions_dir="repo_transactions", suppl_dir="suppl_transaction_ids"
-        )
+        path = await _resolve(tmp_path, "file_map")
         assert path == "db/file_map"
 
     async def test_picks_the_largest_generation_strictly_less_than_latest_txn(self, tmp_path: Path) -> None:
@@ -68,10 +77,7 @@ class TestResolveGenerationPrimaryTables:
             (db / f"file_map.{n}").write_bytes(b"")
         # A generation >= latest_txn (100) also present — must be excluded.
         (db / "file_map.100").write_bytes(b"")
-        store = LocalFsStore(tmp_path)
-        path = await resolve_generation(
-            store, "db", "file_map", transactions_dir="repo_transactions", suppl_dir="suppl_transaction_ids"
-        )
+        path = await _resolve(tmp_path, "file_map")
         assert path == "db/file_map.98"
 
     async def test_no_generation_committed_yet_raises_not_found(self, tmp_path: Path) -> None:
@@ -80,11 +86,8 @@ class TestResolveGenerationPrimaryTables:
         db.mkdir()
         (db / "file_map.10").write_bytes(b"")  # not strictly less than latest_txn=10
         (db / "file_map.15").write_bytes(b"")  # ahead of latest_txn entirely
-        store = LocalFsStore(tmp_path)
         with pytest.raises(NotFoundError, match="no 'file_map' generation is committed"):
-            await resolve_generation(
-                store, "db", "file_map", transactions_dir="repo_transactions", suppl_dir="suppl_transaction_ids"
-            )
+            await _resolve(tmp_path, "file_map")
 
 
 class TestResolveGenerationSupplementalTables:
@@ -97,14 +100,7 @@ class TestResolveGenerationSupplementalTables:
         suppl.mkdir()
         for n in range(11):
             (suppl / str(n)).write_bytes(b"")
-        store = LocalFsStore(tmp_path)
-        path = await resolve_generation(
-            store,
-            "db",
-            "connection_config",
-            transactions_dir="repo_transactions",
-            suppl_dir="suppl_transaction_ids",
-        )
+        path = await _resolve(tmp_path, "connection_config")
         assert path == "db/connection_config.10"
 
     async def test_a_name_with_non_ascii_digits_is_not_a_generation_or_marker(self, tmp_path: Path) -> None:
@@ -116,14 +112,7 @@ class TestResolveGenerationSupplementalTables:
         suppl.mkdir()
         for name in ("1", "\u00b2", "\u0669"):
             (suppl / name).write_bytes(b"")
-        store = LocalFsStore(tmp_path)
-        path = await resolve_generation(
-            store,
-            "db",
-            "connection_config",
-            transactions_dir="repo_transactions",
-            suppl_dir="suppl_transaction_ids",
-        )
+        path = await _resolve(tmp_path, "connection_config")
         assert path == "db/connection_config.1"
 
     async def test_unrelated_numbering_from_repo_transactions_is_ignored(self, tmp_path: Path) -> None:
@@ -137,15 +126,8 @@ class TestResolveGenerationSupplementalTables:
         suppl.mkdir()
         (suppl / "0").write_bytes(b"")
         (suppl / "3").write_bytes(b"")
-        store = LocalFsStore(tmp_path)
         # No repo_transactions/ directory exists at all — must not raise.
-        path = await resolve_generation(
-            store,
-            "db",
-            "connection_config",
-            transactions_dir="repo_transactions",
-            suppl_dir="suppl_transaction_ids",
-        )
+        path = await _resolve(tmp_path, "connection_config")
         assert path == "db/connection_config.3"
 
     async def test_generation_with_no_matching_marker_raises_not_found(self, tmp_path: Path) -> None:
@@ -155,15 +137,8 @@ class TestResolveGenerationSupplementalTables:
         suppl = tmp_path / "suppl_transaction_ids"
         suppl.mkdir()
         (suppl / "0").write_bytes(b"")  # 5 has no marker
-        store = LocalFsStore(tmp_path)
         with pytest.raises(NotFoundError, match="no 'connection_config' generation has a matching supplemental marker"):
-            await resolve_generation(
-                store,
-                "db",
-                "connection_config",
-                transactions_dir="repo_transactions",
-                suppl_dir="suppl_transaction_ids",
-            )
+            await _resolve(tmp_path, "connection_config")
 
 
 class TestPathJoining:
@@ -173,74 +148,23 @@ class TestPathJoining:
         # "/db/file_map", which LocalFsStore's escape guard rejects.
         (tmp_path / "db").mkdir()
         (tmp_path / "db" / "file_map").write_bytes(b"")
-        store = LocalFsStore(tmp_path)
-        path = await resolve_generation(
-            store, "db", "file_map", transactions_dir="repo_transactions", suppl_dir="suppl_transaction_ids"
-        )
+        path = await _resolve(tmp_path, "file_map")
         assert not path.startswith("/")
-        assert await store.exists(path)
+        assert await LocalFsStore(tmp_path).exists(path)
 
 
-class _ListingSpy:
-    """A ``listdir`` stand-in recording every directory it is asked for."""
-
-    def __init__(self, store: LocalFsStore) -> None:
-        self._store = store
-        self.calls: list[str] = []
-
-    async def __call__(self, path: str) -> list[str]:
-        self.calls.append(path)
-        return await list_names(self._store, path)
-
-
-class TestCustomListdir:
-    async def test_the_given_listdir_serves_every_directory_the_resolution_lists(self, tmp_path: Path) -> None:
+class TestOneSnapshot:
+    async def test_every_resolution_shares_one_transaction_read_and_one_listing_per_directory(
+        self, tmp_path: Path
+    ) -> None:
         _write_transactions(tmp_path, {1: 10})
         db = tmp_path / "db"
         db.mkdir()
-        (db / "file_map.3").write_bytes(b"")
-        (db / "workload_config.2").write_bytes(b"")
-        (tmp_path / "suppl_transaction_ids").mkdir()
-        (tmp_path / "suppl_transaction_ids" / "2").write_bytes(b"")
-        spy = _ListingSpy(LocalFsStore(tmp_path))
-        store = LocalFsStore(tmp_path)
-
-        primary = await resolve_generation(
-            store,
-            "db",
-            "file_map",
-            transactions_dir="repo_transactions",
-            suppl_dir="suppl_transaction_ids",
-            listdir=spy,
-        )
-        supplemental = await resolve_generation(
-            store,
-            "db",
-            "workload_config",
-            transactions_dir="repo_transactions",
-            suppl_dir="suppl_transaction_ids",
-            listdir=spy,
-        )
-
-        assert (primary, supplemental) == ("db/file_map.3", "db/workload_config.2")
-        assert spy.calls == ["db", "repo_transactions", "db", "suppl_transaction_ids"]
-
-    async def test_latest_transaction_id_lists_through_the_given_listdir(self, tmp_path: Path) -> None:
-        _write_transactions(tmp_path, {4: 7})
-        spy = _ListingSpy(LocalFsStore(tmp_path))
-
-        assert await latest_transaction_id(LocalFsStore(tmp_path), "repo_transactions", listdir=spy) == 7
-        assert spy.calls == ["repo_transactions"]
-
-    async def test_a_dircache_listdir_makes_repeated_resolutions_share_one_listing_each(self, tmp_path: Path) -> None:
-        _write_transactions(tmp_path, {1: 10})
-        db = tmp_path / "db"
-        db.mkdir()
-        for name in ("file_map.3", "copy_target_version.2", "workload_config.2"):
+        for name in ("file_map.3", "repo_info.4", "copy_target_version.2", "workload_config.2"):
             (db / name).write_bytes(b"")
         (tmp_path / "suppl_transaction_ids").mkdir()
         (tmp_path / "suppl_transaction_ids" / "2").write_bytes(b"")
-        store = LocalFsStore(tmp_path)
+        store = CountingStore(LocalFsStore(tmp_path))
         listed: list[str] = []
         real_listdir = LocalFsStore.listdir
 
@@ -248,17 +172,37 @@ class TestCustomListdir:
             listed.append(path)
             return await real_listdir(self, path)
 
+        generations = _generations(store)
         with pytest.MonkeyPatch.context() as mp:
             mp.setattr(LocalFsStore, "listdir", spying)
-            cache = DirCache(store)
-            for name in ("file_map", "copy_target_version", "workload_config"):
-                await resolve_generation(
-                    store,
-                    "db",
-                    name,
-                    transactions_dir="repo_transactions",
-                    suppl_dir="suppl_transaction_ids",
-                    listdir=cache.listdir,
-                )
+            paths = [
+                await generations.resolve("db", name)
+                for name in ("file_map", "repo_info", "copy_target_version", "workload_config")
+            ]
 
+        assert paths == ["db/file_map.3", "db/repo_info.4", "db/copy_target_version.2", "db/workload_config.2"]
+        assert store.read_count == 1
         assert sorted(listed) == ["db", "repo_transactions", "suppl_transaction_ids"]
+
+    async def test_a_commit_after_the_first_read_is_not_seen_until_invalidate(self, tmp_path: Path) -> None:
+        _write_transactions(tmp_path, {1: 10})
+        db = tmp_path / "db"
+        db.mkdir()
+        (db / "file_map.9").write_bytes(b"")
+        (db / "file_map.11").write_bytes(b"")
+        generations = _generations(LocalFsStore(tmp_path))
+        assert await generations.resolve("db", "file_map") == "db/file_map.9"
+
+        _write_transactions(tmp_path, {2: 12})
+        assert await generations.resolve("db", "file_map") == "db/file_map.9"
+        generations.invalidate()
+        assert await generations.resolve("db", "file_map") == "db/file_map.11"
+
+
+class TestVaultLayout:
+    async def test_a_vault_resolves_by_the_largest_sequence_suffix(self, tmp_path: Path) -> None:
+        # A vault has no transaction log: no repo_transactions/ exists here.
+        (tmp_path / "repo_info.1").write_bytes(b"")
+        (tmp_path / "repo_info.3").write_bytes(b"")
+        vault = RepoLayout(kind=RepoKind.VAULT, repo_root="")
+        assert await _generations(LocalFsStore(tmp_path), vault).resolve("", "repo_info") == "repo_info.3"

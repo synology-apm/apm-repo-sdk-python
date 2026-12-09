@@ -7,7 +7,7 @@ removes it again; no existing storage is changed.
 
 Flow:
 
-1. Resolve the ref and list its disks; detect the firmware from the first one.
+1. Resolve the ref and list its disks; read the guest OS and the firmware they boot under.
 2. Add a ``dir`` storage (named after ``--name-prefix``, content ``import``) on ``--node`` over a new directory
    below ``--staging-dir``.
 3. Upload each disk into it as ``<storage>:import/<name>.vmdk`` while the export runs.
@@ -71,11 +71,22 @@ from apm_restore_common import (
     warn,
 )
 from stream_vmdk import HttpUploadOutput, export_vmdk
-from synology_apm_repo.sdk import Session
+from synology_apm_repo.sdk import GuestOs, Session, Unused
+from synology_apm_repo.sdk.export import Holes
 
 _PORT = 8006
 _TASK_TIMEOUT_SECONDS = 600.0
 _SATA_PORTS = 6
+
+#: Proxmox VE's OS type of each guest system; another, or one not known, is ``other``.
+_OSTYPES = {GuestOs.WINDOWS: "win10", GuestOs.LINUX: "l26"}
+
+
+def ostype(args: argparse.Namespace, plan: RestorePlan) -> str:
+    """The new VM's OS type: ``--ostype``, or with ``auto`` the one of the guest system the disks hold."""
+    if args.ostype != "auto":
+        return str(args.ostype)
+    return _OSTYPES.get(plan.os, "other") if plan.os is not None else "other"
 
 
 def vm_config(args: argparse.Namespace, plan: RestorePlan, volumes: list[str], *, vmid: int) -> dict[str, Any]:
@@ -88,7 +99,7 @@ def vm_config(args: argparse.Namespace, plan: RestorePlan, volumes: list[str], *
         "cores": args.cpus,
         "memory": args.memory_gib * 1024,
         "cpu": args.cpu_type,
-        "ostype": args.ostype,
+        "ostype": ostype(args, plan),
         "machine": "q35",
         "boot": f"order={args.disk_bus}0",
     }
@@ -284,7 +295,14 @@ async def restore(args: argparse.Namespace, password: str) -> None:
     ref = parse_ref(args.ref)
     async with Session() as session:
         repo = await open_repository(session, ref, profile=args.profile, key=args.key)
-        plan = await plan_restore(repo, ref, firmware=args.firmware)
+        plan = await plan_restore(
+            repo,
+            ref,
+            firmware=args.firmware,
+            holes=Holes(args.holes),
+            unused=Unused(args.unused),
+            need_os=args.ostype == "auto",
+        )
         describe_plan(plan, requested_firmware=args.firmware)
         if args.dry_run:
             return
@@ -322,7 +340,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--vmid", type=int, help="id of the new VM (default: the cluster's next free id)")
     parser.add_argument("--bridge", help="give the VM a virtio NIC on this bridge")
-    parser.add_argument("--ostype", default="l26", help="Proxmox VE guest OS type (default: l26)")
+    parser.add_argument(
+        "--ostype",
+        default="auto",
+        help="Proxmox VE guest OS type; auto takes the guest system the disks hold: win10 for Windows, l26 for "
+        "Linux, other for another or one not known (default)",
+    )
     parser.add_argument("--cpu-type", default="x86-64-v2-AES", help="CPU type (default: x86-64-v2-AES)")
     parser.add_argument("--power-on", action="store_true", help="start the VM once restored")
     parser.add_argument(

@@ -117,6 +117,8 @@ def _args(**overrides: Any) -> argparse.Namespace:
         "insecure": True,
         "upload": "stream",
         "power_on": False,
+        "holes": "leave",
+        "unused": "omit",
     }
     return argparse.Namespace(**(values | overrides))
 

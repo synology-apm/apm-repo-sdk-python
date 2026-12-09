@@ -9,27 +9,16 @@ from typing import Any
 
 import pytest
 
-from synology_apm_repo.sdk import ApmRepoError, NodeRef, RestorableUnit, UnitKind
-from synology_apm_repo.sdk.units.content.saas_artifact import LazyArtifact
-
-
-async def _unread_content() -> bytes:
-    raise AssertionError("this test never reads a unit's content")
-
+from support.refs import browse_ref, human_ref, parse_ref
+from synology_apm_repo.sdk import Node, StorageBackendError, UnitKind
+from unit.examples.hypervisor_restore_fakes import FakeProvider
 
 _MIB = 1 << 20
 
 
 def _disk(ex: ModuleType, label: str) -> Any:
-    unit = RestorableUnit(
-        ref=NodeRef("repo", (label,)),
-        name=label,
-        is_leaf=True,
-        kind=UnitKind.DISK_IMAGE,
-        size=1,
-        content=LazyArtifact(_unread_content),
-    )
-    return ex.SourceDisk(label, unit, 1)
+    image = Node(ref=browse_ref("repo", label), name=label, is_leaf=True, kind=UnitKind.DISK_IMAGE, size=1)
+    return ex.SourceDisk(label, image, 1, FakeProvider({}))
 
 
 # -- parse_args ------------------------------------------------------------------
@@ -41,6 +30,7 @@ def test_parse_args_defaults(ex: ModuleType, tmp_path: Path) -> None:
     assert (args.segment_size_mib, args.buffered_segments, args.level) == (32, 2, 6)
     assert args.profile is None and args.key is None
     assert args.force is False and args.dry_run is False
+    assert args.unused == "omit"
 
 
 def test_parse_args_takes_the_overrides(ex: ModuleType, tmp_path: Path) -> None:
@@ -138,8 +128,8 @@ def test_several_disks_are_numbered_and_made_path_safe(ex: ModuleType) -> None:
 
 
 def test_a_bare_path_is_a_human_ref_with_no_segments(ex: ModuleType) -> None:
-    assert ex.parse_ref("/some/repo") == NodeRef.human("/some/repo")
-    assert ex.parse_ref("/some/repo#a/b") == NodeRef.parse("/some/repo#a/b")
+    assert ex.parse_ref("/some/repo") == human_ref("/some/repo")
+    assert ex.parse_ref("/some/repo#a/b") == parse_ref("/some/repo#a/b")
 
 
 # -- main ------------------------------------------------------------------------
@@ -149,7 +139,7 @@ def test_main_reports_an_sdk_error_without_a_traceback(
     ex: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     async def failing(args: Any) -> None:
-        raise ApmRepoError("the repository is unreadable")
+        raise StorageBackendError("the repository is unreadable")
 
     monkeypatch.setattr(ex, "run", failing)
 

@@ -1,6 +1,6 @@
 """SDK public-surface check: code outside the SDK imports it only through its
 public modules -- the top-level ``synology_apm_repo.sdk`` package plus
-``sdk.export``, ``sdk.presentation``, ``sdk.profiles`` and ``sdk.diagnostics`` (see
+``sdk.export``, ``sdk.presentation`` (and its ``wording``), ``sdk.profiles`` and ``sdk.diagnostics`` (see
 ``PUBLIC_MODULES``). Covers the CLI and Browser packages' production source
 and ``examples/``, the SDK's own reference consumers: what they need is what
 any other frontend needs, so it belongs in the public surface rather than in
@@ -57,6 +57,7 @@ PUBLIC_MODULES = frozenset(
         "synology_apm_repo.sdk.diagnostics",
         "synology_apm_repo.sdk.export",
         "synology_apm_repo.sdk.presentation",
+        "synology_apm_repo.sdk.presentation.wording",
         "synology_apm_repo.sdk.profiles",
     }
 )

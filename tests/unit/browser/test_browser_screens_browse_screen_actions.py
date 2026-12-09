@@ -145,7 +145,7 @@ async def test_action_show_diagnostics_pushes_the_diagnostics_screen(monkeypatch
 
     async with open_browse_screen() as (app, pilot, screen):
 
-        async def fake_verify(level: object, **kwargs: object) -> list[object]:
+        async def fake_verify(options: object = None, **kwargs: object) -> list[object]:
             return []
 
         repo = fake_repository()

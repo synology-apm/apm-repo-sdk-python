@@ -19,10 +19,12 @@ import pytest
 
 from support.fakes import faithful_to
 from support.model_factories import make_connection, make_version, make_workload
-from synology_apm_repo.sdk import api
+from support.refs import browse_ref, human_ref, parse_ref, version_ref
+from synology_apm_repo.sdk import Page, api
 from synology_apm_repo.sdk.api import catalog as api_catalog
 from synology_apm_repo.sdk.api import repository as api_repository
 from synology_apm_repo.sdk.api import session as api_session
+from synology_apm_repo.sdk.asynccache import Admit
 from synology_apm_repo.sdk.catalog.connection import Connection
 from synology_apm_repo.sdk.catalog.version import Version
 from synology_apm_repo.sdk.catalog.workload import Workload
@@ -30,6 +32,7 @@ from synology_apm_repo.sdk.dedup.keys import KeyMaterial, KeyVerification
 from synology_apm_repo.sdk.dedup.repository import DedupRepo
 from synology_apm_repo.sdk.errors import (
     ApmRepoError,
+    DataCorruptError,
     InvalidArgumentError,
     KeyMaterialError,
     NotFoundError,
@@ -44,15 +47,12 @@ from synology_apm_repo.sdk.identifiers import (
 )
 from synology_apm_repo.sdk.presentation.progress import Progress
 from synology_apm_repo.sdk.storage.layout import RepoKind, RepoLayout, RepositoryLayout, catalog_repo_layouts
-from synology_apm_repo.sdk.units.base import (
-    ClosableUnitProvider,
-    Node,
-    RestorableUnit,
-    SupportsDirectRefLookup,
-    UnitProvider,
-)
+from synology_apm_repo.sdk.units import version_views as version_views_module
+from synology_apm_repo.sdk.units.base import Node, RestorableUnit, SupportsDirectRefLookup
 from synology_apm_repo.sdk.units.content.saas_artifact import LazyArtifact
 from synology_apm_repo.sdk.units.node_ref import NodeRef, RefKind
+from synology_apm_repo.sdk.units.unit_provider import ClosableUnitProvider, UnitProvider
+from synology_apm_repo.sdk.units.views import BrowseView
 from unit.sdk.api_fakes import (
     VALID_B64_KEY,
     FakeDedupRepo,
@@ -69,7 +69,7 @@ from unit.sdk.api_fakes import (
 )
 
 
-async def _unread_content() -> bytes:
+async def _unread_content(_: Admit) -> bytes:
     raise AssertionError("this test never reads a unit's content")
 
 
@@ -112,7 +112,7 @@ async def test_session_discover_yields_a_vault_whose_catalog_fails_to_open(monke
     patch_layouts(monkeypatch, layouts)
 
     async def failing_open(store: object, layout: RepoLayout, keys: object, **kwargs: object) -> DedupRepo:
-        raise ApmRepoError("corrupt repo_info")
+        raise StorageBackendError("corrupt repo_info")
 
     patch_dedup_open(monkeypatch, failing_open)
 
@@ -153,7 +153,7 @@ async def test_session_discover_skips_a_layout_whose_key_probe_itself_fails(monk
 
     async def fake_probe_encrypted(store: object, layout: RepoLayout) -> bool | None:
         if layout.repo_root == "bad":
-            raise ApmRepoError("synthetic corrupt vault_encryption_key")
+            raise DataCorruptError("synthetic corrupt vault_encryption_key")
         return False
 
     monkeypatch.setattr(api_session, "_probe_encrypted", fake_probe_encrypted)
@@ -774,7 +774,7 @@ async def test_resolve_key_verification_delegates_to_keys_verify(monkeypatch: py
 
 
 @faithful_to(ClosableUnitProvider)
-class _FakeUnitProvider:
+class _FakeUnitProvider(ClosableUnitProvider):
     """A tiny fixed tree: root -> folder -> leaf, each node's
     ``extra_segments`` a growing prefix of its child's — the shape
     units/resolve.py's generic prefix-guided descent resolves."""
@@ -789,12 +789,12 @@ class _FakeUnitProvider:
     def root(self) -> Node:
         return self._root
 
-    async def children(self, node: Node, offset: int = 0, limit: int | None = None) -> list[Node]:
+    async def children(self, node: Node, offset: int = 0, limit: int | None = None) -> Page:
         children = self._children_by_parent_ref.get(str(node.ref), [])
         stop = offset + limit if limit is not None else None
-        return children[offset:stop]
+        return Page(children[offset:stop])
 
-    async def unit(self, node: Node) -> RestorableUnit:
+    async def _open(self, node: Node) -> RestorableUnit:
         return self._units_by_ref[str(node.ref)]
 
     async def close(self) -> None:
@@ -807,8 +807,11 @@ _RESOLVE_VERSION_UID = VersionUid("v-uid")
 
 
 def _make_tree() -> _FakeUnitProvider:
-    root_ref = NodeRef.canonical(
-        "", catalog_id=CatalogId(str(_RESOLVE_CCID)), workload_id=_RESOLVE_WORKLOAD_ID, version_uid=_RESOLVE_VERSION_UID
+    root_ref = version_ref(
+        "",
+        catalog_id=CatalogId(str(_RESOLVE_CCID)),
+        workload_id=_RESOLVE_WORKLOAD_ID,
+        version_uid=_RESOLVE_VERSION_UID,
     )
     root = Node(ref=root_ref, name="root", is_leaf=False)
     folder_ref = root_ref.child("folder")
@@ -826,7 +829,7 @@ def _make_tree() -> _FakeUnitProvider:
 
 
 @faithful_to(UnitProvider, SupportsDirectRefLookup)
-class _FlatIdFakeProvider:
+class _FlatIdFakeProvider(UnitProvider):
     """Drive's shape: every node's ``extra_segments`` is a single flat id
     regardless of depth, which prefix-guided descent can't reach — only
     ``SupportsDirectRefLookup`` (``resolve_extra``) resolves it. Real
@@ -839,10 +842,10 @@ class _FlatIdFakeProvider:
     def root(self) -> Node:
         return self._root
 
-    async def children(self, node: Node, offset: int = 0, limit: int | None = None) -> list[Node]:
-        return []  # never reached — resolve_extra() finds a match directly
+    async def children(self, node: Node, offset: int = 0, limit: int | None = None) -> Page:
+        return Page([])  # never reached — resolve_extra() finds a match directly
 
-    async def unit(self, node: Node) -> RestorableUnit:
+    async def _open(self, node: Node) -> RestorableUnit:
         return self._leaf_by_id[node.ref.extra_segments[0]]
 
     async def resolve_extra(self, extra_segments: tuple[str, ...]) -> Node | None:
@@ -859,7 +862,7 @@ def _repo_with_tree(monkeypatch: pytest.MonkeyPatch, provider: UnitProvider) -> 
     module boundary: a canonical ref built from ``_RESOLVE_CCID``/
     ``_RESOLVE_WORKLOAD_ID``/``_RESOLVE_VERSION_UID`` resolves to that
     version, whose tree is ``provider``. The ``M365`` target type routes
-    ``Catalog.provider()`` through ``workload_by_id``/``saas_provider_for``
+    ``VersionViews.provider()`` through ``workload_by_id``/``saas_provider_for``
     (also faked), the dispatch path a real SaaS version takes."""
     repo = repo_with_fake_dedup(monkeypatch, FakeDedupRepo(vault_layout()))
     connection = make_connection()
@@ -891,7 +894,8 @@ def _repo_with_tree(monkeypatch: pytest.MonkeyPatch, provider: UnitProvider) -> 
     monkeypatch.setattr(api_catalog, "versions", fake_versions)
     monkeypatch.setattr(api_catalog, "workload_by_id", fake_workload_by_id)
     monkeypatch.setattr(api_catalog, "version_by_uid", fake_version_by_uid)
-    monkeypatch.setattr(api_catalog, "saas_provider_for", fake_saas_provider_for)
+    monkeypatch.setattr(version_views_module, "workload_by_id", fake_workload_by_id)
+    monkeypatch.setattr(version_views_module, "saas_provider_for", fake_saas_provider_for)
     return repo
 
 
@@ -906,32 +910,37 @@ async def test_resolve_canonical_ref_growing_prefix_leaf(monkeypatch: pytest.Mon
     repo = _repo_with_tree(monkeypatch, provider)
     session = _session_with_repo(repo)
 
-    leaf_ref = NodeRef.canonical(
+    leaf_ref = version_ref(
         "",
         catalog_id=CatalogId(str(_RESOLVE_CCID)),
         workload_id=WorkloadId(_RESOLVE_WORKLOAD_ID),
         version_uid=VersionUid(_RESOLVE_VERSION_UID),
-        extra=("folder", "leaf1"),
-    )
-    frame = await session.resolve(str(leaf_ref))
-    assert frame.version is not None and frame.version.version_uid == _RESOLVE_VERSION_UID
-    assert frame.workload is not None and frame.workload.workload_id == _RESOLVE_WORKLOAD_ID
+    ).child("folder", "leaf1")
+    frame = await session.resolve(leaf_ref)
+    assert isinstance(frame, api.Located)
+    assert frame.views.version.version_uid == _RESOLVE_VERSION_UID
+    assert frame.views.version.workload_id == _RESOLVE_WORKLOAD_ID
     resolved = await frame.unit()
     assert resolved.name == "leaf1.txt"
     assert isinstance(resolved, RestorableUnit)
 
 
-async def test_node_frame_unit_on_a_folder_raises_not_restorable() -> None:
+async def test_unit_of_a_folder_raises_not_restorable() -> None:
     folder = Node(ref=NodeRef.raw("", "folder"), name="folder", is_leaf=False)
     with pytest.raises(NotRestorableError, match="is not a single restorable item"):
-        await api.NodeFrame(cast(Any, object()), folder).unit()
+        await api.RawFrame(cast(Any, object()), folder).unit()
+    with pytest.raises(NotRestorableError, match="is not a single restorable item"):
+        await api.Located(cast(Any, object()), folder).unit()
 
 
 async def test_resolve_canonical_ref_flat_id_leaf_via_direct_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
     """A ``_FlatIdFakeProvider`` leaf resolves via
     ``SupportsDirectRefLookup``."""
-    root_ref = NodeRef.canonical(
-        "", catalog_id=CatalogId(str(_RESOLVE_CCID)), workload_id=_RESOLVE_WORKLOAD_ID, version_uid=_RESOLVE_VERSION_UID
+    root_ref = version_ref(
+        "",
+        catalog_id=CatalogId(str(_RESOLVE_CCID)),
+        workload_id=_RESOLVE_WORKLOAD_ID,
+        version_uid=_RESOLVE_VERSION_UID,
     )
     root = Node(ref=root_ref, name="root", is_leaf=False)
     flat_leaf_ref = root_ref.child("flatid")
@@ -940,30 +949,28 @@ async def test_resolve_canonical_ref_flat_id_leaf_via_direct_lookup(monkeypatch:
     repo = _repo_with_tree(monkeypatch, provider)
     session = _session_with_repo(repo)
 
-    flat_ref = NodeRef.canonical(
+    flat_ref = version_ref(
         "",
         catalog_id=CatalogId(str(_RESOLVE_CCID)),
         workload_id=WorkloadId(_RESOLVE_WORKLOAD_ID),
         version_uid=VersionUid(_RESOLVE_VERSION_UID),
-        extra=("flatid",),
-    )
-    resolved = await (await session.resolve(str(flat_ref))).unit()
+    ).child("flatid")
+    resolved = await (await session.resolve(flat_ref)).unit()
     assert resolved.name == "flat.txt"
 
 
-async def test_resolve_canonical_ref_accepts_a_nodeRef_object_directly(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_resolve_canonical_ref_by_a_node_ref(monkeypatch: pytest.MonkeyPatch) -> None:
     provider = _make_tree()
     repo = _repo_with_tree(monkeypatch, provider)
     session = _session_with_repo(repo)
 
-    leaf_ref = NodeRef.canonical(
+    leaf_ref = version_ref(
         "",
         catalog_id=CatalogId(str(_RESOLVE_CCID)),
         workload_id=WorkloadId(_RESOLVE_WORKLOAD_ID),
         version_uid=VersionUid(_RESOLVE_VERSION_UID),
-        extra=("folder", "leaf1"),
-    )
-    resolved = await (await session.resolve(leaf_ref)).unit()  # NodeRef, not str
+    ).child("folder", "leaf1")
+    resolved = await (await session.resolve(leaf_ref)).unit()
     assert resolved.name == "leaf1.txt"
 
 
@@ -972,14 +979,13 @@ async def test_resolve_canonical_ref_to_a_non_leaf_returns_the_node_itself(monke
     repo = _repo_with_tree(monkeypatch, provider)
     session = _session_with_repo(repo)
 
-    folder_ref = NodeRef.canonical(
+    folder_ref = version_ref(
         "",
         catalog_id=CatalogId(str(_RESOLVE_CCID)),
         workload_id=WorkloadId(_RESOLVE_WORKLOAD_ID),
         version_uid=VersionUid(_RESOLVE_VERSION_UID),
-        extra=("folder",),
-    )
-    frame = await session.resolve(str(folder_ref))
+    ).child("folder")
+    frame = await session.resolve(folder_ref)
     assert frame.node is not None
     assert frame.node.name == "Folder"
     assert not frame.node.is_leaf
@@ -992,61 +998,63 @@ async def test_resolve_canonical_ref_no_match_in_tree_raises_not_found(monkeypat
     repo = _repo_with_tree(monkeypatch, provider)
     session = _session_with_repo(repo)
 
-    missing_ref = NodeRef.canonical(
+    missing_ref = version_ref(
         "",
         catalog_id=CatalogId(str(_RESOLVE_CCID)),
         workload_id=WorkloadId(_RESOLVE_WORKLOAD_ID),
         version_uid=VersionUid(_RESOLVE_VERSION_UID),
-        extra=("does-not-exist",),
-    )
-    with pytest.raises(NotFoundError, match="no node in provider tree matches ref"):
-        await session.resolve(str(missing_ref))
+    ).child("does-not-exist")
+    with pytest.raises(NotFoundError, match='no "does-not-exist" in "'):
+        await session.resolve(missing_ref)
 
 
 async def test_resolve_malformed_canonical_ref_raises_invalid_argument(monkeypatch: pytest.MonkeyPatch) -> None:
     repo = _repo_with_tree(monkeypatch, _make_tree())
     session = _session_with_repo(repo)
     # kind is CANONICAL (starts with "cat:") but missing the wl:/ver: parts.
-    malformed = NodeRef("", ("cat:1",), RefKind.CANONICAL)
+    malformed = NodeRef("", ("cat:1",), RefKind.CANONICAL, view=BrowseView())
     with pytest.raises(InvalidArgumentError, match="malformed canonical ref"):
-        await session.resolve(str(malformed))
+        await session.resolve(malformed)
 
 
 async def test_resolve_canonical_ref_unknown_catalog_raises_not_found(monkeypatch: pytest.MonkeyPatch) -> None:
     repo = _repo_with_tree(monkeypatch, _make_tree())
     session = _session_with_repo(repo)
-    ref = NodeRef.canonical(
-        "", catalog_id=CatalogId("999"), workload_id=_RESOLVE_WORKLOAD_ID, version_uid=VersionUid("x")
+    ref = version_ref(
+        "",
+        catalog_id=CatalogId("999"),
+        workload_id=_RESOLVE_WORKLOAD_ID,
+        version_uid=VersionUid("x"),
     )
     with pytest.raises(NotFoundError, match="no catalog with catalog_id"):
-        await session.resolve(str(ref))
+        await session.resolve(ref)
 
 
 async def test_resolve_canonical_ref_unknown_workload_raises_not_found(monkeypatch: pytest.MonkeyPatch) -> None:
     repo = _repo_with_tree(monkeypatch, _make_tree())
     session = _session_with_repo(repo)
     # The version uid exists, but under _RESOLVE_WORKLOAD_ID, not 999.
-    ref = NodeRef.canonical(
+    ref = version_ref(
         "",
         catalog_id=CatalogId(str(_RESOLVE_CCID)),
         workload_id=WorkloadId(999),
         version_uid=VersionUid(_RESOLVE_VERSION_UID),
     )
     with pytest.raises(NotFoundError, match=r"no version with version_uid=.* under workload_id=999"):
-        await session.resolve(str(ref))
+        await session.resolve(ref)
 
 
 async def test_resolve_canonical_ref_unknown_version_raises_not_found(monkeypatch: pytest.MonkeyPatch) -> None:
     repo = _repo_with_tree(monkeypatch, _make_tree())
     session = _session_with_repo(repo)
-    ref = NodeRef.canonical(
+    ref = version_ref(
         "",
         catalog_id=CatalogId(str(_RESOLVE_CCID)),
         workload_id=_RESOLVE_WORKLOAD_ID,
         version_uid=VersionUid("not-the-real-uid"),
     )
     with pytest.raises(NotFoundError, match="no version with version_uid"):
-        await session.resolve(str(ref))
+        await session.resolve(ref)
 
 
 async def test_resolve_raw_ref_finds_a_leaf_in_file_map_tree(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1065,20 +1073,20 @@ async def test_resolve_raw_ref_finds_a_leaf_in_file_map_tree(monkeypatch: pytest
     monkeypatch.setattr(repo, "file_map_tree", async_returning(provider))
     session = _session_with_repo(repo)
 
-    resolved = await (await session.resolve(str(leaf_ref))).unit()
+    resolved = await (await session.resolve(leaf_ref)).unit()
     assert resolved.name == "file.bin"
 
 
 async def test_resolve_ref_with_no_matching_open_repo_raises_not_found() -> None:
     session = api.Session()
-    ref = NodeRef.canonical(
+    ref = version_ref(
         "some-other-root",
         catalog_id=CatalogId("1"),
         workload_id=WorkloadId(1),
         version_uid=VersionUid("x"),
     )
     with pytest.raises(NotFoundError, match="no open repository matches ref"):
-        await session.resolve(str(ref))
+        await session.resolve(ref)
 
 
 async def test_repo_for_ref_matches_object_store_catalog_level_repo_root() -> None:
@@ -1095,7 +1103,7 @@ async def test_repo_for_ref_matches_object_store_catalog_level_repo_root() -> No
     assert not repo._owns_repo_path(bucket_layout.repo_root)
 
     session = _session_with_repo(repo)
-    assert session._repo_for_ref(NodeRef(catalog_repo_root, ("x",))) is repo
+    assert session._repo_for_ref(browse_ref(catalog_repo_root, "x")) is repo
 
 
 @pytest.mark.parametrize("ref", ["#raw/VM-uid", "#cat:1/wl:2"])
@@ -1105,32 +1113,32 @@ async def test_a_short_ref_spelled_like_a_canonical_or_raw_one_hints_at_the_at(
     repo = _repo_with_tree(monkeypatch, _make_tree())
     session = _session_with_repo(repo)
     with pytest.raises(InvalidArgumentError, match="canonical and raw refs start with '@'"):
-        await session.resolve(ref)
+        await session.resolve(parse_ref(ref))
 
 
 async def test_resolve_human_ref_too_few_segments_raises_invalid_argument(monkeypatch: pytest.MonkeyPatch) -> None:
     repo = _repo_with_tree(monkeypatch, _make_tree())
     session = _session_with_repo(repo)
-    ref = NodeRef.human("", "OnlyOneSegment")
+    ref = human_ref("", "OnlyOneSegment")
     with pytest.raises(InvalidArgumentError, match="human ref must name at least a catalog, workload, and version"):
-        await session.resolve(str(ref))
+        await session.resolve(ref)
 
 
 async def test_resolve_human_ref_unknown_connection_raises_not_found(monkeypatch: pytest.MonkeyPatch) -> None:
     repo = _repo_with_tree(monkeypatch, _make_tree())
     session = _session_with_repo(repo)
-    ref = NodeRef.human("", "NoSuchSource", "wl", "ver")
+    ref = human_ref("", "NoSuchSource", "wl", "ver")
     with pytest.raises(NotFoundError, match="no backup source named"):
-        await session.resolve(str(ref))
+        await session.resolve(ref)
 
 
 async def test_resolve_human_ref_unknown_workload_raises_not_found(monkeypatch: pytest.MonkeyPatch) -> None:
     repo = _repo_with_tree(monkeypatch, _make_tree())
     session = _session_with_repo(repo)
     connection = make_connection()
-    ref = NodeRef.human("", connection.display_name, "NoSuchWorkload", "ver")
+    ref = human_ref("", connection.display_name, "NoSuchWorkload", "ver")
     with pytest.raises(NotFoundError, match="no workload named"):
-        await session.resolve(str(ref))
+        await session.resolve(ref)
 
 
 async def test_resolve_human_ref_unknown_version_raises_not_found(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1138,9 +1146,9 @@ async def test_resolve_human_ref_unknown_version_raises_not_found(monkeypatch: p
     session = _session_with_repo(repo)
     connection = make_connection()
     workload = make_workload(workload_id=_RESOLVE_WORKLOAD_ID, workload_type="M365", sub_type="MAIL")
-    ref = NodeRef.human("", connection.display_name, workload.display_name, "NoSuchVersion")
+    ref = human_ref("", connection.display_name, workload.display_name, "NoSuchVersion")
     with pytest.raises(NotFoundError, match="no version named"):
-        await session.resolve(str(ref))
+        await session.resolve(ref)
 
 
 async def test_resolve_human_ref_down_to_a_leaf_by_display_name(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1152,8 +1160,8 @@ async def test_resolve_human_ref_down_to_a_leaf_by_display_name(monkeypatch: pyt
     version = make_version(workload_id=_RESOLVE_WORKLOAD_ID, target_type="M365")
     version = dataclasses.replace(version, version_uid=_RESOLVE_VERSION_UID, connection_config_id=_RESOLVE_CCID)
 
-    ref = NodeRef.human("", connection.display_name, workload.display_name, version.display_name, "Folder", "leaf1.txt")
-    resolved = await (await session.resolve(str(ref))).unit()
+    ref = human_ref("", connection.display_name, workload.display_name, version.display_name, "Folder", "leaf1.txt")
+    resolved = await (await session.resolve(ref)).unit()
     assert resolved.name == "leaf1.txt"
 
 
@@ -1168,11 +1176,11 @@ async def test_resolve_human_ref_names_more_levels_than_tree_has_raises_not_foun
     version = make_version(workload_id=_RESOLVE_WORKLOAD_ID, target_type="M365")
     version = dataclasses.replace(version, version_uid=_RESOLVE_VERSION_UID, connection_config_id=_RESOLVE_CCID)
 
-    ref = NodeRef.human(
+    ref = human_ref(
         "", connection.display_name, workload.display_name, version.display_name, "Folder", "leaf1.txt", "too-deep"
     )
-    with pytest.raises(NotFoundError, match="ref names more levels than the tree has"):
-        await session.resolve(str(ref))
+    with pytest.raises(NotFoundError, match='no "too-deep" in "'):
+        await session.resolve(ref)
 
 
 async def test_resolve_human_ref_unknown_item_name_raises_not_found(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1184,6 +1192,6 @@ async def test_resolve_human_ref_unknown_item_name_raises_not_found(monkeypatch:
     version = make_version(workload_id=_RESOLVE_WORKLOAD_ID, target_type="M365")
     version = dataclasses.replace(version, version_uid=_RESOLVE_VERSION_UID, connection_config_id=_RESOLVE_CCID)
 
-    ref = NodeRef.human("", connection.display_name, workload.display_name, version.display_name, "NoSuchChild")
-    with pytest.raises(NotFoundError, match="no item named"):
-        await session.resolve(str(ref))
+    ref = human_ref("", connection.display_name, workload.display_name, version.display_name, "NoSuchChild")
+    with pytest.raises(NotFoundError, match='no "NoSuchChild" in "'):
+        await session.resolve(ref)

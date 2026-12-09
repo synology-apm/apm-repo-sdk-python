@@ -6,7 +6,7 @@ shapes); ``units/saas/calendar.py`` calls it.
 from __future__ import annotations
 
 import contextlib
-from datetime import UTC, date, datetime, time
+from datetime import UTC, date, datetime, time, tzinfo
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import icalendar
@@ -29,12 +29,22 @@ def _parse_when(when: dict[str, object]) -> date | datetime:
         time_zone = when.get("timeZone")
         if time_zone == "UTC" or not time_zone:
             return parsed.replace(tzinfo=UTC)
-        try:
-            return parsed.replace(tzinfo=ZoneInfo(str(time_zone)))
-        except (ZoneInfoNotFoundError, ValueError):
-            # ValueError: a malformed key (e.g. a path-shaped string).
-            return parsed
+        return parsed.replace(tzinfo=_zone(time_zone))
     raise UnsupportedDataFormatError(f"unrecognized calendar event start/end shape: {when!r}")
+
+
+def _zone(name: object) -> tzinfo | None:
+    """The zone an M365 time-zone name resolves to; ``None`` when it is
+    missing or zoneinfo can't resolve it (e.g. a Windows zone name)."""
+    if not name:
+        return None
+    if name == "UTC":
+        return UTC
+    try:
+        return ZoneInfo(str(name))
+    except (ZoneInfoNotFoundError, ValueError):
+        # ValueError: a malformed key (e.g. a path-shaped string).
+        return None
 
 
 #: Microsoft Graph's recurrence pattern type -> RRULE FREQ. The
@@ -123,9 +133,13 @@ def _m365_recurrence_rrule(recurrence: dict[str, object], dtstart: date | dateti
                         parsed_end_date = datetime.fromisoformat(end_date).date()
                 if parsed_end_date is not None:
                     # RFC 5545: UNTIL's value type must match DTSTART's,
-                    # so a timed series' UNTIL is the end of that day (UTC).
+                    # so a timed series' UNTIL is the end of that day, in
+                    # recurrenceTimeZone (else the start's zone, else UTC),
+                    # given in UTC.
                     if isinstance(dtstart, datetime):
-                        rule["UNTIL"] = datetime.combine(parsed_end_date, time(23, 59, 59), tzinfo=UTC)
+                        zone = _zone(range_.get("recurrenceTimeZone")) or dtstart.tzinfo or UTC
+                        day_end = datetime.combine(parsed_end_date, time(23, 59, 59), tzinfo=zone)
+                        rule["UNTIL"] = day_end.astimezone(UTC)
                     else:
                         rule["UNTIL"] = parsed_end_date
         elif range_type == "numbered":
@@ -153,7 +167,7 @@ def build_ics(meta_bytes: bytes, event_id: str) -> bytes:
     client_metadata = meta.get("client_metadata") or {}
     if "RawXML" in client_metadata:
         raise UnsupportedDataFormatError(
-            "M365 EWS-envelope client_metadata is not yet supported for .ics export "
+            "M365 EWS-envelope client_metadata is not supported for .ics export "
             "(the normal Graph-API-shaped client_metadata is)",
             ref=event_id,
         )

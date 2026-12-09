@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import os
 import zlib
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 
 from support.format_builders import (
@@ -16,7 +17,8 @@ from support.format_builders import (
     sizestore_region_pad,
 )
 from support.repo_builders import write_bucket
-from synology_apm_repo.sdk.dedup.pool import NO_VERIFY, Pool, VerifyPolicy
+from synology_apm_repo.sdk import Admit
+from synology_apm_repo.sdk.dedup.pool import NO_VERIFY, BucketReader, Pool, VerifyPolicy
 from synology_apm_repo.sdk.format.addressing import ChunkAddress
 from synology_apm_repo.sdk.format.bucket import MODE_CHUNK_CRC, MODE_COMPRESS
 from synology_apm_repo.sdk.identifiers import BucketId, ChunkIdx, StreamId
@@ -62,6 +64,40 @@ def pool_at(root: Path, *, verify: VerifyPolicy = NO_VERIFY) -> Pool:
 def chunk_address(stream_id: int, bucket_id: int, chunk_idx: int) -> ChunkAddress:
     """A ``ChunkAddress`` from plain ints."""
     return ChunkAddress(StreamId(stream_id), BucketId(bucket_id), ChunkIdx(chunk_idx))
+
+
+async def read_chunks(
+    pool: Pool, stream_id: StreamId, bucket_id: BucketId, chunk_indices: Iterable[int], *, admit: Admit = Admit.CACHE
+) -> dict[int, bytes]:
+    """``Pool.place_chunks`` collected by chunk index."""
+    out: dict[int, bytes] = {}
+    await pool.place_chunks(stream_id, bucket_id, chunk_indices, out.__setitem__, admit=admit)
+    return out
+
+
+async def decode_chunks(
+    reader: BucketReader,
+    stream_id: StreamId,
+    bucket_id: BucketId,
+    ranges: Sequence[tuple[int, int]],
+    *,
+    admit: Admit = Admit.CACHE,
+) -> dict[int, bytes]:
+    """``BucketReader.read_chunk_blocks`` collected by chunk index, each
+    chunk its own bytes."""
+    out: dict[int, bytes] = {}
+
+    async def on_block(_block: object, decoded: Mapping[int, bytes | memoryview]) -> None:
+        out.update((idx, bytes(plain)) for idx, plain in decoded.items())
+
+    await reader.read_chunk_blocks(stream_id, bucket_id, ranges, on_block, admit=admit)
+    return out
+
+
+async def read_chunk(pool: Pool, addr: ChunkAddress) -> bytes:
+    """``addr``'s plaintext through ``Pool.place_chunks``, a batch of one."""
+    chunks = await read_chunks(pool, addr.stream_id, addr.bucket_id, [addr.chunk_idx])
+    return chunks[addr.chunk_idx]
 
 
 def pool_chunk_addr(chunk_idx: int) -> ChunkAddress:

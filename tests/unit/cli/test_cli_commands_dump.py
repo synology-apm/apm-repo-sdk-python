@@ -24,6 +24,7 @@ from support.repo_builders import (
     uncompressed_bucket_bytes,
 )
 from synology_apm_repo.cli.commands import dump as dump_module
+from synology_apm_repo.sdk import Admit
 from synology_apm_repo.sdk.format.compression import CompressType
 from synology_apm_repo.sdk.format.const import RECORD_HEAD_LENGTH
 from synology_apm_repo.sdk.profiles.errors import ProfileNotFoundError
@@ -408,7 +409,7 @@ class _FakeObjectStore:
         self._files = files
         self.closed = False
 
-    async def read(self, path: str, offset: int = 0, length: int | None = None) -> bytes:
+    async def read(self, path: str, offset: int = 0, length: int | None = None, *, admit: Admit = Admit.CACHE) -> bytes:
         data = self._files[path]
         end = len(data) if length is None else offset + length
         return data[offset:end]

@@ -1,7 +1,7 @@
 # Builds synology-apm-repo-sdk, synology-apm-repo-cli and
 # synology-apm-repo-browser for the pushed `vX.Y.Z` tag and publishes them
 # to PyPI, then as one GitHub release:
-# - `verified`: looks for ci.yml's push or scheduled run on the tagged
+# - `verified`: looks for ci.yml's push run on the tagged
 #   commit. Passed: CI is not repeated. Still running: waits for it.
 #   Failed: stops the release. Cancelled, absent or unreadable: `ci` runs.
 # - `ci`: the whole of ci.yml (workflow_call), only when `verified` says so.
@@ -51,10 +51,10 @@ jobs:
           out() { echo "ci=$1" >> "$GITHUB_OUTPUT"; }
           # Newest first. Pull-request runs test a merge commit, not this one.
           run=$(gh api "repos/$GH_REPO/actions/workflows/ci.yml/runs?head_sha=$SHA&per_page=100" \
-            --jq '[.workflow_runs[] | select(.event == "push" or .event == "schedule")] | .[0] // empty | "\(.id) \(.status)"') || {
+            --jq '[.workflow_runs[] | select(.event == "push")] | .[0] // empty | "\(.id) \(.status)"') || {
             echo "::warning::Could not list the CI runs of $SHA; running CI"; out run; exit 0; }
           if [ -z "$run" ]; then
-            echo "No push or scheduled CI run on $SHA; running CI"; out run; exit 0
+            echo "No push CI run on $SHA; running CI"; out run; exit 0
           fi
           read -r id status <<< "$run"
           if [ "$status" != completed ]; then
@@ -81,7 +81,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           python-version: "3.14"
@@ -123,7 +123,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
 

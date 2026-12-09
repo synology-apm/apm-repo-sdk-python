@@ -27,8 +27,8 @@ from synology_apm_repo.browser.strings import (
     DIAGNOSTICS_QUICK_STATUS,
     DIAGNOSTICS_QUICK_STILL_RUNNING_WARNING,
 )
-from synology_apm_repo.sdk.api import Finding, Session, Stage, Symptom, VerifyLevel
-from synology_apm_repo.sdk.errors import ApmRepoError
+from synology_apm_repo.sdk.api import Finding, Session, Stage, Symptom, VerifyLevel, VerifyOptions
+from synology_apm_repo.sdk.errors import ApmRepoError, StorageBackendError
 from synology_apm_repo.sdk.presentation.progress import Progress
 from unit.browser.screen_host_fakes import ScreenHostApp
 
@@ -41,10 +41,8 @@ class _FakeRepo:
     def __init__(self, verify: Callable[[VerifyLevel], list[Finding] | ApmRepoError]) -> None:
         self._verify = verify
 
-    async def verify(
-        self, level: VerifyLevel = VerifyLevel.QUICK, *, progress: Any = None, tuning: Any = None
-    ) -> list[Finding]:
-        result = self._verify(level)
+    async def verify(self, options: VerifyOptions | None = None, *, progress: Any = None) -> list[Finding]:
+        result = self._verify((options or VerifyOptions()).level)
         if isinstance(result, Exception):
             raise result
         return result
@@ -153,7 +151,7 @@ async def test_pressing_f_runs_a_full_check_and_replaces_the_findings() -> None:
 
 
 async def test_verify_error_shows_in_the_status_line() -> None:
-    app = _FakeApp(_FakeRepo(lambda level: ApmRepoError("repo is locked")))
+    app = _FakeApp(_FakeRepo(lambda level: StorageBackendError("repo is locked")))
     async with app.run_test() as pilot:
         status = app.screen.query_one("#diag-status", Static)
         await wait_until(pilot, lambda: "error:" in str(status.render()), timeout=SDK_TIMEOUT, interval=0.02)
@@ -273,9 +271,7 @@ class _GatedRepo:
         self.gate = asyncio.Event()
         self.verify_started = False
 
-    async def verify(
-        self, level: VerifyLevel = VerifyLevel.QUICK, *, progress: Any = None, tuning: Any = None
-    ) -> list[Finding]:
+    async def verify(self, options: VerifyOptions | None = None, *, progress: Any = None) -> list[Finding]:
         self.verify_started = True
         await self.gate.wait()
         return []

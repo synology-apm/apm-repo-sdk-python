@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import enum
 import traceback
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Callable
 from typing import NoReturn
 
 import typer
@@ -13,7 +13,11 @@ import typer
 from synology_apm_repo.cli.consoles import err_console as err_console
 from synology_apm_repo.cli.progress_render import finish_live_progress
 from synology_apm_repo.cli.state import CliState
-from synology_apm_repo.sdk import ApmRepoError, KeyMismatchError, KeyRequiredError
+from synology_apm_repo.sdk import (
+    ApmRepoError,
+    KeyMismatchError,
+    KeyRequiredError,
+)
 from synology_apm_repo.sdk.presentation import safe
 
 #: This package's pyproject.toml "Issue Tracker" Project-URL, as a literal:
@@ -71,13 +75,14 @@ def fail_unexpected(exc: Exception) -> NoReturn:
     raise typer.Exit(code=ExitCode.ERROR) from exc
 
 
-def fail_from_apm_error(exc: ApmRepoError, state: CliState, *, prefix: str = "") -> NoReturn:
+def fail_from_apm_error(exc: ApmRepoError, state: CliState, *, context: Callable[[str], str] | None = None) -> NoReturn:
     """The shared tail ``repo_session.cli_session`` and ``dump.py``'s
     ``_resolved_store`` run once an ``ApmRepoError`` ends them: clear any
     live progress line, then ``fail()`` with ``friendly_message``'s
-    verbose-gated rendering, led by ``prefix``."""
+    verbose-gated rendering, put in ``context`` when given."""
     finish_live_progress(state)
-    fail(f"{prefix}{friendly_message(exc, verbose=state.verbose)}", cause=exc)
+    message = friendly_message(exc, verbose=state.verbose)
+    fail(context(message) if context is not None else message, cause=exc)
 
 
 async def unwrap[T](awaitable: Awaitable[T], *, verbose: bool = False) -> T:

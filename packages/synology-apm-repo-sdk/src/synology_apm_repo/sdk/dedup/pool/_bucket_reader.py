@@ -15,6 +15,7 @@ from typing import Any
 
 from cryptography.hazmat.primitives.ciphers import algorithms
 
+from ...asynccache import Admit
 from ...errors import ChunkCompactedError, DataCorruptError, FormatError, KeyRequiredError, NotFoundError
 from ...format.addressing import ChunkAddress
 from ...format.bucket import (
@@ -28,9 +29,9 @@ from ...format.bucket import (
     parse_chunk_crc_store,
     parse_size_store,
 )
-from ...format.compression import CompressType, decompress, decompress_many
+from ...format.compression import CompressType, decompress_many
 from ...format.const import CHUNK_CRC_SIZE, COMPRESS_RESERVED_LENG, REDUNDANCY_COVERAGE_BUCKET
-from ...format.crypto import ChunkDecryptor, decrypt_chunk
+from ...format.crypto import ChunkDecryptor
 from ...format.headers import HEADER_LEN, verify_crc32
 from ...format.redundancy import redundancy_size
 from ...identifiers import BucketId, ChunkIdx, StreamId
@@ -278,23 +279,6 @@ class BucketReader:
             raise KeyRequiredError(f"{self.path!r} is encrypted but no vault key was provided", ref=self.path)
         return ChunkDecryptor(self._vault_key, algorithm=self._algorithm)
 
-    def _decrypt(self, chunk_idx: int, addr: ChunkAddress | None, raw: bytes | memoryview) -> bytes | memoryview:
-        """``raw`` decrypted with its own IV when the bucket is
-        vault-encrypted, else unchanged.
-
-        Raises:
-            KeyRequiredError: The bucket is encrypted and no vault key was given.
-        """
-        if not self.header.is_vault_encrypted:
-            return raw
-        if self._vault_key is None:
-            raise KeyRequiredError(f"{self.path!r} is encrypted but no vault key was provided", ref=self.path)
-        assert addr is not None, (
-            f"chunk {chunk_idx} of {self.path!r} is vault-encrypted but was read with no "
-            "ChunkAddress — a caller may only omit addr when the bucket isn't encrypted"
-        )
-        return decrypt_chunk(self._vault_key, addr, raw, algorithm=self._algorithm)
-
     async def verify_chunk_ciphertext_crc(self, chunk_idx: ChunkIdx) -> None:
         """Check chunk ``chunk_idx``'s stored bytes against its
         ``ChunkCrcStore`` entry without decrypting, so no vault key is needed.
@@ -345,44 +329,10 @@ class BucketReader:
             )
         return COMPRESS_TYPE_BY_VALUE[ctype_value]
 
-    async def read_chunk(self, chunk_idx: ChunkIdx, addr: ChunkAddress) -> bytes:
-        """Decrypt (if vault-encrypted) and decompress chunk ``chunk_idx``,
-        first checking its stored bytes against its ``ChunkCrcStore`` entry
-        (FORMAT-SPEC.md: ChunkCrcStore) when opened with
-        ``verify_ciphertext_crc`` (one trailer read per bucket).
-
-        Args:
-            chunk_idx: The chunk within this bucket.
-            addr: The chunk's own ``ChunkAddress``, supplying the decryption IV.
-
-        Returns:
-            Exactly 4096 bytes of plaintext.
-
-        Raises:
-            ChunkCompactedError: The chunk is ``COMPACTED``.
-            KeyRequiredError: The bucket is encrypted and no vault key was given.
-            DataCorruptError: ``chunk_idx`` is past this bucket's chunks, the
-                CRC check fails or the chunk doesn't decompress to 4096 bytes.
-        """
-        self._resolve_compress_type(chunk_idx)  # fail fast on COMPACTED, before spending a real read
-        offset = self.index.offsets[chunk_idx]
-        length = self.index.effective_lens[chunk_idx]
-        raw = await self._store.read(self.path, offset, length)
-        return await self.decode_raw_chunk(chunk_idx, addr, raw)
-
-    async def decode_raw_chunk(self, chunk_idx: int, addr: ChunkAddress, raw: bytes | memoryview) -> bytes:
-        """``read_chunk`` for a caller that already holds ``chunk_idx``'s stored
-        bytes (e.g. from ``read_raw_chunks``)."""
-        compress_type = self._resolve_compress_type(chunk_idx)
-        if self._verify_ciphertext_crc:
-            await self.ensure_chunk_crc_store()
-            self._check_ciphertext_crc(chunk_idx, raw)
-        return decompress(compress_type, self._decrypt(chunk_idx, addr, raw))
-
     async def read_raw_chunk(self, chunk_idx: ChunkIdx) -> bytes:
         """Chunk ``chunk_idx``'s stored bytes exactly as written (still
-        compressed and/or encrypted), for ChunkCrcStore checks
-        (FORMAT-SPEC.md: ChunkCrcStore).
+        compressed and/or encrypted), for verify's ChunkCrcStore checks
+        (FORMAT-SPEC.md: ChunkCrcStore), read with ``Admit.PASS``.
 
         Raises:
             DataCorruptError: ``chunk_idx`` is past this bucket's chunks.
@@ -391,7 +341,7 @@ class BucketReader:
         self._resolve_compress_type(chunk_idx)
         offset = self.index.offsets[chunk_idx]
         length = self.index.effective_lens[chunk_idx]
-        return await self._store.read(self.path, offset, length)
+        return await self._store.read(self.path, offset, length, admit=Admit.PASS)
 
     async def read_raw_chunks(self, chunk_indices: Sequence[int]) -> dict[int, bytes | memoryview]:
         """Batch form of ``read_raw_chunk``: locator byte-ranges within
@@ -409,49 +359,11 @@ class BucketReader:
             self._resolve_compress_type(chunk_idx)  # raises on COMPACTED; the type is unused
         offsets, lengths = self.index.offsets, self.index.effective_lens
         for run in self._plan_index_runs([(chunk_idx, 1) for chunk_idx in chunk_indices]):
-            merged = await self._store.read(self.path, run.start, run.end - run.start)
+            merged = await self._store.read(self.path, run.start, run.end - run.start, admit=Admit.PASS)
             for sub_start, sub_end in run.chunks:
                 for chunk_idx in range(sub_start, sub_end):
                     local_off = offsets[chunk_idx] - run.start
                     result[chunk_idx] = merged[local_off : local_off + lengths[chunk_idx]]
-        return result
-
-    async def read_chunks(
-        self,
-        stream_id: StreamId,
-        bucket_id: BucketId,
-        ranges: Sequence[tuple[int, int]],
-    ) -> dict[int, bytes | memoryview]:
-        """Batch form of ``read_chunk``: locator byte-ranges within
-        ``_GAP_TOLERANCE`` of each other share one ``ObjectStore.read``, the
-        merged reads issued one after another; decrypt is per chunk and
-        decompress is batched per merged run (``_decode_chunks``/``decompress_many``).
-
-        Args:
-            stream_id: This bucket's stream, for an encrypted chunk's IV.
-            bucket_id: This bucket's id, likewise.
-            ranges: ``(chunk_idx_start, length)`` runs, sorted ascending and
-                non-overlapping (not re-sorted here).
-
-        Returns:
-            Plaintext by ``chunk_idx``. A value may be a ``memoryview`` into
-            a buffer it shares with other chunks of its run; holding it keeps
-            that buffer alive (copy with ``bytes()`` to keep one chunk).
-
-        Raises:
-            ChunkCompactedError: A requested chunk is ``COMPACTED``; raised
-                before any read.
-            KeyRequiredError: The bucket is encrypted and no vault key was given.
-            DataCorruptError: A range runs past this bucket's chunks, a CRC
-                check fails or a chunk doesn't decompress to 4096 bytes.
-        """
-        result: dict[int, bytes | memoryview] = {}
-        address = (stream_id, bucket_id)
-
-        async def _read(run: _IndexRun) -> None:
-            await self._read_run(address, run, result)
-
-        await self._each_run(ranges, _read, None)
         return result
 
     async def read_chunk_blocks(
@@ -461,20 +373,30 @@ class BucketReader:
         ranges: Sequence[tuple[int, int]],
         on_block: ChunkBlockCallback,
         *,
+        admit: Admit = Admit.CACHE,
         semaphore: asyncio.Semaphore | None = None,
     ) -> None:
-        """``read_chunks``' merged reads, each read's chunks decoded and handed
-        to ``on_block`` one ``DECODE_BLOCK_CHUNKS``-aligned block at a time and
-        dropped once it returns. A block's chunks can arrive in several calls,
-        one per merged read covering them; calls for different reads may run
-        concurrently.
+        """Decrypt (if vault-encrypted) and decompress the chunks of
+        ``ranges``, each first checked against its ``ChunkCrcStore`` entry
+        when opened with ``verify_ciphertext_crc`` (one trailer read per
+        bucket), handed to ``on_block`` one ``DECODE_BLOCK_CHUNKS``-aligned
+        block at a time and dropped once it returns: a read holds one block's
+        plaintext at a time, not all of it. Locator byte-ranges within
+        ``_GAP_TOLERANCE`` of each other share one ``ObjectStore.read``; a
+        block's chunks can arrive in several calls, one per merged read
+        covering them; calls for different reads may run concurrently.
 
         Args:
             stream_id: This bucket's stream, for an encrypted chunk's IV.
             bucket_id: This bucket's id, likewise.
-            ranges: As for ``read_chunks``.
-            on_block: Receives each block; a chunk may be a view into its
-                read's buffer, as ``read_chunks`` describes.
+            ranges: ``(chunk_idx_start, length)`` runs, sorted ascending and
+                non-overlapping (not re-sorted here).
+            on_block: Receives each block; a chunk may be a ``memoryview``
+                into its read's buffer, valid while it runs (copy with
+                ``bytes()`` to keep one chunk).
+            admit: Passed to ``ObjectStore.read`` (a ``SyncReadable`` store
+                keeps nothing): whether a store that keeps what it reads
+                keeps these reads.
             semaphore: Shared read-concurrency bound (``None``: serial), the
                 one ``exec_chunks()`` draws from. The caller has already
                 acquired one permit for this call, which reads its merged runs
@@ -492,7 +414,7 @@ class BucketReader:
         address = (stream_id, bucket_id)
 
         async def _read(run: _IndexRun) -> None:
-            await self._read_run_by_block(address, run, on_block)
+            await self._read_run_by_block(address, run, on_block, admit)
 
         await self._each_run(ranges, _read, semaphore)
 
@@ -583,44 +505,18 @@ class BucketReader:
             runs.append(_IndexRun(run_start, run_end, current))
         return runs
 
-    async def _read_run(
-        self, address: tuple[StreamId, BucketId], run: _IndexRun, result: dict[int, bytes | memoryview]
-    ) -> None:
-        """Fetch one merged byte range, then decode its chunks on a worker
-        thread so a multi-MB decode doesn't stall the event loop; a
-        ``SyncReadable`` store's read happens on that same thread, one hop
-        per run instead of two. ``read_chunk`` does not hop: one 4096-byte
-        decode costs less than the hop. ``_each_run`` has already loaded the
-        ChunkCrcStore.
-        """
-        if isinstance(self._store, SyncReadable):
-            await asyncio.to_thread(self._read_and_decode_run, self._store.read_sync, address, run, result)
-            return
-        merged = await self._store.read(self.path, run.start, run.end - run.start)
-        # A memoryview makes every per-chunk slice a zero-copy view of this buffer.
-        await asyncio.to_thread(self._decode_chunks, address, run.start, memoryview(merged), run.chunks, result)
-
-    def _read_and_decode_run(
-        self,
-        read_sync: Callable[[str, int, int], bytes],
-        address: tuple[StreamId, BucketId],
-        run: _IndexRun,
-        result: dict[int, bytes | memoryview],
-    ) -> None:
-        """``_read_run``'s body on one worker thread, for a ``SyncReadable`` store."""
-        merged = read_sync(self.path, run.start, run.end - run.start)
-        self._decode_chunks(address, run.start, memoryview(merged), run.chunks, result)
-
     async def _read_run_by_block(
-        self, address: tuple[StreamId, BucketId], run: _IndexRun, on_block: ChunkBlockCallback
+        self, address: tuple[StreamId, BucketId], run: _IndexRun, on_block: ChunkBlockCallback, admit: Admit
     ) -> None:
-        """``_read_run`` for ``read_chunk_blocks``: the same single read, then
-        one decode hop and one ``on_block`` call per block of ``run``."""
+        """One merged byte range read, then one decode hop on a worker thread
+        (so a multi-MB decode doesn't stall the event loop) and one
+        ``on_block`` call per block of ``run``. ``_each_run`` has already
+        loaded the ChunkCrcStore."""
         length = run.end - run.start
         if isinstance(self._store, SyncReadable):
             merged = await asyncio.to_thread(self._store.read_sync, self.path, run.start, length)
         else:
-            merged = await self._store.read(self.path, run.start, length)
+            merged = await self._store.read(self.path, run.start, length, admit=admit)
         view = memoryview(merged)
         for block in _split_into_blocks(run.chunks):
             decoded: dict[int, bytes | memoryview] = {}
@@ -644,7 +540,7 @@ class BucketReader:
         encrypted = self.header.is_vault_encrypted
         # Built per call (_decode_chunks runs on worker threads, and a context
         # isn't thread-safe), at the first decrypt: a chunk's ciphertext CRC
-        # is checked before a missing key is reported, as for a single chunk.
+        # is checked before a missing key is reported.
         decryptor: ChunkDecryptor | None = None
         bucket_address = 0
         chunk_idxs: list[int] = []

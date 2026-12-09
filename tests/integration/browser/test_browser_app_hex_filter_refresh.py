@@ -39,9 +39,10 @@ from synology_apm_repo.browser.app import ApmRepoBrowserApp
 from synology_apm_repo.browser.screens.browse_screen import BrowseScreen
 from synology_apm_repo.browser.screens.connect_dialog import ConnectDialog
 from synology_apm_repo.browser.screens.hex_preview_screen import HexPreviewScreen
+from synology_apm_repo.browser.screens.local_path_picker import LocalPathPicker
 from synology_apm_repo.browser.screens.unit_screen import UnitScreen
-from synology_apm_repo.sdk.api import Catalog, RawView, Repository, Version
-from synology_apm_repo.sdk.units.base import ClosableUnitProvider
+from synology_apm_repo.sdk import VersionViews
+from synology_apm_repo.sdk.api import Catalog, Repository, Version
 
 
 def _unique_needle(names: list[str], index: int) -> str:
@@ -431,18 +432,18 @@ def test_unit_screen_refresh_reloads_the_tree_replayed(
             tree = unit_screen.query_one("#folder-tree", Tree)
             await wait_until(pilot, lambda: tree.root.children, timeout=SDK_TIMEOUT, interval=0.03)
             before_count = len(tree.root.children)
-            provider_before = unit_screen.store.model.provider
+            views_before = unit_screen.store.model.views
 
             await pilot.press("r")
             await wait_until(pilot, lambda: tree.root.children, timeout=SDK_TIMEOUT, interval=0.03)
             after_count = len(tree.root.children)
-            provider_replaced = unit_screen.store.model.provider != provider_before
+            views_replaced = unit_screen.store.model.views != views_before
 
-            return before_count, after_count, provider_replaced
+            return before_count, after_count, views_replaced
 
-    before_count, after_count, provider_replaced = asyncio.run(scenario())
+    before_count, after_count, views_replaced = asyncio.run(scenario())
     assert before_count == after_count > 0
-    assert provider_replaced
+    assert views_replaced
 
 
 def test_loading_indicator_is_gone_once_a_catalog_query_settles_replayed(
@@ -500,7 +501,7 @@ def test_loading_indicator_appears_on_the_repo_node_label_for_a_slow_catalog_que
         app = ApmRepoBrowserApp()
         async with app.run_test(size=RUN_TEST_SIZE) as pilot:
             dialog = await wait_for_screen(pilot, ConnectDialog)
-            dialog.query_one("#connect-local-path", Input).value = str(tmp_path)
+            dialog.query_one(LocalPathPicker).path = str(tmp_path)
             dialog.query_one("#connect-submit", Button).press()
             await wait_until(
                 pilot,
@@ -540,16 +541,16 @@ def test_loading_indicator_appears_on_the_breadcrumb_for_a_slow_provider_load_re
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    original_provider = Catalog.provider
+    original_open_version = Catalog.open_version
     # Held open until the test has seen the hint, so the loading window
     # cannot close before polling starts on a slow machine.
     hint_seen: asyncio.Event | None = None
 
-    async def slow_provider(self: Catalog, version: Version, *, raw: RawView | None = None) -> ClosableUnitProvider:
+    async def slow_open_version(self: Catalog, version: Version) -> VersionViews:
         assert hint_seen is not None
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(hint_seen.wait(), timeout=30.0)
-        return await original_provider(self, version, raw=raw)
+        return await original_open_version(self, version)
 
     async def scenario() -> None:
 
@@ -593,5 +594,5 @@ def test_loading_indicator_appears_on_the_breadcrumb_for_a_slow_provider_load_re
             finally:
                 hint_seen.set()
 
-    monkeypatch.setattr(Catalog, "provider", slow_provider)
+    monkeypatch.setattr(Catalog, "open_version", slow_open_version)
     asyncio.run(scenario())

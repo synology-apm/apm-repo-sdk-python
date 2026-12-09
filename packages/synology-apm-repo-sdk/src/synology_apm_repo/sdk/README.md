@@ -7,7 +7,7 @@ specific to writing SDK code day to day.
 ## Design Conventions
 
 Layering, read-only/no-network, cancellation, and the `to_thread()` rule
-are in `ARCHITECTURE.md`. Two conventions it leaves to this document:
+are in `ARCHITECTURE.md`. This section holds the conventions it leaves out.
 
 Everything is `async def` unless a method provably does none of it: a
 new method that calls `ObjectStore`, `aiosqlite`, or anything downstream
@@ -21,17 +21,28 @@ these sequences run to millions of items for a large VM image
 (`_extents()` is private — see `chunk_walk.py`'s module docstring
 for the one module allowed to call it directly).
 
-Every provider the SDK hands out is a `ClosableUnitProvider`
-(`units/base.py`), even one with nothing of its own to release, so a
-caller always closes what it got: `async def close()`
-plus `__aenter__`/`__aexit__` delegating to it — subclass
-`_util/closing.py`'s `AsyncClosing` for the pair, as `SqliteSource`/`DedupRepo`
-and every built-in provider do — so a caller writes `async with
+Every provider the SDK hands out subclasses `ClosableUnitProvider`
+(`units/unit_provider.py`), even one with nothing of its own to release, so a
+caller always closes what it got: it implements `async def close()` and
+inherits `__aenter__`/`__aexit__` delegating to it (a non-provider resource,
+such as `SqliteSource`/`DedupRepo`, subclasses `_util/closing.py`'s
+`AsyncClosing` for the same pair) — so a caller writes `async with
 await XProvider.create(...) as provider:` instead of a hand-rolled
-`try`/`finally`. Use `async with` (not a bare assignment) at every call
+`try`/`finally`. What a provider implements is `ARCHITECTURE.md`'s
+"Providers". Use `async with` (not a bare assignment) at every call
 site that constructs a provider directly, tests included. A function that
 only walks a tree (`find_node`, `plan_tree_export`) takes the narrower,
 browse-only `UnitProvider`.
+
+A version's providers are reached only through its `VersionViews`
+(`units/version_views.py`), one entry point per question: `provider(view)` reads it
+in a view, `provider_for(ref)` is what read a node, `locate(view, ref)` says where a
+ref lands (`Located`, `Elsewhere`, `Missing`), and `other` (a `ViewSwitch`, for a
+version of disks only) maps a place to the other view. The providers it hands out are
+its own: a caller releases the `VersionViews` (`Repository.release`), never one of its
+providers. A new kind of version gets its provider from the `_open` of the class
+`VersionViews.of` picks for its shape (through `units/dispatch.py`), not from a second
+factory beside it.
 
 ## Docstring Conventions
 
@@ -85,10 +96,14 @@ otherwise-public page.
 
 ## Adding a New Storage Backend
 
-1. Implement the `ObjectStore` methods (`read`/`size`/`exists`/`listdir`, plus
-   `close()`, a no-op if the backend holds nothing), `async def`, in a new
-   module under `storage/`; a backend holding clients also extends
-   `_util.closing.AsyncClosing` for `async with`.
+1. Implement `ObjectStore` as `ARCHITECTURE.md`'s "The `ObjectStore`
+   contract" states it, in a new module under `storage/`; a backend holding
+   clients also extends `_util.closing.AsyncClosing` for `async with`. A
+   remote backend whose listing gives each file an `Entry.version` gives
+   its `StoreDescriptor` a `cache_identity` and joins `block_cache.py`'s
+   `RemoteStoreDescriptor` and the stores `CachingStore.descriptor`
+   describes, so a `DiskCache` can keep its data (`ARCHITECTURE.md`'s "Disk
+   cache of a remote store"). Its `read` takes `admit` and ignores it.
 2. Decide honestly whether the backend has genuine non-blocking I/O (network,
    like `S3Store`/`AzureStore` via `aiohttp`) or needs `asyncio.to_thread()`
    wrapping over a synchronous body (local-file-shaped, like `LocalFsStore`) —
@@ -102,17 +117,8 @@ otherwise-public page.
 4. If it needs a third-party dependency, add it as a plain dependency in
    `packages/synology-apm-repo-sdk/pyproject.toml`'s `[project.dependencies]`
    — there are no optional extras in this SDK, everything ships together.
-   If that dependency is itself a heavy import (network SDKs like
-   `aioboto3`/`azure-storage-blob` are the existing examples), still import
-   it lazily inside the module (not at `storage/__init__.py` level, which
-   imports every backend module unconditionally) so callers who only use
-   `LocalFsStore` don't pay for it.
-5. `listdir` returns `Entry(name, size)` sorted by name. Fill `size` from the
-   listing request itself when the backend's listing carries it (S3/Azure list
-   responses, `scandir` and SMB directory entries all do), so a caller needing
-   sizes never issues a `size` per file; `None` for a directory or a size the
-   listing lacks. The shared contract tests hold every backend to the same
-   entries and sizes.
+   Import it lazily inside the backend's module, not at `storage/__init__.py`
+   level, which imports every backend module (`ARCHITECTURE.md`'s "Backends").
 
 A capability that doesn't fit any single bucket/container/root — listing
 what buckets/containers exist at all, say (`storage/s3.py`'s
@@ -163,7 +169,7 @@ Import the contract from `synology_apm_repo.sdk.export` (`RandomAccessExportSink
 `run_export`); `examples/hypervisor-restore/restore_to_nutanix_ahv.py`'s
 `BlockSink` and `LibiscsiDescriptor` are a worker-capable reference.
 
-1. Implement `open(logical_size, *, sparse)`, `write_at(offset, data)`,
+1. Implement `open(logical_size, *, holes)`, `write_at(offset, data)`,
    `write_zero(offset, length)`, `commit()` and `abort()`, all `async def`,
    plus the `caps` and `preallocated` properties. The lifecycle is the
    `ExportSink` docstring's; the ordering, concurrency (writes can overlap),
@@ -173,9 +179,9 @@ Import the contract from `synology_apm_repo.sdk.export` (`RandomAccessExportSink
    bytes in order only" below.
 2. Set `SinkCaps.supports_sparse` honestly: `True` only when a range never
    written reads back as zero. When it is `False`, the scheduler writes
-   `HOLE`/`ZERO` ranges as zeros even for a sparse export. `preallocated`
+   `HOLE`/`ZERO` ranges as zeros even for a `Holes.LEAVE` export. `preallocated`
    is `True` only once `open` has reserved the whole destination and it
-   reads as zero: a dense export then writes no zero-fill at all (see
+   reads as zero: a `Holes.ZERO` export then writes no zero-fill at all (see
    `needs_zero_fill`), and `write_zero` itself must still zero whatever
    range it is given, because a later source can overlap an earlier one's
    data.
@@ -212,7 +218,7 @@ that streams into an HTTP upload. It cuts the export into segments of
 `segment_size` bytes (a multiple of 4096), takes each in a buffer where writes
 may land in any order, and calls your `flush_segment(segment)` once per
 completed segment, in order, on a background task while the exporter fills the
-next. Implement `create_destination(logical_size, sparse=...)`,
+next. Implement `create_destination(logical_size, holes=...)`,
 `flush_segment(segment)` (`segment.blocks()` yields views and
 `segment.read_all()` a copy; only the copy outlives the hook),
 `finalize_destination()` and
@@ -250,14 +256,19 @@ class.
    EML/ICS/CSV, rendering HTML, ...) in a new `units/content/saas_<name>.py`
    module (see `ARCHITECTURE.md`'s "Content Layer" section);
    `units/saas/<name>.py` keeps only the tree-navigation wiring that calls
-   into it.
+   into it. A row that names no stored content sets `NodeExtras.has_content`
+   to `False` in `leaf_extras`, so the leaf is known unreadable without
+   reading it (its `Node.access` is `Unavailable(Lack.NO_CONTENT)`).
+   A workload that does need its own provider class (as `TeamsChatProvider`)
+   subclasses `ClosableUnitProvider` (`ARCHITECTURE.md`'s "Providers").
 3. Wrap the config as `open_<name>_provider = make_saas_provider(<NAME>_CONFIG,
    name="open_<name>_provider")` (`units/saas/provider.py`) and add that
    factory to `units/dispatch.py`'s `_SAAS_SUB_TYPE_CANDIDATES`, which
    `saas_provider_for()` tries before falling back to `RawObjectProvider`.
 
-The Device (`units/device.py`) and FS (`units/fs.py`) provider families have
-no equivalent "adding a new one" recipe — there is exactly one of each.
+The Device (`units/device.py`), guest-volume (`units/volumes.py`'s `DiskViews`)
+and FS (`units/fs.py`) provider families have no equivalent "adding a new one"
+recipe — there is exactly one of each.
 SaaS is the one family designed to grow.
 
 ## APM Version Compatibility

@@ -19,7 +19,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 from typing import Literal, override
 
-from .export_sink import AbortOutcome, ExportSink, SegmentWriter, SinkCaps, WorkerTarget
+from .export_sink import AbortOutcome, ExportSink, Holes, SegmentWriter, SinkCaps, WorkerTarget
 from .segment_buffers import SharedPool, Slot, SlotPool, Spool
 
 _BLOCK = 8 << 20
@@ -243,8 +243,9 @@ class BufferedExportSink(ExportSink):
     # -- the hooks ----------------------------------------------------------
 
     @abc.abstractmethod
-    async def create_destination(self, logical_size: int, *, sparse: bool) -> None:
-        """Creates the destination for an export of ``logical_size`` bytes.
+    async def create_destination(self, logical_size: int, *, holes: Holes) -> None:
+        """Creates the destination for an export of ``logical_size`` bytes
+        whose ranges holding no data are written as ``holes`` says.
         May raise to refuse it (a part-count limit, say); ``discard_destination``
         follows, so it must cope with whatever a failed or cancelled call left."""
 
@@ -273,7 +274,7 @@ class BufferedExportSink(ExportSink):
         return self._segment_size
 
     @override
-    async def open(self, logical_size: int, *, sparse: bool) -> None:
+    async def open(self, logical_size: int, *, holes: Holes) -> None:
         if self._core.state != "new":
             raise RuntimeError(f"the sink is {self._core.state}, not new")
         self._logical_size = logical_size
@@ -287,7 +288,7 @@ class BufferedExportSink(ExportSink):
             await self._pool.close()
             raise
         self._creating = True
-        await self.create_destination(logical_size, sparse=sparse)
+        await self.create_destination(logical_size, holes=holes)
         if self._core.state != "new":
             raise RuntimeError(f"the sink was {self._core.state} while it was opening")
         self._core.state = "open"

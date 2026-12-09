@@ -25,7 +25,13 @@ class _FakeSession:
         self.store_open_calls: list[dict[str, object]] = []
 
     async def open(
-        self, source: object, key: object = None, *, root: str = "", progress: object = None, trace: object = None
+        self,
+        source: object,
+        key: object = None,
+        *,
+        root: str = "",
+        progress: object = None,
+        trace: object = None,
     ) -> list[object]:
         if not isinstance(source, str):
             self.store_open_calls.append({"store": source, "key": key, "root": root})
@@ -111,8 +117,17 @@ class _RecordingSession:
 
     calls: ClassVar[list[tuple[str, dict[str, object]]]] = []
 
+    def __init__(self, *, disk_cache: object = None) -> None:
+        pass
+
     async def open(
-        self, source: object, key: object = None, *, root: str = "", progress: object = None, trace: object = None
+        self,
+        source: object,
+        key: object = None,
+        *,
+        root: str = "",
+        progress: object = None,
+        trace: object = None,
     ) -> list[object]:
         if not isinstance(source, str):
             _RecordingSession.calls.append(("open_store", {"store": source, "key": key, "root": root}))

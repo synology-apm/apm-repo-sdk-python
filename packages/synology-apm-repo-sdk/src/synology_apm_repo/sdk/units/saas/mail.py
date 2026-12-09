@@ -20,10 +20,11 @@ import dataclasses
 from collections.abc import Awaitable, Callable, Mapping
 
 from ..._util.jsonparse import parse_json_object
+from ...asynccache import Admit
 from ...errors import DataCorruptError
 from ...storage.table import Column, Table
 from ...units.provider_kit import mtime_from_raw
-from ..base import ItemColumns, UnitKind
+from ..base import DetailValue, ItemColumns, UnitKind
 from ..content.saas_artifact import LazyArtifact
 from ..content.saas_mail import build_eml
 from .provider import NodeExtras, SaasWorkloadConfig, SaasWorkloadProvider, make_saas_provider
@@ -159,7 +160,7 @@ async def _gws_mail_labels(provider: _Provider) -> dict[str, list[str]] | None:
     )
 
 
-def _common_mail_extras(row: Row, details: dict[str, object]) -> NodeExtras:
+def _common_mail_extras(row: Row, details: dict[str, DetailValue]) -> NodeExtras:
     """``sender`` and ``mtime``, shared by regular Mail and Archive Mail."""
     sender = row.get("sender")
     return NodeExtras(
@@ -233,8 +234,8 @@ def _declared_size(entry: dict[str, object]) -> int | None:
     return size if isinstance(size, int) else None
 
 
-async def _assemble_eml(provider: _Provider, meta_object_id: str) -> bytes:
-    meta_bytes = await provider.read_object(_MAIL_TABLE, meta_object_id)
+async def _assemble_eml(provider: _Provider, meta_object_id: str, admit: Admit) -> bytes:
+    meta_bytes = await provider.read_object(_MAIL_TABLE, meta_object_id, admit=admit)
     meta = parse_json_object(meta_bytes, f"mail META {meta_object_id!r}", ref=meta_object_id)
     content_list = meta.get("content_list") or []
 
@@ -242,7 +243,7 @@ async def _assemble_eml(provider: _Provider, meta_object_id: str) -> bytes:
     if skel_entry is None:
         raise DataCorruptError(f"mail META {meta_object_id!r} has no skeleton (type=0) fragment in content_list")
     skel_bytes = await provider.read_object(
-        _MAIL_TABLE, skel_entry["object_id"], expected_size=_declared_size(skel_entry)
+        _MAIL_TABLE, skel_entry["object_id"], expected_size=_declared_size(skel_entry), admit=admit
     )
 
     fragments_by_id: dict[str, bytes] = {}
@@ -254,20 +255,20 @@ async def _assemble_eml(provider: _Provider, meta_object_id: str) -> bytes:
         if not fragment_id or not object_id:  # pragma: no cover - defensive: real META always has both
             continue
         fragments_by_id[fragment_id] = await provider.read_object(
-            _MAIL_TABLE, object_id, expected_size=_declared_size(entry)
+            _MAIL_TABLE, object_id, expected_size=_declared_size(entry), admit=admit
         )
 
     return build_eml(skel_bytes, fragments_by_id)
 
 
-def _export_name(provider: _Provider, row: Row) -> str:
+def _file_name(provider: _Provider, row: Row) -> str:
     del provider  # the name comes from the row alone
     return f"{_mail_display_name(row)}.eml"
 
 
 async def _content(provider: _Provider, row: Row, key: Key) -> LazyArtifact:
     meta_object_id = str(row["meta_object_id"])
-    return LazyArtifact(lambda: _assemble_eml(provider, meta_object_id))
+    return LazyArtifact(lambda admit: _assemble_eml(provider, meta_object_id, admit))
 
 
 #: ``SaasWorkloadConfig`` behind ``open_mail_provider`` — regular Mail,
@@ -278,7 +279,7 @@ MAIL_CONFIG = SaasWorkloadConfig(
     tables=(_MAIL_TABLE,),
     tree_factory=_build_tree,
     content=_content,
-    leaf_export_name=_export_name,
+    leaf_file_name=_file_name,
     leaf_extras=_mail_extras,
     object_names={
         # "mail_db" for USER_EXCHANGE, "group_mail_db" for GROUP_EXCHANGE.
@@ -296,7 +297,7 @@ ARCHIVE_MAIL_CONFIG = SaasWorkloadConfig(
     tables=(_MAIL_TABLE,),
     tree_factory=_build_archive_tree,
     content=_content,
-    leaf_export_name=_export_name,
+    leaf_file_name=_file_name,
     leaf_extras=_archive_mail_extras,
     object_names={
         _MAIL_TABLE: _ARCHIVE_MAIL_DB_NAMES,

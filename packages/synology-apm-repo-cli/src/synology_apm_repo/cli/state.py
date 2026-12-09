@@ -7,6 +7,9 @@ from __future__ import annotations
 
 import dataclasses
 import enum
+from pathlib import Path
+
+from synology_apm_repo.sdk import DEFAULT_DISK_CACHE_BYTES
 
 
 class ProgressMode(enum.Enum):
@@ -39,3 +42,12 @@ class CliState:
     #: See NO_INPUT_HELP. ``profile add``/``profile remove`` are the only
     #: commands that prompt.
     no_input: bool = False
+
+    #: See DISK_CACHE_DIR_HELP; ``None`` is the SDK's default directory.
+    disk_cache_dir: Path | None = None
+
+    #: See DISK_CACHE_MIB_HELP.
+    disk_cache_mib: int = DEFAULT_DISK_CACHE_BYTES >> 20
+
+    #: See NO_DISK_CACHE_HELP.
+    no_disk_cache: bool = False

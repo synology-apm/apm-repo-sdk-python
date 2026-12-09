@@ -19,7 +19,7 @@ from synology_apm_repo.sdk.dedup import export_workers as export_workers_mod
 from synology_apm_repo.sdk.dedup import pool_descriptor as pool_descriptor_mod
 from synology_apm_repo.sdk.dedup.chunk_walk import ChunkRun
 from synology_apm_repo.sdk.dedup.dedup_file import DedupFile
-from synology_apm_repo.sdk.dedup.export_scheduler import SharedExportTuning
+from synology_apm_repo.sdk.dedup.export_scheduler import ExportContext
 from synology_apm_repo.sdk.dedup.export_sink import WorkerTarget, WorkerWriter
 from synology_apm_repo.sdk.dedup.export_workers import (
     ExportExecutor,
@@ -92,7 +92,7 @@ class TestExecutorIdentityCheck:
         executor = ExportExecutor(other_descriptor, LocalFileDescriptor(str(tmp_path / "unused.bin")))
         try:
             with pytest.raises(ValueError, match="was not built for"):
-                await export_to(dedup_file, tmp_path / "out.bin", tuning=SharedExportTuning(executor=executor))
+                await export_to(dedup_file, tmp_path / "out.bin", ctx=ExportContext(executor=executor))
         finally:
             await executor.close()
 
@@ -128,7 +128,7 @@ class TestExecutorIdentityCheck:
         dst = tmp_path / "out.bin"
         executor = ExportExecutor(descriptor, LocalFileDescriptor(str(dst)))
         try:
-            result = await export_to(dedup_file, dst, tuning=SharedExportTuning(executor=executor))
+            result = await export_to(dedup_file, dst, ctx=ExportContext(executor=executor))
         finally:
             # Caller-owned: export_to_writer() does not shut it down.
             await executor.close()
@@ -146,7 +146,7 @@ class TestExecutorIdentityCheck:
         executor = ExportExecutor(descriptor, LocalFileDescriptor(str(dst_a)))
         try:
             with pytest.raises(ValueError, match="was not built for"):
-                await export_to(dedup_file, dst_b, tuning=SharedExportTuning(executor=executor))
+                await export_to(dedup_file, dst_b, ctx=ExportContext(executor=executor))
         finally:
             await executor.close()
 

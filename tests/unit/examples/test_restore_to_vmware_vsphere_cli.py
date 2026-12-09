@@ -14,7 +14,7 @@ _REQUIRED = ["--server", "esxi", "--user", "root", "--datastore", "ds1", "--vm-n
 def test_parse_args_defaults(ex: ModuleType) -> None:
     args = ex.parse_args(["repo#a/b/c", *_REQUIRED])
 
-    assert (args.upload, args.guest_id, args.disk_bus) == ("stream", "otherGuest64", "sata")
+    assert (args.upload, args.guest_id, args.disk_bus) == ("stream", "auto", "sata")
     assert args.host is None and args.network is None and args.power_on is False
 
 

@@ -8,27 +8,37 @@ import dataclasses
 import errno
 import json
 import os
-import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, cast
 
 import pytest
 
 from support.cli import invoke
-from support.content_fakes import TreeProvider
+from support.content_fakes import ReadsThroughRead, TreeProvider
 from support.fakes import faithful_to
-from synology_apm_repo.sdk.api import NodeFrame, RawView, Repository
+from support.refs import browse_ref
+from synology_apm_repo.sdk.api import Frame, RawFrame, Repository
 from synology_apm_repo.sdk.errors import DataCorruptError, NotFoundError
-from synology_apm_repo.sdk.export import ExportResult, ExportWriter
-from synology_apm_repo.sdk.units.base import ContentSource, Node, RestorableUnit, UnitKind, UnitProvider
+from synology_apm_repo.sdk.export import ExportContext, ExportResult, ExportWriter, MetadataFacet, Platform
+from synology_apm_repo.sdk.presentation import quote
+from synology_apm_repo.sdk.units.base import (
+    ContentSource,
+    Lack,
+    MissingFragments,
+    Node,
+    RestorableUnit,
+    Unavailable,
+    UnitKind,
+)
 from synology_apm_repo.sdk.units.node_ref import NodeRef
+from synology_apm_repo.sdk.units.unit_provider import UnitProvider
 from unit.cli.export_fakes import item_frame
 from unit.cli.session_fakes import install_fake_session
 
 
 def _ref(*segments: str) -> NodeRef:
-    return NodeRef("repo", ("ver", *segments))
+    return browse_ref("repo", "ver", *segments)
 
 
 def _folder(*segments: str, kind: UnitKind | None = None) -> Node:
@@ -40,15 +50,16 @@ def _file(*segments: str, name: str | None = None) -> Node:
 
 
 @faithful_to(ContentSource)
-class _Content:
+class _Content(ReadsThroughRead):
     """A ``ContentSource`` whose export writes ``data``, then raises ``behaviour`` when one is given;
-    it records the ``tuning`` it received."""
+    it records the ``tuning`` and ``metadata`` it received."""
 
     def __init__(self, data: bytes = b"data", behaviour: BaseException | None = None) -> None:
         self.size = len(data)
         self._data = data
         self._behaviour = behaviour
         self.received_tuning: object = None
+        self.received_metadata: frozenset[MetadataFacet] = frozenset()
 
     async def read(self, offset: int = 0, length: int | None = None) -> bytes:
         raise AssertionError("not used in this test")
@@ -59,17 +70,9 @@ class _Content:
     async def planned_bytes(self, start: int, end: int) -> int:
         return end - start
 
-    async def export_range(
-        self,
-        sink: ExportWriter,
-        start: int,
-        end: int,
-        *,
-        sparse: bool = True,
-        progress: object = None,
-        tuning: object = None,
-    ) -> ExportResult:
-        self.received_tuning = tuning
+    async def export_range(self, sink: ExportWriter, start: int, end: int, ctx: ExportContext, /) -> ExportResult:
+        self.received_tuning = ctx.options.tuning
+        self.received_metadata = ctx.options.metadata
         await sink.write_at(0, self._data)
         if self._behaviour is not None:
             raise self._behaviour
@@ -90,8 +93,8 @@ class _FakeRepo:
         self._folder = folder
         self._provider = provider
 
-    async def resolve(self, ref: str | NodeRef, *, raw: RawView | None = None) -> NodeFrame:
-        return NodeFrame(cast(Any, self._provider), self._folder)
+    async def locate(self, ref: NodeRef) -> Frame:
+        return RawFrame(cast(Any, self._provider), self._folder)
 
 
 def _install(monkeypatch: pytest.MonkeyPatch, provider: TreeProvider, *, folder: Node | None = None) -> None:
@@ -100,6 +103,16 @@ def _install(monkeypatch: pytest.MonkeyPatch, provider: TreeProvider, *, folder:
 
 def _export(tmp_path: Path, *args: str, global_flags: tuple[str, ...] = ()) -> Any:
     return invoke([*global_flags, "export", "somewhere#folder", "-o", str(tmp_path / "out"), *args], exit_code=None)
+
+
+def _unspaced(text: str) -> str:
+    """``text`` without whitespace, so a line the console wrapped compares whole."""
+    return "".join(text.split())
+
+
+def _unfinished(tmp_path: Path) -> str:
+    """What a run that did not finish writing the new folder ``out`` says of it."""
+    return f"the files exported so far are in {quote(str(tmp_path / 'out.part'))}"
 
 
 def _two_files() -> TreeProvider:
@@ -139,6 +152,20 @@ def test_workers_flag_reaches_every_item_s_export(tmp_path: Path, monkeypatch: p
     assert [getattr(content.received_tuning, "workers", None) for content in (inner, top)] == [3, 3]
 
 
+def test_acl_flag_reaches_every_item_s_export(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    inner, top = _Content(b"inner"), _Content(b"top")
+    provider = _provider(
+        {_ref(): [_folder("d"), _file("top.txt")], _ref("d"): [_file("d", "f.bin")]},
+        {"d/f.bin": inner, "top.txt": top},
+    )
+    _install(monkeypatch, provider)
+
+    result = _export(tmp_path, "--acl")
+
+    assert result.exit_code == 0, result.output
+    assert all({MetadataFacet.ACL, MetadataFacet.OWNER} <= content.received_metadata for content in (inner, top))
+
+
 def test_quiet_drops_the_folder_summary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _install(monkeypatch, _two_files())
 
@@ -158,7 +185,7 @@ def test_an_empty_folder_exports_nothing_and_succeeds(tmp_path: Path, monkeypatc
     assert " ".join(result.stdout.split()).startswith("exported 0 files to ")
 
 
-def test_an_unsafe_name_is_skipped_reported_and_makes_the_command_exit_1(
+def test_an_unsafe_name_is_written_under_a_safe_one_and_reported(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     provider = _provider(
@@ -169,20 +196,20 @@ def test_an_unsafe_name_is_skipped_reported_and_makes_the_command_exit_1(
 
     result = _export(tmp_path)
 
-    assert result.exit_code == 1
+    assert result.exit_code == 0, result.output
     assert (tmp_path / "out" / "ok.txt").read_bytes() == b"ok"
-    assert not (tmp_path / "escape.txt").exists() and not list(tmp_path.rglob("escape.txt"))
-    assert result.stderr.splitlines() == [
-        "skipped ../escape.txt: its name is not a safe file name here",
-        "error: 1 item was not exported",
-    ]
-    assert " ".join(result.stdout.split()).startswith("exported 1 file to ")
+    assert (tmp_path / "out" / ".._escape.txt").read_bytes() == b"bad"
+    assert not (tmp_path / "escape.txt").exists()
+    assert " ".join(result.stderr.split()) == (
+        "renamed ../escape.txt: written as .._escape.txt (its own name is taken there or is not a file name there)"
+    )
+    assert " ".join(result.stdout.split()).startswith("exported 2 files to ")
 
 
 def test_json_reports_each_exported_and_skipped_item(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     provider = _provider(
-        {_ref(): [_file("ok.txt"), _file("bad", name="../escape.txt")]},
-        {"ok.txt": _Content(b"ok"), "bad": _Content(b"bad")},
+        {_ref(): [_file("ok.txt"), dataclasses.replace(_file("hollow"), access=Unavailable(Lack.NO_CONTENT))]},
+        {"ok.txt": _Content(b"ok")},
     )
     _install(monkeypatch, provider)
 
@@ -196,28 +223,32 @@ def test_json_reports_each_exported_and_skipped_item(tmp_path: Path, monkeypatch
         "totals": counts,
         "exported": [{"path": "ok.txt", **counts}],
         "incomplete": [],
-        "skipped": [{"path": "../escape.txt", "reason": "unsafe_name"}],
+        "skipped": [{"path": "hollow", "reason": "no_content"}],
+        "renamed": [],
+        "unused_fallbacks": [],
     }
     assert result.stderr == "error: 1 item was not exported\n"
 
 
 def test_quiet_does_not_hide_a_skipped_item(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    _install(monkeypatch, _provider({_ref(): [_file("bad", name="..")]}))
+    _install(
+        monkeypatch, _provider({_ref(): [dataclasses.replace(_file("hollow"), access=Unavailable(Lack.NO_CONTENT))]})
+    )
 
     result = _export(tmp_path, global_flags=("-q",))
 
     assert result.exit_code == 1
     assert result.stdout == ""
-    assert "skipped .." in result.stderr
+    assert "skipped hollow" in result.stderr
 
 
 def test_an_incomplete_item_is_exported_and_reported_without_failing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     class _Degraded(TreeProvider):
-        async def unit(self, node: Node) -> RestorableUnit:
-            unit = await super().unit(node)
-            return dataclasses.replace(unit, degraded="1 of 2 parts are missing") if node.name == "disk.img" else unit
+        async def _open(self, node: Node) -> RestorableUnit:
+            unit = await super()._open(node)
+            return dataclasses.replace(unit, incomplete=MissingFragments(1, 2)) if node.name == "disk.img" else unit
 
     _install(
         monkeypatch,
@@ -231,19 +262,23 @@ def test_an_incomplete_item_is_exported_and_reported_without_failing(
     result = _export(tmp_path, global_flags=("-q",))
 
     assert result.exit_code == 0, result.output
-    assert result.stderr.splitlines() == ["incomplete disk.img: 1 of 2 parts are missing"]
+    assert (
+        " ".join(result.stderr.split())
+        == "incomplete disk.img: 1 of 2 parts of this disk are missing from the backup; they read as zeros"
+    )
     assert (tmp_path / "out" / "disk.img").read_bytes() == b"disk"
 
 
 def test_an_item_without_content_is_skipped_and_reported(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    provider = _provider({_ref(): [_file("ok.txt"), _file("hollow.txt")]}, {"ok.txt": _Content(b"ok")})
+    hollow = dataclasses.replace(_file("hollow.txt"), access=Unavailable(Lack.NO_CONTENT))
+    provider = _provider({_ref(): [_file("ok.txt"), hollow]}, {"ok.txt": _Content(b"ok")})
     _install(monkeypatch, provider)
 
     result = _export(tmp_path)
 
     assert result.exit_code == 1
     assert (tmp_path / "out" / "ok.txt").exists() and not (tmp_path / "out" / "hollow.txt").exists()
-    assert "skipped hollow.txt: it has no content to export" in result.stderr
+    assert "skipped hollow.txt: it has no content" in result.stderr
 
 
 def test_existing_destinations_stop_the_export_before_anything_is_written(
@@ -291,7 +326,7 @@ def test_a_single_item_cannot_be_exported_onto_a_directory(tmp_path: Path, monke
 
     @faithful_to(Repository)
     class _OneItemRepo:
-        async def resolve(self, ref: str | NodeRef, *, raw: RawView | None = None) -> NodeFrame:
+        async def locate(self, ref: NodeRef) -> Frame:
             return item_frame(item)
 
     install_fake_session(monkeypatch, [_OneItemRepo()])
@@ -308,7 +343,7 @@ def test_a_ref_above_a_backup_version_cannot_be_exported_as_a_folder(
 ) -> None:
     @faithful_to(Repository)
     class _CatalogRepo(_FakeRepo):
-        async def resolve(self, ref: str | NodeRef, *, raw: RawView | None = None) -> NodeFrame:
+        async def locate(self, ref: NodeRef) -> Frame:
             # What the real Repository.resolve() raises for a ref stopping above a version.
             raise NotFoundError(
                 "human ref must name at least a catalog, workload, and version (got 1 segment)", ref="x#Source"
@@ -324,7 +359,7 @@ def test_a_ref_above_a_backup_version_cannot_be_exported_as_a_folder(
     assert "must name at least a catalog, workload, and version" in " ".join(result.stderr.split())
 
 
-def test_a_failure_on_one_item_names_it_and_keeps_the_ones_already_done(
+def test_a_failure_on_one_item_names_it_and_where_the_files_written_are(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     provider = _provider(
@@ -340,10 +375,29 @@ def test_a_failure_on_one_item_names_it_and_keeps_the_ones_already_done(
     result = _export(tmp_path)
 
     assert result.exit_code == 1
-    assert result.stderr == "error: d/b.txt: bad chunk\n"
+    assert _unspaced(result.stderr) == _unspaced(f"error: d/b.txt: bad chunk — {_unfinished(tmp_path)}")
+    part = tmp_path / "out.part"
+    assert not (tmp_path / "out").exists()  # never a complete-looking output folder
+    assert (part / "a.txt").read_bytes() == b"a"
+    assert not (part / "d" / "b.txt").exists() and not (part / "d" / "b.txt.part").exists()
+    assert not (part / "d" / "c.txt").exists()  # the run stopped at the first failure
+
+
+def test_a_failure_writing_into_an_existing_folder_has_no_folder_to_point_to(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    provider = _provider(
+        {_ref(): [_file("a.txt"), _file("b.txt")]},
+        {"a.txt": _Content(b"a"), "b.txt": _Content(b"b", DataCorruptError("bad chunk"))},
+    )
+    _install(monkeypatch, provider)
+    (tmp_path / "out").mkdir()
+
+    result = _export(tmp_path)
+
+    assert result.exit_code == 1
+    assert result.stderr == "error: b.txt: bad chunk\n"
     assert (tmp_path / "out" / "a.txt").read_bytes() == b"a"
-    assert not (tmp_path / "out" / "d" / "b.txt").exists() and not (tmp_path / "out" / "d" / "b.txt.part").exists()
-    assert not (tmp_path / "out" / "d" / "c.txt").exists()  # the run stopped at the first failure
 
 
 def test_running_out_of_room_names_the_file_being_written(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -361,10 +415,12 @@ def test_running_out_of_room_names_the_file_being_written(tmp_path: Path, monkey
         f"error: not enough free space to write {tmp_path / 'out' / 'full.txt'} (No space left on device) — "
         "partial file removed (use --keep-partial to keep it)".split()
     )
-    assert (tmp_path / "out" / "a.txt").exists()
+    assert (tmp_path / "out.part" / "a.txt").exists()
 
 
-def test_cancelling_reports_how_many_files_were_done(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_cancelling_reports_how_many_files_were_done_and_where_they_are(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     provider = _provider(
         {_ref(): [_file("a.txt"), _file("b.txt")]},
         {"a.txt": _Content(b"a"), "b.txt": _Content(b"partial", asyncio.CancelledError("cancelled"))},
@@ -374,11 +430,13 @@ def test_cancelling_reports_how_many_files_were_done(tmp_path: Path, monkeypatch
     result = _export(tmp_path)
 
     assert result.exit_code == 130, result.output
-    assert " ".join(result.stderr.split()) == (
-        "cancelled — partial file removed (use --keep-partial to keep it) 1 of 2 files had been exported"
+    assert _unspaced(result.stderr) == _unspaced(
+        "cancelled — partial file removed (use --keep-partial to keep it) "
+        f"1 of 2 files had been exported {_unfinished(tmp_path)}"
     )
-    assert (tmp_path / "out" / "a.txt").exists()
-    assert not (tmp_path / "out" / "b.txt").exists() and not (tmp_path / "out" / "b.txt.part").exists()
+    part = tmp_path / "out.part"
+    assert (part / "a.txt").exists()
+    assert not (part / "b.txt").exists() and not (part / "b.txt.part").exists()
 
 
 # -- what is already on disk: directories, files in the way, and case-insensitive names --------
@@ -473,37 +531,12 @@ def test_a_dangling_symlink_where_a_folder_goes_is_refused_cleanly(
     assert not (tmp_path / "out" / "top.txt").exists()
 
 
-def _on_a_case_insensitive_filesystem(monkeypatch: pytest.MonkeyPatch, output: Path) -> None:
-    """Makes the export see ``output`` as a case-insensitive directory: every path under it is looked up and
-    written in lower case, as on the default macOS and Windows filesystems."""
-    from synology_apm_repo.sdk.api.export_tree import _file_identity
-    from synology_apm_repo.sdk.export import LocalFileSink
-    from synology_apm_repo.sdk.presentation.export_target import destination_state
-
-    def fold(path: Path) -> Path:
-        try:
-            return output / str(path.relative_to(output)).lower()
-        except ValueError:
-            return path
-
-    class _FoldingSink(LocalFileSink):
-        def __init__(self, dst: Path, **kwargs: Any) -> None:
-            super().__init__(fold(dst), **kwargs)
-
-    def folded_state(path: Path) -> Literal["missing", "file", "directory"]:
-        return destination_state(fold(path))
-
-    def folded_identity(path: Path) -> tuple[int, int] | None:
-        return _file_identity(fold(path))
-
-    # The folder export's logic runs in the SDK; the CLI only checks the output folder itself.
-    for module in ("synology_apm_repo.cli.commands.export", "synology_apm_repo.sdk.api.export_tree"):
-        monkeypatch.setattr(f"{module}.destination_state", folded_state)
-    monkeypatch.setattr("synology_apm_repo.sdk.api.export_tree.LocalFileSink", _FoldingSink)
-    monkeypatch.setattr("synology_apm_repo.sdk.api.export_tree._file_identity", folded_identity)
+def _case_insensitive_names(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Makes this host's naming rule the one of a case-insensitive file system (macOS, Windows)."""
+    monkeypatch.setattr(Platform, "host", classmethod(lambda _cls: Platform.CASE_INSENSITIVE_POSIX))
 
 
-def test_names_that_differ_only_in_case_never_overwrite_each_other(
+def test_names_that_differ_only_in_case_are_numbered_and_reported(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     provider = _provider(
@@ -511,70 +544,64 @@ def test_names_that_differ_only_in_case_never_overwrite_each_other(
         {"one": _Content(b"FIRST"), "two": _Content(b"second!")},
     )
     _install(monkeypatch, provider)
-    _on_a_case_insensitive_filesystem(monkeypatch, tmp_path / "out")
+    _case_insensitive_names(monkeypatch)
 
     result = _export(tmp_path)
 
-    assert result.exit_code == 1
-    assert (tmp_path / "out" / "foo").read_bytes() == b"FIRST"  # the first one was not replaced
-    assert result.stderr.splitlines()[0] == "skipped foo: another item already takes this path"
-    assert " ".join(result.stdout.split()).startswith("exported 1 file to ")
+    assert result.exit_code == 0, result.output
+    assert (tmp_path / "out" / "Foo").read_bytes() == b"FIRST"
+    assert (tmp_path / "out" / "foo (2)").read_bytes() == b"second!"
+    assert (
+        " ".join(result.stderr.split())
+        == "renamed foo: written as foo (2) (its own name is taken there or is not a file name there)"
+    )
+    assert " ".join(result.stdout.split()).startswith("exported 2 files to ")
 
 
-def test_force_does_not_let_case_variant_names_replace_each_other_either(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Both names resolve to the one file that already exists, so "it existed before" cannot tell them apart."""
+def test_json_reports_each_renamed_item(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     provider = _provider(
         {_ref(): [_file("one", name="Foo"), _file("two", name="foo")]},
-        {"one": _Content(b"FIRST"), "two": _Content(b"second!")},
+        {"one": _Content(b"1"), "two": _Content(b"2")},
     )
     _install(monkeypatch, provider)
-    (tmp_path / "out").mkdir()
-    (tmp_path / "out" / "foo").write_bytes(b"OLD")
-    _on_a_case_insensitive_filesystem(monkeypatch, tmp_path / "out")
+    _case_insensitive_names(monkeypatch)
 
-    result = _export(tmp_path, "--force")
+    result = _export(tmp_path, global_flags=("--json",))
 
-    assert result.exit_code == 1
-    assert (tmp_path / "out" / "foo").read_bytes() == b"FIRST"  # replaced once, by the first item only
-    assert result.stderr.splitlines()[0] == "skipped foo: another item already takes this path"
+    assert result.exit_code == 0, result.output
+    report = json.loads(result.stdout)
+    assert [item["path"] for item in report["exported"]] == ["Foo", "foo (2)"]
+    assert report["renamed"] == [{"from": "foo", "to": "foo (2)"}]
 
 
-def test_a_folder_and_a_file_whose_names_differ_only_in_case_do_not_clash(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("children", "written", "renamed"),
+    [
+        pytest.param(("folder", "file"), ["A/inside.txt", "a (2)"], ("a", "a (2)"), id="folder_first"),
+        pytest.param(("file", "folder"), ["a", "A (2)/inside.txt"], ("A", "A (2)"), id="file_first"),
+    ],
+)
+def test_a_folder_and_a_file_whose_names_differ_only_in_case_are_kept_apart(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    children: tuple[str, str],
+    written: list[str],
+    renamed: tuple[str, str],
 ) -> None:
+    nodes = {"folder": _folder("A"), "file": _file("a")}
     provider = _provider(
-        {_ref(): [_folder("A"), _file("a")], _ref("A"): [_file("A", "inside.txt")]},
+        {_ref(): [nodes[c] for c in children], _ref("A"): [_file("A", "inside.txt")]},
         {"A/inside.txt": _Content(b"inside"), "a": _Content(b"file")},
     )
     _install(monkeypatch, provider)
-    _on_a_case_insensitive_filesystem(monkeypatch, tmp_path / "out")
+    _case_insensitive_names(monkeypatch)
 
-    result = _export(tmp_path)
+    result = _export(tmp_path, global_flags=("--json",))
 
-    assert result.exit_code == 1
-    assert (tmp_path / "out" / "a" / "inside.txt").read_bytes() == b"inside"
-    assert result.stderr.splitlines()[0] == "skipped a: another item already takes this path"
-
-
-def test_a_file_then_a_folder_whose_names_differ_only_in_case_skips_what_is_under_the_folder(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    provider = _provider(
-        {_ref(): [_file("a"), _folder("A")], _ref("A"): [_file("A", "inside.txt")]},
-        {"A/inside.txt": _Content(b"inside"), "a": _Content(b"file")},
-    )
-    _install(monkeypatch, provider)
-    _on_a_case_insensitive_filesystem(monkeypatch, tmp_path / "out")
-
-    result = _export(tmp_path)
-
-    assert result.exit_code == 1
-    assert (tmp_path / "out" / "a").read_bytes() == b"file"
-    # WindowsPath compares case-insensitively, so there the plan already skips the folder itself.
-    skipped = "A" if sys.platform == "win32" else "A/inside.txt"
-    assert result.stderr.splitlines()[0] == f"skipped {skipped}: another item already takes this path"
+    assert result.exit_code == 0, result.output
+    report = json.loads(result.stdout)
+    assert sorted(item["path"] for item in report["exported"]) == sorted(written)
+    assert report["renamed"] == [{"from": renamed[0], "to": renamed[1]}]
 
 
 # -- a failure while opening an item is about that item, not the previous one --------------------
@@ -588,10 +615,10 @@ class _FailingOpenProvider(TreeProvider):
         super().__init__(*args)
         self._error = error
 
-    async def unit(self, node: Node) -> RestorableUnit:
+    async def _open(self, node: Node) -> RestorableUnit:
         if node.name == "b.txt":
             raise self._error
-        return await super().unit(node)
+        return await super()._open(node)
 
 
 def _failing_open(error: BaseException) -> _FailingOpenProvider:
@@ -609,7 +636,7 @@ def test_an_error_while_opening_an_item_names_that_item(tmp_path: Path, monkeypa
     result = _export(tmp_path)
 
     assert result.exit_code == 1
-    assert result.stderr == "error: b.txt: cannot open b\n"
+    assert _unspaced(result.stderr) == _unspaced(f"error: b.txt: cannot open b — {_unfinished(tmp_path)}")
 
 
 def test_a_cancel_while_opening_an_item_says_nothing_was_written_for_it(
@@ -620,6 +647,6 @@ def test_a_cancel_while_opening_an_item_says_nothing_was_written_for_it(
     result = _export(tmp_path)
 
     assert result.exit_code == 130, result.output
-    assert " ".join(result.stderr.split()) == (
-        "cancelled — no output file was ever written 1 of 2 files had been exported"
+    assert _unspaced(result.stderr) == _unspaced(
+        f"cancelled — no output file was ever written 1 of 2 files had been exported {_unfinished(tmp_path)}"
     )

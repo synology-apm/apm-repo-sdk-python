@@ -6,7 +6,15 @@ This document specifies the on-disk dedup repository format that Synology
 ActiveProtect writes when it copies backups to an ActiveProtect Vault (APV)
 or to object storage (S3 or Azure). It covers what is needed to open a
 landed repository and recover the plaintext of any backed-up file offline.
-It describes bytes only, not how any program reads them.
+It describes the bytes and what a reader must check to interpret them,
+not how any program is built, and is written for anyone implementing
+or checking a reader.
+
+§2 says where each file lives, §3 defines the structures several files
+share, §4 and §5 describe the dedup store (composition records and the
+chunk pool), §6 the encryption, §7 to §9 the databases that lead from a
+workload's version to its files, and §10 puts the steps together into a
+restore.
 
 ### §1.1 Conventions
 
@@ -25,7 +33,6 @@ It describes bytes only, not how any program reads them.
 | Vault | A destination on a filesystem (local disk or SMB share). | §2.1 |
 | Object storage | An S3 or Azure destination. | §2.1 |
 | Copy | The job that lands backup versions from a source appliance in a destination. | — |
-| Tiering | Another job that writes the same format; it differs only in the `saas_obj` path. | §9.1 |
 | Connection | A source appliance connection the repository received data from. | §7.3 |
 | Workload | One protected source: a VM, a PC, a physical server (PS), a file server (FS), or a SaaS user, site, group or team. | §7.4 |
 | Version | One backup of a workload. | §7.5 |
@@ -108,8 +115,9 @@ flowchart TD
 
 - **Vault**: the repository root is a directory one level below the shared
   folder the administrator chose (by convention `@ActiveProtectVault`; the
-  name carries no meaning). It holds `repo_info`, `link.key` and
-  `.fully_created` together. A shared folder holds one vault.
+  name carries no meaning). It holds `repo_info` (bare or with a
+  sequence suffix, §2.3), `link.key` and `.fully_created` together. A
+  shared folder holds one vault.
 - **Object storage**: the storage root holds `@ActiveProtectData/` and,
   beside it, `@ActiveProtectKey/` with `userKey/` (§6.3) and `link/`
   (§7.3). Each `@ActiveProtectData/<repo-id>/` (a 12-character id) that
@@ -152,8 +160,8 @@ object storage, `repo_info` and `db/<name>` follow §2.4 instead, and the
 SaaS stream databases follow §9.2. `db/vault_encryption_key` (§6.3) is
 never suffixed.
 
-On a Vault, bucket files always carry a suffix; composition sub-files
-carry one only when the repository has WORM protection.
+On a Vault, any of these files may carry a suffix or not, so a reader
+applies the rule to each of them.
 
 ### §2.4 Generation selection
 
@@ -164,7 +172,8 @@ necessarily current. The current copy is chosen as follows:
 
 1. **Committed transaction id**: read the `repo_transaction` file (§3.4)
    with the largest suffix in `repo_transactions/`. Its `transaction_id`
-   field is the id. The file's own suffix is not used.
+   field is the id. The file's own suffix is not used. If no
+   `repo_transaction.<N>` exists, no copy qualifies under rule 2.
 2. **`repo_info` and ordinary databases** (including `file_map`): the
    largest `<N>` strictly less than the committed transaction id.
 3. **Supplemental databases**: `agent_connection`, `connection_config`,
@@ -186,8 +195,10 @@ copies exist but none qualifies, the database is missing.
 
 ### §3.1 Header shell
 
-Every binary file type except `.fgp` and the composition record starts
-with a 64-byte header:
+Each file listed in the magic table below starts with a 64-byte header.
+`.fgp` files (§5.5) and composition sub-files other than sub-file 0
+(§4.3) have none, and databases are plain SQLite files. A composition
+record (§4.4) has a head of its own.
 
 | Offset | Size | Field |
 |---|---|---|
@@ -210,6 +221,9 @@ for buckets (at most 3, §5.1) and composition sub-files (exactly 1, §4.3).
 | `cMpS` | Composition sub-file 0, §4.3 |
 | `aHlT` | Encrypted file envelope, §6.5 |
 | `lINk` | `link.key`; not needed for reading |
+
+Other magics a reader need not recognize: `cLcF`, and `HoOt` and `sMPl`
+(indexes used when writing, to find duplicate chunks).
 
 ### §3.2 Redundancy blob
 
@@ -252,21 +266,27 @@ A header shell (§3.1) with magic `RpiF`, followed by a JSON object at
 | 20 | 16 | `uuid`: the repository UUID, as ASCII text |
 | 36 | 24 | *unused* |
 
-The payload holds `repo_type`, `repo_flag`, `is_global_dedup_supported`,
-`is_worm_supported` and `storage_algorithm` (`compress_algorithm`,
-`encrypt_algorithm`). None of them is needed for reading;
+The payload holds keys such as `repo_type`, `repo_flag`,
+`is_global_dedup_supported`, `is_worm_supported` (absent in some
+repositories), `dedup_source` and `storage_algorithm`
+(`compress_algorithm`, `encrypt_algorithm`). None of them is needed for
+reading;
 `encrypt_algorithm` does not tell whether data is encrypted (§6.1).
 
 ### §3.4 `repo_transaction`
 
 `repo_transactions/repo_transaction.<N>` has the same layout as
-`repo_info` (§3.3), with magic `rPTs`. Its JSON payload
-holds `transaction_id`, and also `session_id` and `compact_id`. Each is a
-JSON integer or a decimal string.
+`repo_info` (§3.3), with magic `rPTs`, except that bytes `[20, 36)` are
+zero, not a UUID. Its JSON payload holds `transaction_id`, and also
+`session_id`, `compact_id` and `commit_bucket_id_array` (not needed for
+reading). Each of the three ids is a JSON integer or a decimal string.
 
 ---
 
 ## §4. Composition
+
+Composition records describe each file's content as a list of ranges,
+each pointing at stored chunks or reading as zeros.
 
 ### §4.1 ChunkAddress
 
@@ -358,8 +378,9 @@ Records are packed back to back, so the next record starts at
 headOff + 32 + map_num·20 + attr_leng + redundancy_size(map_num·20, 8192)
 ```
 
-The head is written last. A record that a committed `file_map` row points
-to always has a valid head.
+A reader checks the head's `magic` and `head_crc` before using it, even
+for a record a Complete `file_map` row (§7.2) points to: a head that does
+not check is corruption.
 
 ### §4.5 ChunkMapRecord
 
@@ -368,7 +389,7 @@ Each 20-byte entry describes one range of the file. Bytes `[0, 8)` are a
 
 | Bits | Field |
 |---|---|
-| 63–61 | Zero |
+| 63–61 | *unused*, written as 0 |
 | 60 | INHERIT (§4.6) |
 | 59–56 | Type: `0` Mapping, `1` Zero; any other value is corruption |
 | 55–0 | `fileChunkIdx`: the range's file offset in chunks (`file_offset = fileChunkIdx × 4096`) |
@@ -404,6 +425,9 @@ holds its own addresses: no earlier record is needed to read it.
 
 ## §5. Pool
 
+The Pool holds the chunks themselves, in bucket files, with the
+fingerprints of each group of buckets beside them.
+
 ### §5.1 Bucket header
 
 A bucket opens with a header shell (§3.1), magic `bFiL`, major version at
@@ -435,7 +459,7 @@ Each bucket's own VAULT_ENCRYPT bit says whether its chunks are encrypted.
 
 ### §5.2 Bucket layout
 
-With COMPRESS set:
+With COMPRESS and CHUNK_CRC set (`mode` `0x03` or `0x83`):
 
 ```
 [0, 64)              header
@@ -453,7 +477,7 @@ The file's size is therefore
 
 With COMPRESS clear, chunk `i` is 4096 plaintext bytes at
 `4096 + 4096·i`, and there is no SizeStore. This document does not cover
-that layout's trailer.
+that layout's trailer, nor a compressed bucket without CHUNK_CRC.
 
 ### §5.3 SizeStore
 
@@ -507,6 +531,9 @@ VaultKey (§6.2).
 
 ## §6. Encryption
 
+Which keys exist, where the data key is kept, and which bytes it
+encrypts.
+
 ### §6.1 Keys
 
 | Name | Size | Role |
@@ -520,7 +547,8 @@ it at its last `@`. A UserKeyID never contains `/` or `\`.
 
 The UserKeyID `NoEncryption` marks a repository without encryption: it has
 no VaultKey, and chunks, `version_spec` and `copy_meta_file/` files are
-plaintext. Encryption is fixed when the connection is first set up.
+plaintext. A reader does not infer a bucket's encryption from the key:
+each bucket says whether it is encrypted (`VAULT_ENCRYPT`, §5.1).
 
 Composition records, `.inf`/`.fgp`, `repo_info` and every database under
 `db/` and `saas/` are always plaintext (apart from the `version_spec`
@@ -570,9 +598,10 @@ A key change replaces only the UserKey. The VaultKey never changes, so
 several UserKeyIDs can coexist, each wrapping the same VaultKey.
 
 The repository is unencrypted exactly when its key record says
-`NoEncryption` alone: on a Vault, the `user_key_uuid` of the last-inserted
-row; on object storage, the set of object names under
-`@ActiveProtectKey/userKey/` with any `init@` prefix removed.
+`NoEncryption` alone: on a Vault, the `user_key_uuid` of the row with the
+largest rowid (the last inserted); on object storage, the set of object
+names under `@ActiveProtectKey/userKey/` with any `init@` prefix removed.
+Without a key record, the repository does not say.
 
 ### §6.4 version_spec encryption
 
@@ -582,8 +611,9 @@ over the whole JSON text; otherwise it is the plain JSON. Nothing in the
 column says which.
 
 The IV is the first 16 characters, as ASCII bytes, of the lowercase hex
-MD5 of the row's `version_uid`: `hex(MD5(version_uid))[0:16]`, not the
-raw digest. The plaintext is UTF-8 JSON.
+MD5 of the UTF-8 bytes of the row's `version_uid`:
+`hex(MD5(version_uid))[0:16]`, not the raw digest. The plaintext is UTF-8
+JSON.
 
 ### §6.5 File-level encryption
 
@@ -600,12 +630,15 @@ ciphertext, one AES-256-CTR stream under the VaultKey and this IV.
 
 ## §7. Catalog databases
 
+The databases under `db/` that name the connections, workloads and
+versions, and map a file path to its composition record.
+
 ### §7.1 Database files
 
-Any database (under `db/`, `copy_meta_file/` or `saas/`) may have
-`-wal`, `-shm` or `-journal` siblings. A non-empty `-wal` holds committed
-pages not yet in the main file and must be applied; a zero-length one
-holds nothing. Under `copy_meta_file/`, each sibling has its own `aHlT`
+Any database (under `db/`, `copy_meta_file/` or `saas/`) may have `-wal`
+and `-shm` siblings. A non-empty `-wal` holds committed pages not yet in
+the main file and must be applied; a zero-length one holds nothing. A
+reader uses only the main file and its `-wal`. Under `copy_meta_file/`, each sibling has its own `aHlT`
 envelope (§6.5).
 
 ### §7.2 `db/file_map`
@@ -727,6 +760,8 @@ absent from `file_map`, is a missing file.
 
 ## §8. Device workloads
 
+How a VM, PC, PS or FS version names its disks or files.
+
 ### §8.1 Metadata directory
 
 Each landed VM, PC, PS or FS version has a directory
@@ -822,9 +857,9 @@ frame holding a database, listed in `meta_filenames` (§7.6) and
 |---|---|
 | `basename` | The entry's name. |
 | `dirname` | The parent's absolute path. `/` has no row; its children have `dirname = "/"`. A child's `dirname` is its parent's `dirname` and `basename` joined with `/`. |
-| `file_size`, `file_mtime` | Length in bytes, modification time. |
+| `file_size`, `file_mtime` | Length in bytes; modification time in epoch seconds. |
 | `file_type` | `1` file, `2` directory. |
-| `content_dedup_id` | Byte offset into `dedup.img`, as decimal text, 4 KiB-aligned; empty for a directory. |
+| `content_dedup_id` | Byte offset into `dedup.img`, as decimal text, 4 KiB-aligned. Empty (or NULL) for a directory, and for a file whose content the version does not hold; a zero-length file still has an offset. |
 | `xattr` | ACLs and extended attributes. |
 | `keep_flag` | Not needed for reading. |
 
@@ -848,19 +883,23 @@ A disk that was not split is one file,
 `0/<deviceUuid>/<sessionUuid>/<uuid>_<uuid>.img`.
 
 Each fragment's record uses disk offsets: its entries (§4.5) lie at their
-place on the whole disk. `O(...)` (absent on some fragments, and not
-4 KiB-aligned) does not give the range, and `file_meta.file_size` is the
-whole disk's capacity on every fragment. The disk is the union of its
-fragments' entries over `[0, file_size)`; ranges no fragment covers are
-zeros.
+place on the whole disk. A fragment covers the range from its first
+entry's offset to its last entry's end. `O(...)` (absent on some
+fragments, and not 4 KiB-aligned) does not give the range, and
+`file_meta.file_size` is the whole disk's capacity on every fragment.
 
-Adjacent fragments may overlap by up to one chunk and disagree there (one
-has a Zero entry, the other data). The fragment with the higher first
-offset is correct.
+The disk is `[0, file_size)`. Each byte comes from a fragment that covers
+it; bytes no fragment covers are zeros. Adjacent fragments may overlap by
+up to one chunk and disagree there (one has a Zero entry, the other
+data). Where ranges overlap, the fragment with the higher first offset is
+correct, its Zero entries included.
 
 ---
 
 ## §9. SaaS workloads
+
+How an M365 or GWS version stores its objects and service databases, and
+how each service's items are laid out.
 
 ### §9.1 `saas_obj`
 
@@ -872,8 +911,10 @@ An M365 or GWS version is stored in one dedup file, `saas_obj`, whose
 ```
 
 - `<streamUuid>`: `copy_target_version.saas_stream_uuid`.
-- `<connection>`: the `connection_config.connection_id` for Copy, or the
-  numeric `connection_config_id` for Tiering (§7.3).
+- `<connection>`: either the `connection_config.connection_id` or the
+  numeric `connection_config_id` (§7.3). Nothing records which one a
+  stream uses, so a reader tries the `connection_id` first, then the
+  `connection_config_id`.
 - `<streamVersion>`: a generation counter of the stream (§9.2).
 
 Several consecutive versions can share one `saas_obj` before a new
@@ -884,8 +925,8 @@ generation starts. Only rows with `status = 2` (§7.2) hold a generation.
 Two databases under `saas/<connection_config_id>/<streamUuid>/db/` map a
 version to its `<streamVersion>`. Each may exist under its bare name and
 as `.<N>` copies; here the bare name, when present, is the current one
-(unlike §2.3). A zero-length bare file is a placeholder: the largest
-`.<N>` copy is then current.
+(unlike §2.3). A bare file that is empty or lacks the table is a
+placeholder: the largest `.<N>` copy is then current.
 
 | Database | Table | Columns |
 |---|---|---|
@@ -921,8 +962,8 @@ sequence, the copy at the highest offset is the latest.
 
 Without `additional_meta`, the copies can be found by scanning `saas_obj`
 for the SQLite header (`SQLite format 3\0`): a database's length is its
-page size (u16 at header offset 16) times its page count (u32 at offset
-28).
+page size (big-endian u16 at header offset 16; the value `1` means
+65536) times its page count (big-endian u32 at offset 28).
 
 ### §9.4 Service databases
 
@@ -950,7 +991,9 @@ a database.
 Teams and Chat databases are found through an index (§9.10).
 
 `meta_object_id` names an item's metadata JSON (§9.5);
-`content_object_id` names its content.
+`content_object_id` names its content (empty: none). Time columns
+(`remote_timestamp`, `event_start_time`, `event_end_time`, `mtime`,
+`create_time`) are epoch seconds.
 
 ### §9.5 Object kinds
 
@@ -991,20 +1034,22 @@ match by id, not by position.
   `personalNotes`, …). There is no photo.
 - **GWS**: a contact belongs to zero or more groups (`contact_group_table`
   and `group_table`, including the built-in `myContacts`). The metadata
-  JSON has `version` `"2.0"` and uses the Google People API `Person`
-  shape, with `photo_object_id`, `photo_size` and `photo_hash` when the
-  contact has a photo.
+  JSON has `version` `"2.0"`, and its `client_metadata` is a Google
+  People API `Person`. Its top level holds `photo_object_id`,
+  `photo_size` and `photo_hash` when the contact has a photo.
 
 ### §9.8 Calendar
 
-The event metadata JSON uses:
+The `client_metadata` of an event's metadata JSON uses:
 
 - **M365**: Microsoft Graph names: `iCalUId`, `subject`, organizer
   `{"emailAddress": {"address", …}}`, `dateTime` with a separate
-  `timeZone`. An EWS form also exists: a `client_metadata` holding a
-  `RawXML` key.
+  `timeZone`, `recurrence` as `{pattern, range}` (`range.recurrenceTimeZone`,
+  when set, is the zone of its dates). An EWS form also exists: a
+  `client_metadata` holding a `RawXML` key.
 - **GWS**: Google Calendar names: `iCalUID`, `summary`, organizer
-  `{"email", "displayName", …}`, `dateTime` with its UTC offset.
+  `{"email", "displayName", …}`, `dateTime` with its UTC offset,
+  `recurrence` as a list of iCalendar lines (`RRULE:…`).
 
 ### §9.9 SharePoint Site
 
@@ -1018,7 +1063,10 @@ folders), in a schema separate from Drive's.
 | `item_version_table` | `item_id`, `list_id`, `file_id`, `parent_folder_id`, `title`, `item_type` (`'FOLDER'` or `1` for a folder), `meta_object_id`, `url_path`; optional `value1`, `mtime` |
 
 Each table holds one row per list or item, its latest state; earlier
-states are in earlier versions' databases.
+states are in earlier versions' databases. An item's `parent_folder_id`
+names its parent folder's `file_id` (its `item_id` when `file_id` is
+empty), or the list's `root_folder_id` at the top. For a file (a
+non-empty `file_id`), `value1` is its size in bytes.
 
 `meta_object_id` is the only link to an item's content. The item's
 metadata JSON holds the content address itself, as Mail's does:
@@ -1042,8 +1090,8 @@ chats. Their databases are found through an index:
 | Table | In | Columns |
 |---|---|---|
 | `channel_info_table` | container | `channel_id`, `name`, `channel_type` (`standard`, `private` or `shared`), `create_time` |
-| `chat_info_table` | container | `chat_id`, `topic`, `chat_type` (`0` one-on-one, `2` meeting) |
-| `chat_members_table` | container | `chat_id`, `members` (JSON array of objects with `userId`, `userEmail`, `role`, `tenantId`, `visibleHistoryStartDateTime`, `membershipId`, `display_name`) |
+| `chat_info_table` | container | `chat_id`, `topic`, `chat_type` (`0` one-on-one, `2` meeting); optional `create_time` |
+| `chat_members_table` | container | `chat_id`, `members` (JSON array of member objects; a reader uses `display_name` and `userEmail`, and must accept other keys and a member without them) |
 | `msg_info_table` | message database | `msg_id`, `author`, `create_time`, `content_preview`, `metadata`, `is_sys_message`, `is_deleted`, `reply_to_id` |
 | `sticker_info_table` | message database (optional) | `msg_id`, `url`, `base64_content` |
 

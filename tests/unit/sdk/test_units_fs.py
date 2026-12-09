@@ -6,7 +6,7 @@ from __future__ import annotations
 import asyncio
 import os
 import sqlite3
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +29,7 @@ from synology_apm_repo.sdk.errors import NotFoundError, NotRestorableError
 from synology_apm_repo.sdk.storage.layout import RepoKind, RepoLayout
 from synology_apm_repo.sdk.storage.local import LocalFsStore
 from synology_apm_repo.sdk.storage.sqlite_source import SqliteSource
+from synology_apm_repo.sdk.units.base import READABLE, Lack, Unavailable
 from synology_apm_repo.sdk.units.fs import FsProvider, _Dir
 
 _STREAM_ID = 8
@@ -38,7 +39,7 @@ _DEDUP_IMG = (b"file-A-content--" * 256) + (b"file-B-content--" * 256)  # 2 x 40
 assert len(_DEDUP_IMG) == 8192
 
 
-def _write_entry_table(path: Path, rows: list[tuple[str, str, int, int, int, str, str]]) -> bytes:
+def _write_entry_table(path: Path, rows: Sequence[tuple[str, str, int, int, int, str | None, str]]) -> bytes:
     """``rows``: (basename, dirname, file_size, file_mtime, file_type, content_dedup_id, xattr).
     Returns the standard-zstd-framed bytes ready to write as ``version.db.zst``."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -58,7 +59,7 @@ def _build_fs_repo(
     tmp_path: Path,
     *,
     session_id: int = 3,
-    extra_entry_rows: tuple[tuple[str, str, int, int, int, str, str], ...] = (),
+    extra_entry_rows: tuple[tuple[str, str, int, int, int, str | None, str], ...] = (),
 ) -> None:
     write_repo_info(tmp_path / "repo_info")
     write_vault_encryption_key_db(tmp_path / "db" / "vault_encryption_key")
@@ -66,7 +67,7 @@ def _build_fs_repo(
     write_file_map(tmp_path / "db" / "file_map", [(dedup_img_path, _STREAM_ID, session_id, 64, 2, 2)])
     write_target_db_with_version_id(tmp_path / "copy_meta_file" / "FS_uid1" / "target.db", _VERSION_ID)
 
-    entry_rows = [
+    entry_rows: list[tuple[str, str, int, int, int, str | None, str]] = [
         ("dir1", "/", 0, 0, 2, "", ""),
         ("fileA.txt", "/dir1", 4096, 1700000000, 1, "0", "[]"),
         ("fileB.txt", "/dir1", 4096, 1700000001, 1, "4096", "[]"),
@@ -108,37 +109,37 @@ async def repo(tmp_path: Path) -> AsyncIterator[DedupRepo]:
 class TestTree:
     async def test_root_lists_top_level_entries(self, repo: DedupRepo) -> None:
         async with FsProvider(repo, _version()) as provider:
-            children = await provider.children(provider.root())
+            children = (await provider.children(provider.root())).nodes
             assert len(children) == 1
             assert children[0].name == "dir1"
             assert children[0].is_leaf is False
 
     async def test_leaf_children_are_files(self, repo: DedupRepo) -> None:
         async with FsProvider(repo, _version()) as provider:
-            dir1 = (await provider.children(provider.root()))[0]
-            files = await provider.children(dir1)
+            dir1 = ((await provider.children(provider.root())).nodes)[0]
+            files = (await provider.children(dir1)).nodes
             assert {f.name for f in files} == {"fileA.txt", "fileB.txt"}
             assert all(f.is_leaf for f in files)
             assert all(f.size == 4096 for f in files)
 
     async def test_children_of_a_file_node_is_empty(self, repo: DedupRepo) -> None:
         async with FsProvider(repo, _version()) as provider:
-            dir1 = (await provider.children(provider.root()))[0]
-            file_a = next(f for f in await provider.children(dir1) if f.name == "fileA.txt")
-            assert await provider.children(file_a) == []
+            dir1 = ((await provider.children(provider.root())).nodes)[0]
+            file_a = next(f for f in (await provider.children(dir1)).nodes if f.name == "fileA.txt")
+            assert (await provider.children(file_a)).nodes == []
 
     async def test_dirname_uses_absolute_path_no_double_slash(self, repo: DedupRepo) -> None:
         async with FsProvider(repo, _version()) as provider:
-            dir1 = (await provider.children(provider.root()))[0]
+            dir1 = ((await provider.children(provider.root())).nodes)[0]
             assert dir1.handle == _Dir("/dir1")
 
 
 class TestContent:
     async def test_reads_the_real_dedup_content(self, repo: DedupRepo) -> None:
         async with FsProvider(repo, _version()) as provider:
-            dir1 = (await provider.children(provider.root()))[0]
-            file_a = next(f for f in await provider.children(dir1) if f.name == "fileA.txt")
-            file_b = next(f for f in await provider.children(dir1) if f.name == "fileB.txt")
+            dir1 = ((await provider.children(provider.root())).nodes)[0]
+            file_a = next(f for f in (await provider.children(dir1)).nodes if f.name == "fileA.txt")
+            file_b = next(f for f in (await provider.children(dir1)).nodes if f.name == "fileB.txt")
 
             content_a = (await provider.unit(file_a)).content
             content_b = (await provider.unit(file_b)).content
@@ -147,21 +148,21 @@ class TestContent:
 
     async def test_a_files_content_is_a_view_sized_to_the_file(self, repo: DedupRepo) -> None:
         async with FsProvider(repo, _version()) as provider:
-            dir1 = (await provider.children(provider.root()))[0]
-            file_b = next(f for f in await provider.children(dir1) if f.name == "fileB.txt")
+            dir1 = ((await provider.children(provider.root())).nodes)[0]
+            file_b = next(f for f in (await provider.children(dir1)).nodes if f.name == "fileB.txt")
             unit = await provider.unit(file_b)
             assert unit.content.size == 4096
 
     async def test_unit_on_a_directory_node_raises(self, repo: DedupRepo) -> None:
         async with FsProvider(repo, _version()) as provider:
-            dir1 = (await provider.children(provider.root()))[0]
+            dir1 = ((await provider.children(provider.root())).nodes)[0]
             with pytest.raises(NotRestorableError, match="not a restorable unit"):
                 await provider.unit(dir1)
 
     async def test_dedup_img_is_cached_across_multiple_unit_calls(self, repo: DedupRepo) -> None:
         async with FsProvider(repo, _version()) as provider:
-            dir1 = (await provider.children(provider.root()))[0]
-            file_a = next(f for f in await provider.children(dir1) if f.name == "fileA.txt")
+            dir1 = ((await provider.children(provider.root())).nodes)[0]
+            file_a = next(f for f in (await provider.children(dir1)).nodes if f.name == "fileA.txt")
             first = await provider.dedup_img()
             await provider.unit(file_a)
             second = await provider.dedup_img()
@@ -213,8 +214,8 @@ class TestContent:
         store = CountingStore(LocalFsStore(tmp_path))
         layout = RepoLayout(kind=RepoKind.VAULT, repo_root="")
         async with await DedupRepo.open(store, layout) as repo, FsProvider(repo, _version()) as provider:
-            dir1 = (await provider.children(provider.root()))[0]
-            empty = next(f for f in await provider.children(dir1) if f.name == "empty.txt")
+            dir1 = ((await provider.children(provider.root())).nodes)[0]
+            empty = next(f for f in (await provider.children(dir1)).nodes if f.name == "empty.txt")
             assert empty.size == 0
 
             content = (await provider.unit(empty)).content
@@ -222,6 +223,22 @@ class TestContent:
             reads_before = store.read_count
             assert await content.read() == b""
             assert store.read_count == reads_before
+
+
+class TestNoContent:
+    @pytest.mark.parametrize("content_dedup_id", [None, ""], ids=["null", "empty"])
+    async def test_a_file_without_a_content_dedup_id_has_no_content(
+        self, tmp_path: Path, content_dedup_id: str | None
+    ) -> None:
+        _build_fs_repo(tmp_path, extra_entry_rows=(("gone.txt", "/dir1", 10, 1700000002, 1, content_dedup_id, "[]"),))
+        store = LocalFsStore(tmp_path)
+        layout = RepoLayout(kind=RepoKind.VAULT, repo_root="")
+        async with await DedupRepo.open(store, layout) as repo, FsProvider(repo, _version()) as provider:
+            dir1 = ((await provider.children(provider.root())).nodes)[0]
+            by_name = {c.name: c for c in (await provider.children(dir1)).nodes}
+            assert by_name["gone.txt"].access == Unavailable(Lack.NO_CONTENT)
+            assert by_name["gone.txt"].handle is None
+            assert by_name["fileA.txt"].access == READABLE
 
 
 class TestErrorHandling:
@@ -252,7 +269,7 @@ class TestErrorHandling:
         store = LocalFsStore(tmp_path)
         layout = RepoLayout(kind=RepoKind.VAULT, repo_root="")
         async with await DedupRepo.open(store, layout) as repo, FsProvider(repo, _version()) as provider:
-            dir1 = await provider.children(provider.root())
+            dir1 = (await provider.children(provider.root())).nodes
             assert dir1 == []  # entry_table is empty, but that alone doesn't fail
             with pytest.raises(NotFoundError, match=r"target\.db has no version_table row"):
                 await provider.dedup_img()
@@ -278,12 +295,12 @@ class TestPagination:
         store = LocalFsStore(tmp_path)
         layout = RepoLayout(kind=RepoKind.VAULT, repo_root="")
         async with await DedupRepo.open(store, layout) as repo, FsProvider(repo, _version()) as provider:
-            dir1 = (await provider.children(provider.root()))[0]
-            full = await provider.children(dir1)
+            dir1 = ((await provider.children(provider.root())).nodes)[0]
+            full = (await provider.children(dir1)).nodes
             assert len(full) == 6
             assert [f.name for f in full] == sorted(f.name for f in full)
 
-            page = await provider.children(dir1, offset=2, limit=2)
+            page = (await provider.children(dir1, offset=2, limit=2)).nodes
             assert [f.name for f in page] == [f.name for f in full[2:4]]
 
     async def test_directories_sort_before_files_regardless_of_name(self, tmp_path: Path) -> None:
@@ -306,19 +323,19 @@ class TestPagination:
         store = LocalFsStore(tmp_path)
         layout = RepoLayout(kind=RepoKind.VAULT, repo_root="")
         async with await DedupRepo.open(store, layout) as repo, FsProvider(repo, _version()) as provider:
-            dir1 = (await provider.children(provider.root()))[0]
-            children = await provider.children(dir1)
+            dir1 = ((await provider.children(provider.root())).nodes)[0]
+            children = (await provider.children(dir1)).nodes
             assert [c.name for c in children] == ["zzz_dir", "aaa.txt"]
 
     async def test_pagination_offset_past_end_returns_empty(self, repo: DedupRepo) -> None:
         async with FsProvider(repo, _version()) as provider:
-            dir1 = (await provider.children(provider.root()))[0]
-            assert await provider.children(dir1, offset=100, limit=10) == []
+            dir1 = ((await provider.children(provider.root())).nodes)[0]
+            assert (await provider.children(dir1, offset=100, limit=10)).nodes == []
 
     async def test_pagination_limit_none_returns_everything(self, repo: DedupRepo) -> None:
         async with FsProvider(repo, _version()) as provider:
-            dir1 = (await provider.children(provider.root()))[0]
-            assert len(await provider.children(dir1, offset=0, limit=None)) == 2
+            dir1 = ((await provider.children(provider.root())).nodes)[0]
+            assert len((await provider.children(dir1, offset=0, limit=None)).nodes) == 2
 
 
 class TestMtime:
@@ -331,8 +348,8 @@ class TestMtime:
         store = LocalFsStore(tmp_path)
         layout = RepoLayout(kind=RepoKind.VAULT, repo_root="")
         async with await DedupRepo.open(store, layout) as repo, FsProvider(repo, _version()) as provider:
-            dir1 = (await provider.children(provider.root()))[0]
-            children = await provider.children(dir1)
+            dir1 = ((await provider.children(provider.root())).nodes)[0]
+            children = (await provider.children(dir1)).nodes
             by_name = {c.name: c for c in children}
             assert (by_name["corrupt.txt"]).mtime is None
             # The other rows are unaffected.

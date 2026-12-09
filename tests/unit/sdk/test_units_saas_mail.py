@@ -503,7 +503,7 @@ async def test_gws_labels_reuse_the_open_mail_db_instead_of_materializing_it_aga
 class TestGwsTree:
     async def test_root_lists_a_single_synthetic_mail_group(self, gws_provider: SaasWorkloadProvider[Any]) -> None:
         # GWS has no folders: every message sits in the one root_name group.
-        groups = await gws_provider.children(gws_provider.root())
+        groups = (await gws_provider.children(gws_provider.root())).nodes
         assert len(groups) == 1
         assert groups[0].name == "Mail"
         assert groups[0].is_leaf is False
@@ -511,13 +511,13 @@ class TestGwsTree:
     async def test_group_lists_both_mails_with_real_label_names_and_the_empty_boundary(
         self, gws_provider: SaasWorkloadProvider[Any]
     ) -> None:
-        [group] = await gws_provider.children(gws_provider.root())
-        mails = await gws_provider.children(group)
+        [group] = (await gws_provider.children(gws_provider.root())).nodes
+        mails = (await gws_provider.children(group)).nodes
         by_name = {mail.name: mail for mail in mails}
         assert set(by_name) == {"Hello", "No Labels"}
         # mail-1's one real label membership resolves through the object-name
         # index to its real definitions-table name, not the raw label_id.
-        assert by_name["Hello"].details.get("labels") == ["Important"]
+        assert by_name["Hello"].details.get("labels") == ("Important",)
         assert "labels" not in by_name["No Labels"].details
 
 
@@ -536,7 +536,7 @@ class TestMailDisplayName:
 
 class TestTree:
     async def test_root_lists_the_folder(self, provider: SaasWorkloadProvider[Any]) -> None:
-        folders = await provider.children(provider.root())
+        folders = (await provider.children(provider.root())).nodes
         assert len(folders) == 1
         assert folders[0].name == "folder-1"
 
@@ -549,15 +549,15 @@ class TestTree:
         async with await DedupRepo.open(store, layout) as repo, SaasStreamCache(repo) as saas_streams:
             provider = await open_mail_provider(repo, _version(), saas_streams)
             try:
-                folders = await provider.children(provider.root())
+                folders = (await provider.children(provider.root())).nodes
                 assert len(folders) == 1
                 assert folders[0].name == "Inbox"
             finally:
                 await provider.close()
 
     async def test_folder_lists_the_mail(self, provider: SaasWorkloadProvider[Any]) -> None:
-        [folder] = await provider.children(provider.root())
-        mails = await provider.children(folder)
+        [folder] = (await provider.children(provider.root())).nodes
+        mails = (await provider.children(folder)).nodes
         assert len(mails) == 1
         assert mails[0].name == "Hello"
         assert mails[0].kind is UnitKind.MAIL
@@ -571,15 +571,15 @@ class TestTree:
         async with await DedupRepo.open(store, layout) as repo, SaasStreamCache(repo) as saas_streams:
             provider = await open_mail_provider(repo, _version(), saas_streams)
             try:
-                [folder] = await provider.children(provider.root())
-                [mail] = await provider.children(folder)
+                [folder] = (await provider.children(provider.root())).nodes
+                [mail] = (await provider.children(folder)).nodes
                 assert mail.name == "(no subject)"
                 assert "mail-1" not in mail.name
             finally:
                 await provider.close()
 
     async def test_unit_on_a_folder_raises(self, provider: SaasWorkloadProvider[Any]) -> None:
-        [folder] = await provider.children(provider.root())
+        [folder] = (await provider.children(provider.root())).nodes
         with pytest.raises(NotRestorableError, match="not a restorable unit"):
             await provider.unit(folder)
 
@@ -597,8 +597,8 @@ class TestTree:
         async with await DedupRepo.open(store, layout) as repo, SaasStreamCache(repo) as saas_streams:
             provider = await open_mail_provider(repo, _version(), saas_streams)
             try:
-                [folder] = await provider.children(provider.root())
-                mails = await provider.children(folder)
+                [folder] = (await provider.children(provider.root())).nodes
+                mails = (await provider.children(folder)).nodes
                 assert [mail.name for mail in mails] == ["Newest", "Middle", "Oldest"]
             finally:
                 await provider.close()
@@ -627,7 +627,7 @@ class TestTree:
 
         monkeypatch.setattr(Table, "select", counting_select)
 
-        [folder] = await provider.children(provider.root())
+        [folder] = (await provider.children(provider.root())).nodes
         calls.clear()
         await provider.children(folder)
         assert calls == [("parent_folder_id = ?", ("folder-1",))]
@@ -645,7 +645,7 @@ class TestM365RealFolderHierarchy:
         async with await DedupRepo.open(store, layout) as repo, SaasStreamCache(repo) as saas_streams:
             provider = await open_mail_provider(repo, _version(), saas_streams)
             try:
-                folders = await provider.children(provider.root())
+                folders = (await provider.children(provider.root())).nodes
                 # Inbox has zero direct mail -- it must still appear.
                 assert {folder.name for folder in folders} == {"Inbox", "Sent"}
                 assert all(folder.is_leaf is False for folder in folders)
@@ -659,8 +659,8 @@ class TestM365RealFolderHierarchy:
         async with await DedupRepo.open(store, layout) as repo, SaasStreamCache(repo) as saas_streams:
             provider = await open_mail_provider(repo, _version(), saas_streams)
             try:
-                [inbox] = [f for f in await provider.children(provider.root()) if f.name == "Inbox"]
-                children = await provider.children(inbox)
+                [inbox] = [f for f in (await provider.children(provider.root())).nodes if f.name == "Inbox"]
+                children = (await provider.children(inbox)).nodes
                 assert [child.name for child in children] == ["haha"]
                 assert children[0].is_leaf is False
             finally:
@@ -673,9 +673,9 @@ class TestM365RealFolderHierarchy:
         async with await DedupRepo.open(store, layout) as repo, SaasStreamCache(repo) as saas_streams:
             provider = await open_mail_provider(repo, _version(), saas_streams)
             try:
-                [inbox] = [f for f in await provider.children(provider.root()) if f.name == "Inbox"]
-                [haha] = await provider.children(inbox)
-                mails = await provider.children(haha)
+                [inbox] = [f for f in (await provider.children(provider.root())).nodes if f.name == "Inbox"]
+                [haha] = (await provider.children(inbox)).nodes
+                mails = (await provider.children(haha)).nodes
                 assert [mail.name for mail in mails] == ["Under Haha"]
                 assert mails[0].kind is UnitKind.MAIL
             finally:
@@ -688,8 +688,8 @@ class TestM365RealFolderHierarchy:
         async with await DedupRepo.open(store, layout) as repo, SaasStreamCache(repo) as saas_streams:
             provider = await open_mail_provider(repo, _version(), saas_streams)
             try:
-                [sent] = [f for f in await provider.children(provider.root()) if f.name == "Sent"]
-                mails = await provider.children(sent)
+                [sent] = [f for f in (await provider.children(provider.root())).nodes if f.name == "Sent"]
+                mails = (await provider.children(sent)).nodes
                 assert [mail.name for mail in mails] == ["Under Sent"]
             finally:
                 await provider.close()
@@ -701,7 +701,7 @@ class TestM365RealFolderHierarchy:
         async with await DedupRepo.open(store, layout) as repo, SaasStreamCache(repo) as saas_streams:
             provider = await open_mail_provider(repo, _version(), saas_streams)
             try:
-                [inbox] = [f for f in await provider.children(provider.root()) if f.name == "Inbox"]
+                [inbox] = [f for f in (await provider.children(provider.root())).nodes if f.name == "Inbox"]
                 with pytest.raises(NotRestorableError, match="not a restorable unit"):
                     await provider.unit(inbox)
             finally:
@@ -738,11 +738,11 @@ class TestArchiveMailFolderHierarchy:
         async with await DedupRepo.open(store, layout) as repo, SaasStreamCache(repo) as saas_streams:
             provider = await open_archive_mail_provider(repo, _version(), saas_streams)
             try:
-                [inbox] = await provider.children(provider.root())
+                [inbox] = (await provider.children(provider.root())).nodes
                 assert inbox.name == "Inbox"
-                [haha] = await provider.children(inbox)
+                [haha] = (await provider.children(inbox)).nodes
                 assert haha.name == "haha"
-                mails_list = await provider.children(haha)
+                mails_list = (await provider.children(haha)).nodes
                 assert [mail.name for mail in mails_list] == ["Under Haha"]
             finally:
                 await provider.close()
@@ -750,8 +750,8 @@ class TestArchiveMailFolderHierarchy:
 
 class TestUnit:
     async def test_builds_a_valid_eml_with_the_real_attachment_bytes(self, provider: SaasWorkloadProvider[Any]) -> None:
-        [folder] = await provider.children(provider.root())
-        [mail] = await provider.children(folder)
+        [folder] = (await provider.children(provider.root())).nodes
+        [mail] = (await provider.children(folder)).nodes
         content = (await provider.unit(mail)).content
         data = await content.read()
 
@@ -761,29 +761,43 @@ class TestUnit:
         assert attachment.get_payload(decode=True) == b"the real attachment bytes"
         assert attachment.get("X-ABL-ID") is None
 
-    async def test_unit_name_has_eml_extension(self, provider: SaasWorkloadProvider[Any]) -> None:
-        [folder] = await provider.children(provider.root())
-        [mail] = await provider.children(folder)
+    async def test_a_read_once_assembles_the_eml_keeping_no_chunk(self, provider: SaasWorkloadProvider[Any]) -> None:
+        [folder] = (await provider.children(provider.root())).nodes
+        [mail] = (await provider.children(folder)).nodes
+        content = (await provider.unit(mail)).content
+        pool = provider._dedup_file.pool
+        pool.release_caches()
+        data = await content.once().read()
+        assert b"Subject: Hello" in data
+        assert len(pool._chunks) == 0
+        assert await content.read() == data
+        assert len(pool._chunks) > 0
+
+    async def test_unit_file_name_has_eml_extension(self, provider: SaasWorkloadProvider[Any]) -> None:
+        [folder] = (await provider.children(provider.root())).nodes
+        [mail] = (await provider.children(folder)).nodes
         unit = await provider.unit(mail)
-        assert unit.name == "Hello.eml"
+        assert (unit.name, unit.file_name) == ("Hello", "Hello.eml")
 
-    async def test_the_listed_node_exports_under_the_units_own_name(self, provider: SaasWorkloadProvider[Any]) -> None:
+    async def test_the_listed_node_exports_under_the_units_own_file_name(
+        self, provider: SaasWorkloadProvider[Any]
+    ) -> None:
         """A folder export names files from the listing alone, without assembling each mail."""
-        [folder] = await provider.children(provider.root())
-        [mail] = await provider.children(folder)
-        assert mail.export_name == (await provider.unit(mail)).name == "Hello.eml"
+        [folder] = (await provider.children(provider.root())).nodes
+        [mail] = (await provider.children(folder)).nodes
+        assert mail.file_name == (await provider.unit(mail)).file_name == "Hello.eml"
 
-    async def test_unit_name_for_an_empty_subject_mail_is_no_subject_not_the_raw_id(self, tmp_path: Path) -> None:
+    async def test_unit_file_name_for_an_empty_subject_mail_is_no_subject_not_the_raw_id(self, tmp_path: Path) -> None:
         _build_mail_repo(tmp_path, subject="")
         store = LocalFsStore(tmp_path)
         layout = RepoLayout(kind=RepoKind.VAULT, repo_root="")
         async with await DedupRepo.open(store, layout) as repo, SaasStreamCache(repo) as saas_streams:
             provider = await open_mail_provider(repo, _version(), saas_streams)
             try:
-                [folder] = await provider.children(provider.root())
-                [mail] = await provider.children(folder)
+                [folder] = (await provider.children(provider.root())).nodes
+                [mail] = (await provider.children(folder)).nodes
                 unit = await provider.unit(mail)
-                assert unit.name == "(no subject).eml"
+                assert unit.file_name == "(no subject).eml"
             finally:
                 await provider.close()
 
@@ -796,8 +810,8 @@ class TestAssembleEmlErrors:
         async with await DedupRepo.open(store, layout) as repo, SaasStreamCache(repo) as saas_streams:
             p = await open_mail_provider(repo, _version(), saas_streams)
             try:
-                [folder] = await p.children(p.root())
-                [mail] = await p.children(folder)
+                [folder] = (await p.children(p.root())).nodes
+                [mail] = (await p.children(folder)).nodes
                 unit = await p.unit(mail)  # must not raise here — lazy assembly
                 with pytest.raises(DataCorruptError, match="no skeleton"):
                     await unit.content.read()
@@ -811,8 +825,8 @@ class TestAssembleEmlErrors:
         async with await DedupRepo.open(store, layout) as repo, SaasStreamCache(repo) as saas_streams:
             p = await open_mail_provider(repo, _version(), saas_streams)
             try:
-                [folder] = await p.children(p.root())
-                [mail] = await p.children(folder)
+                [folder] = (await p.children(p.root())).nodes
+                [mail] = (await p.children(folder)).nodes
                 unit = await p.unit(mail)  # must not raise here — lazy assembly
                 with pytest.raises(DataCorruptError, match="did not parse as JSON"):
                     await unit.content.read()
@@ -964,10 +978,10 @@ class TestOpenArchiveMailProvider:
             provider = await open_archive_mail_provider(repo, _version(), saas_streams)
             try:
                 assert provider.root().name == "Archive"
-                folders = await provider.children(provider.root())
+                folders = (await provider.children(provider.root())).nodes
                 assert len(folders) == 1
                 folder = folders[0]
-                mails = await provider.children(folder)
+                mails = (await provider.children(folder)).nodes
                 assert len(mails) == 1
                 assert mails[0].name == "Hello"
                 assert mails[0].kind is UnitKind.MAIL

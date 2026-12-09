@@ -15,6 +15,7 @@ from ..dedup.keys import probe_encrypted as _probe_encrypted
 from ..errors import ApmRepoError, NotFoundError, StorageBackendError
 from ..presentation.progress import Progress, ProgressCallback
 from ..storage.base import ObjectStore
+from ..storage.block_cache import CachingStore, DiskCache
 from ..storage.layout import (
     RepoKind,
     RepoLayout,
@@ -25,8 +26,9 @@ from ..storage.layout import (
 from ..storage.local import LocalFsStore
 from ..storage.recording import TraceEvent as TraceEvent
 from ..storage.recording import TracingStore
+from ..storage.store_descriptor import describe_store
 from ..units.node_ref import NodeRef
-from .catalog import NodeFrame, RawView
+from .catalog import Reached
 from .repository import Repository
 
 
@@ -39,18 +41,28 @@ async def _resolve_key_verification(
 
 
 def _backing_of(store: ObjectStore) -> object:
-    """The store behind a possible ``TracingStore`` wrapper: two traced
+    """The store behind any ``CachingStore``/``TracingStore`` wrappers: two
     discoveries over one store get separate wrappers."""
-    return store.backing if isinstance(store, TracingStore) else store
+    while isinstance(store, (CachingStore, TracingStore)):
+        store = store.backing
+    return store
 
 
 class Session(AsyncClosing):
     """Discovers repositories and owns every store and ``Repository`` it
     hands out. Use as an async context manager or call ``close``;
     ``close_repo`` releases one repository early.
+
+    Args:
+        disk_cache: Reads every store this session discovers in whose
+            descriptor names a ``cache_identity`` (the S3, Azure and SMB
+            stores) through this cache; other stores, or every store with
+            ``None``, are read as they are. Reads it answers reach no
+            ``discover`` ``trace``.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, disk_cache: DiskCache | None = None) -> None:
+        self._disk_cache = disk_cache
         # Every repository handed out, with the store it reads through.
         self._repos: dict[Repository, ObjectStore] = {}
         # Tracked here, not per Repository: one discovery's store is shared
@@ -116,8 +128,7 @@ class Session(AsyncClosing):
         ones run concurrently, so a slow later layout never holds back a
         repository already opened; repositories are yielded in the order
         they were found."""
-        if trace is not None:
-            store = TracingStore(store, trace)
+        store = self._wrapped(store, trace)
         self._stores.append(store)
         keys = KeyMaterial.from_key_string(key) if key else None
 
@@ -182,7 +193,17 @@ class Session(AsyncClosing):
         """``discover``, collected into a list."""
         return [repo async for repo in self.discover(source, key, root=root, progress=progress, trace=trace)]
 
-    async def resolve(self, ref: str | NodeRef, *, raw: RawView | None = None) -> NodeFrame:
+    def _wrapped(self, store: ObjectStore, trace: Callable[[TraceEvent], None] | None) -> ObjectStore:
+        """``store`` traced to ``trace``, then read through this session's
+        disk cache as ``disk_cache`` says."""
+        descriptor = describe_store(store) if self._disk_cache is not None else None
+        if trace is not None:
+            store = TracingStore(store, trace)
+        if self._disk_cache is not None and descriptor is not None and descriptor.cache_identity is not None:
+            store = CachingStore(store, self._disk_cache, descriptor.cache_identity)
+        return store
+
+    async def resolve(self, ref: NodeRef) -> Reached:
         """``Repository.resolve`` on whichever open repository owns
         ``ref.repo_path``; a caller holding the repository already can call
         that directly.
@@ -193,10 +214,8 @@ class Session(AsyncClosing):
             InvalidArgumentError: See ``Repository.resolve``.
             KeyRequiredError: See ``Repository.resolve``.
             KeyMismatchError: See ``Repository.resolve``.
-            ValueError: The string is not a parseable ref.
         """
-        node_ref = NodeRef.coerce(ref)
-        return await self._repo_for_ref(node_ref).resolve(node_ref, raw=raw)
+        return await self._repo_for_ref(ref).resolve(ref)
 
     def _repo_for_ref(self, node_ref: NodeRef) -> Repository:
         for repo in self._repos:

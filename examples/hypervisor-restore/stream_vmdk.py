@@ -21,7 +21,7 @@ from collections.abc import Callable, Mapping
 from typing import Protocol
 
 from apm_restore_common import RestoreError, SourceDisk, export_disk
-from synology_apm_repo.sdk.export import BufferedExportSink, FlushableSegment
+from synology_apm_repo.sdk.export import BufferedExportSink, FlushableSegment, Holes
 
 SECTOR = 512
 GRAIN_SECTORS = 128
@@ -127,7 +127,7 @@ class StreamOptimizedVmdkSink(BufferedExportSink):
         await self._output.write(data)
         self._sector += len(data) // SECTOR
 
-    async def create_destination(self, logical_size: int, *, sparse: bool) -> None:
+    async def create_destination(self, logical_size: int, *, holes: Holes) -> None:
         self._capacity = -(-logical_size // SECTOR)
         text = descriptor(self._capacity, cid=self._cid, file_name=self._file_name)
         self._descriptor_sectors = -(-len(text) // SECTOR)

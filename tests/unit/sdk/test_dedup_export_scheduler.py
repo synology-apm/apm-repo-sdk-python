@@ -21,6 +21,7 @@ from typing import Any, ClassVar, Literal, cast
 
 import pytest
 
+from support.composition import composition_root
 from support.fakes import faithful_to
 from support.format_builders import (
     mapping_record,
@@ -30,8 +31,7 @@ from support.repo_builders import (
     write_composition_entries,
 )
 from support.store_fakes import BlockingStore, WrappingStore
-from synology_apm_repo.sdk import concurrency
-from synology_apm_repo.sdk.api import export as api_export_mod
+from synology_apm_repo.sdk import Admit, concurrency
 from synology_apm_repo.sdk.dedup import chunk_walk as chunk_walk_mod
 from synology_apm_repo.sdk.dedup import export_scheduler as export_scheduler_mod
 from synology_apm_repo.sdk.dedup import export_sink as export_sink_mod
@@ -40,19 +40,20 @@ from synology_apm_repo.sdk.dedup.composition_reader import CompositionReader
 from synology_apm_repo.sdk.dedup.dedup_file import ByteRangeView, DedupFile
 from synology_apm_repo.sdk.dedup.export_scheduler import (
     MAX_EXPORT_WORKERS,
+    ExportContext,
+    ExportOptions,
     ExportTuning,
-    SharedExportTuning,
     _ExportAccounting,
     export_to_writer,
 )
 from synology_apm_repo.sdk.dedup.export_sink import AbortOutcome, OffsetWriter, RandomAccessExportSink, run_sink_export
 from synology_apm_repo.sdk.dedup.export_workers import ExportExecutor
 from synology_apm_repo.sdk.dedup.extent import ExportResult, ExtentKind
-from synology_apm_repo.sdk.dedup.local_file_sink import LocalFileDescriptor, LocalFileSink
+from synology_apm_repo.sdk.dedup.local_file_sink import Destination, LocalFileDescriptor, LocalFileSink
 from synology_apm_repo.sdk.dedup.pool import BucketReaderCache, Pool
 from synology_apm_repo.sdk.dedup.pool_descriptor import PoolDescriptor
 from synology_apm_repo.sdk.errors import ApmRepoError, DataCorruptError, WorkerProcessError
-from synology_apm_repo.sdk.export import run_export
+from synology_apm_repo.sdk.export import Holes, run_export
 from synology_apm_repo.sdk.format.const import FIXED_CHUNK_LENGTH
 from synology_apm_repo.sdk.identifiers import BucketId, StreamId
 from synology_apm_repo.sdk.storage.base import ObjectStore
@@ -64,12 +65,15 @@ from unit.sdk.dedup_export_fakes import (
     SESSION_ID,
     SIZE,
     STREAM_ID,
+    RecordingWriter,
     SegmentCollector,
     build_blocking_dedup_file,
     dedup_file_at,
+    export_context,
     export_to,
     standard_entries,
 )
+from unit.sdk.pool_fakes import read_chunk
 
 _O_BINARY = getattr(os, "O_BINARY", 0)
 
@@ -112,11 +116,11 @@ async def _naive_export_to(
     file_like: DedupFile | ByteRangeView,
     dst: Path,
     *,
-    sparse: bool = True,
+    holes: Holes = Holes.LEAVE,
     progress: Callable[[int], Awaitable[None]] | None = None,
 ) -> ExportResult:
     """Walks extents in logical order, fetching one chunk at a time via
-    ``pool.read_chunk()`` with no bucket grouping or merged reads."""
+    ``Pool.place_chunks()``, with no bucket grouping or merged reads."""
     if isinstance(file_like, ByteRangeView):
         base = file_like._base
         pool = base._pool
@@ -131,7 +135,7 @@ async def _naive_export_to(
         size = file_like.size
 
     window_end = window_start + size
-    holes = zeros = bytes_written = 0
+    hole_bytes = zeros = bytes_written = 0
     # A raw fd avoids a blocking Path method across the awaits (ASYNC230/ASYNC240).
     fd = os.open(dst, os.O_WRONLY | _O_BINARY | os.O_CREAT | os.O_TRUNC)
     try:
@@ -144,13 +148,13 @@ async def _naive_export_to(
             length = seg_end - seg_start
             local_off = seg_start - window_start
             if extent.kind is ExtentKind.HOLE:
-                holes += length
-                if not sparse:
+                hole_bytes += length
+                if holes is Holes.ZERO:
                     _oracle_pwrite(fd, bytes(length), local_off)
                 continue
             if extent.kind is ExtentKind.ZERO:
                 zeros += length
-                if not sparse:
+                if holes is Holes.ZERO:
                     _oracle_pwrite(fd, bytes(length), local_off)
                 continue
             assert extent.map_num > 0
@@ -159,7 +163,7 @@ async def _naive_export_to(
             buf = bytearray(length)
             for k in range(first_k, last_k + 1):
                 addr_k = extent.addr.advance(k % extent.map_num)
-                chunk = await pool.read_chunk(addr_k)
+                chunk = await read_chunk(pool, addr_k)
                 chunk_start = extent.offset + k * FIXED_CHUNK_LENGTH
                 lo = max(seg_start, chunk_start) - chunk_start
                 hi = min(seg_end, chunk_start + FIXED_CHUNK_LENGTH) - chunk_start
@@ -171,31 +175,31 @@ async def _naive_export_to(
                 await progress(length)
     finally:
         os.close(fd)
-    return ExportResult(bytes_written=bytes_written, logical_size=size, holes=holes, zeros=zeros)
+    return ExportResult(bytes_written=bytes_written, logical_size=size, holes=hole_bytes, zeros=zeros)
 
 
 class TestCorrectness:
     async def test_matches_the_naive_oracle_byte_for_byte(self, dedup_file: DedupFile, tmp_path: Path) -> None:
         naive_dst = tmp_path / "naive.bin"
         production_dst = tmp_path / "production.bin"
-        r_naive = await _naive_export_to(dedup_file, naive_dst, sparse=True)
-        r_production = await export_to(dedup_file, production_dst, sparse=True)
+        r_naive = await _naive_export_to(dedup_file, naive_dst, holes=Holes.LEAVE)
+        r_production = await export_to(dedup_file, production_dst, holes=Holes.LEAVE)
         assert naive_dst.read_bytes() == production_dst.read_bytes()
         assert r_naive == r_production
 
     async def test_matches_the_naive_oracle_non_sparse(self, dedup_file: DedupFile, tmp_path: Path) -> None:
         naive_dst = tmp_path / "naive.bin"
         production_dst = tmp_path / "production.bin"
-        await _naive_export_to(dedup_file, naive_dst, sparse=False)
-        await export_to(dedup_file, production_dst, sparse=False)
+        await _naive_export_to(dedup_file, naive_dst, holes=Holes.ZERO)
+        await export_to(dedup_file, production_dst, holes=Holes.ZERO)
         assert naive_dst.read_bytes() == production_dst.read_bytes()
 
     async def test_matches_the_naive_oracle_for_a_byte_range_view(self, dedup_file: DedupFile, tmp_path: Path) -> None:
         view = dedup_file.view(24576, 4 * 4096)
         naive_dst = tmp_path / "naive.bin"
         production_dst = tmp_path / "production.bin"
-        r_naive = await _naive_export_to(view, naive_dst, sparse=True)
-        r_production = await export_to(view, production_dst, sparse=True)
+        r_naive = await _naive_export_to(view, naive_dst, holes=Holes.LEAVE)
+        r_production = await export_to(view, production_dst, holes=Holes.LEAVE)
         assert naive_dst.read_bytes() == production_dst.read_bytes()
         assert r_naive == r_production
 
@@ -208,8 +212,8 @@ class TestCorrectness:
         view = dedup_file.view(4096, 8192)
         naive_dst = tmp_path / "naive.bin"
         production_dst = tmp_path / "production.bin"
-        r_naive = await _naive_export_to(view, naive_dst, sparse=False)
-        r_production = await export_to(view, production_dst, sparse=False)
+        r_naive = await _naive_export_to(view, naive_dst, holes=Holes.ZERO)
+        r_production = await export_to(view, production_dst, holes=Holes.ZERO)
         assert naive_dst.read_bytes() == production_dst.read_bytes()
         assert r_naive == r_production
 
@@ -221,7 +225,7 @@ class TestCorrectness:
         write_bucket(tmp_path / "Pool" / "0" / "0.buk", CHUNK_PLAINTEXTS)
         store = LocalFsStore(tmp_path)
         dir_cache = DirCache(store)
-        comp_reader = CompositionReader(store, dir_cache, "Composition", STREAM_ID, SESSION_ID)
+        comp_reader = CompositionReader(composition_root(store, dir_cache), STREAM_ID, SESSION_ID)
         pool = Pool(store, "Pool", dir_cache)
         file = DedupFile(comp_reader, pool, HEAD_OFF, size=truncated_size)
 
@@ -244,14 +248,14 @@ class TestCorrectness:
         write_bucket(tmp_path / "Pool" / "0" / "0.buk", CHUNK_PLAINTEXTS)
         store = LocalFsStore(tmp_path)
         dir_cache = DirCache(store)
-        comp_reader = CompositionReader(store, dir_cache, "Composition", STREAM_ID, SESSION_ID)
+        comp_reader = CompositionReader(composition_root(store, dir_cache), STREAM_ID, SESSION_ID)
         pool = Pool(store, "Pool", dir_cache)
         file = DedupFile(comp_reader, pool, HEAD_OFF, size=truncated_size)
 
         naive_dst = tmp_path / "naive.bin"
         production_dst = tmp_path / "production.bin"
-        r_naive = await _naive_export_to(file, naive_dst, sparse=False)
-        r_production = await export_to(file, production_dst, sparse=False)
+        r_naive = await _naive_export_to(file, naive_dst, holes=Holes.ZERO)
+        r_production = await export_to(file, production_dst, holes=Holes.ZERO)
         assert naive_dst.stat().st_size == truncated_size
         assert production_dst.stat().st_size == truncated_size
         assert naive_dst.read_bytes() == production_dst.read_bytes()
@@ -267,7 +271,7 @@ class TestCorrectness:
         write_bucket(tmp_path / "Pool" / "0" / "1.buk", _BUCKET_1_PLAINTEXTS)
         store = LocalFsStore(tmp_path)
         dir_cache = DirCache(store)
-        comp_reader = CompositionReader(store, dir_cache, "Composition", STREAM_ID, SESSION_ID)
+        comp_reader = CompositionReader(composition_root(store, dir_cache), STREAM_ID, SESSION_ID)
         pool = Pool(store, "Pool", dir_cache)
         file = DedupFile(comp_reader, pool, HEAD_OFF, size=16384)
 
@@ -320,9 +324,7 @@ class TestBehavior:
             store.armed = True
 
         async def do_export() -> object:
-            return await export_to(
-                file, dst, progress=_arm_on_first_progress, tuning=SharedExportTuning(window_entries=1)
-            )
+            return await export_to(file, dst, progress=_arm_on_first_progress, tuning=ExportTuning(window_entries=1))
 
         task = asyncio.create_task(do_export())
         await store.blocked.wait()
@@ -341,7 +343,7 @@ class TestBehavior:
         write_bucket(tmp_path / "Pool" / "0" / "0.buk", CHUNK_PLAINTEXTS)
         store = LocalFsStore(tmp_path)
         dir_cache = DirCache(store)
-        comp_reader = CompositionReader(store, dir_cache, "Composition", STREAM_ID, SESSION_ID)
+        comp_reader = CompositionReader(composition_root(store, dir_cache), STREAM_ID, SESSION_ID)
         pool = Pool(store, "Pool", dir_cache)
         unsized = DedupFile(comp_reader, pool, HEAD_OFF, size=None)
         with pytest.raises(ValueError, match="known size"):
@@ -367,9 +369,9 @@ class TestWindowing:
     ) -> None:
         naive_dst = tmp_path / "naive.bin"
         production_dst = tmp_path / "production.bin"
-        r_naive = await _naive_export_to(dedup_file, naive_dst, sparse=True)
+        r_naive = await _naive_export_to(dedup_file, naive_dst, holes=Holes.LEAVE)
         r_production = await export_to(
-            dedup_file, production_dst, sparse=True, tuning=SharedExportTuning(window_entries=window_entries)
+            dedup_file, production_dst, holes=Holes.LEAVE, tuning=ExportTuning(window_entries=window_entries)
         )
         assert naive_dst.read_bytes() == production_dst.read_bytes()
         assert r_naive == r_production
@@ -382,22 +384,22 @@ class TestWindowing:
         write_bucket(tmp_path / "Pool" / "0" / "1.buk", _BUCKET_1_PLAINTEXTS)
         store = LocalFsStore(tmp_path)
         dir_cache = DirCache(store)
-        comp_reader = CompositionReader(store, dir_cache, "Composition", STREAM_ID, SESSION_ID)
+        comp_reader = CompositionReader(composition_root(store, dir_cache), STREAM_ID, SESSION_ID)
         pool = Pool(store, "Pool", dir_cache)
         file = DedupFile(comp_reader, pool, HEAD_OFF, size=16384)
 
         naive_dst = tmp_path / "naive.bin"
         production_dst = tmp_path / "production.bin"
         await _naive_export_to(file, naive_dst)
-        await export_to(file, production_dst, tuning=SharedExportTuning(window_entries=1))
+        await export_to(file, production_dst, tuning=ExportTuning(window_entries=1))
         assert naive_dst.read_bytes() == production_dst.read_bytes()
 
     async def test_holes_and_zeros_are_summed_across_windows_not_just_the_last_ones(
         self, dedup_file: DedupFile, tmp_path: Path
     ) -> None:
-        default_result = await export_to(dedup_file, tmp_path / "default.bin", sparse=False)
+        default_result = await export_to(dedup_file, tmp_path / "default.bin", holes=Holes.ZERO)
         windowed_result = await export_to(
-            dedup_file, tmp_path / "windowed.bin", sparse=False, tuning=SharedExportTuning(window_entries=1)
+            dedup_file, tmp_path / "windowed.bin", holes=Holes.ZERO, tuning=ExportTuning(window_entries=1)
         )
         assert windowed_result.holes == default_result.holes
         assert windowed_result.zeros == default_result.zeros
@@ -408,7 +410,7 @@ class TestWindowing:
             dedup_file,
             tmp_path / "out.bin",
             progress=_recording_progress(calls),
-            tuning=SharedExportTuning(window_entries=1),
+            tuning=ExportTuning(window_entries=1),
         )
         assert len(calls) > 1  # one report per window
         assert all(written > 0 for written in calls)
@@ -423,7 +425,7 @@ class _NoWriteSink:
     caps = export_sink_mod.SinkCaps()
     preallocated = False
 
-    async def open(self, logical_size: int, *, sparse: bool) -> None: ...
+    async def open(self, logical_size: int, *, holes: Holes) -> None: ...
 
     async def write_at(self, offset: int, data: bytes | memoryview) -> None: ...
 
@@ -477,9 +479,7 @@ class TestPipelinedWriter:
             store.armed = True
 
         async def do_export() -> object:
-            return await export_to(
-                file, dst, progress=_arm_on_first_progress, tuning=SharedExportTuning(window_entries=1)
-            )
+            return await export_to(file, dst, progress=_arm_on_first_progress, tuning=ExportTuning(window_entries=1))
 
         task = asyncio.create_task(do_export())
         await store.blocked.wait()
@@ -519,10 +519,10 @@ class _FailingStore(WrappingStore):
         super().__init__(backing)
         self._fail_path_suffix = fail_path_suffix
 
-    async def read(self, path: str, offset: int = 0, length: int | None = None) -> bytes:
+    async def read(self, path: str, offset: int = 0, length: int | None = None, *, admit: Admit = Admit.CACHE) -> bytes:
         if path.endswith(self._fail_path_suffix):
             raise DataCorruptError(f"synthetic failure for {path!r}", ref=path)
-        return await self._backing.read(path, offset, length)
+        return await self._backing.read(path, offset, length, admit=admit)
 
 
 def _two_bucket_file(tmp_path: Path, *, in_process: bool = False) -> DedupFile:
@@ -535,7 +535,7 @@ def _two_bucket_file(tmp_path: Path, *, in_process: bool = False) -> DedupFile:
     write_bucket(tmp_path / "Pool" / "0" / "1.buk", _BUCKET_1_PLAINTEXTS)
     store: ObjectStore = BlockingStore(LocalFsStore(tmp_path)) if in_process else LocalFsStore(tmp_path)
     dir_cache = DirCache(store)
-    comp_reader = CompositionReader(store, dir_cache, "Composition", STREAM_ID, SESSION_ID)
+    comp_reader = CompositionReader(composition_root(store, dir_cache), STREAM_ID, SESSION_ID)
     pool = Pool(store, "Pool", dir_cache)
     return DedupFile(comp_reader, pool, HEAD_OFF, size=16384)
 
@@ -552,7 +552,7 @@ class _ProbeStore(WrappingStore):
         self._overlap = overlap
         self._overlapped = asyncio.Event()
 
-    async def read(self, path: str, offset: int = 0, length: int | None = None) -> bytes:
+    async def read(self, path: str, offset: int = 0, length: int | None = None, *, admit: Admit = Admit.CACHE) -> bytes:
         self._inflight += 1
         self.peak = max(self.peak, self._inflight)
         if self._inflight >= self._overlap:
@@ -560,7 +560,7 @@ class _ProbeStore(WrappingStore):
         try:
             if path.startswith("Pool/"):
                 await self._overlapped.wait()
-            return await self._backing.read(path, offset, length)
+            return await self._backing.read(path, offset, length, admit=admit)
         finally:
             self._inflight -= 1
 
@@ -576,7 +576,7 @@ async def _peak_reads(tmp_path: Path, tuning: ExportTuning, *, overlap: int) -> 
         write_bucket(tmp_path / "Pool" / "0" / f"{b}.buk", [bytes([b]) * 4096])
     store = _ProbeStore(LocalFsStore(tmp_path), overlap)
     dir_cache = DirCache(store)
-    comp_reader = CompositionReader(store, dir_cache, "Composition", STREAM_ID, SESSION_ID)
+    comp_reader = CompositionReader(composition_root(store, dir_cache), STREAM_ID, SESSION_ID)
     pool = Pool(store, "Pool", dir_cache)
     file = DedupFile(comp_reader, pool, HEAD_OFF, size=num_buckets * 4096)
     await asyncio.wait_for(export_to(file, tmp_path / "out.bin", tuning=tuning), 10)
@@ -602,7 +602,7 @@ class TestParallel:
         naive_dst = tmp_path / "naive.bin"
         production_dst = tmp_path / "production.bin"
         await _naive_export_to(file, naive_dst)
-        await export_to(file, production_dst, tuning=SharedExportTuning(window_entries=1))
+        await export_to(file, production_dst, tuning=ExportTuning(window_entries=1))
         assert naive_dst.read_bytes() == production_dst.read_bytes()
 
     @pytest.mark.parametrize("max_concurrent_reads", [2, 8])
@@ -633,10 +633,10 @@ class TestParallel:
     async def test_max_concurrent_reads_bounds_and_allows_overlapping_reads(self, tmp_path: Path) -> None:
         """Peak overlapping reads is 1 serially and capped at the setting otherwise."""
         serial = await _peak_reads(
-            tmp_path / "serial", SharedExportTuning(max_concurrent_reads=1, max_concurrent_opens=1), overlap=1
+            tmp_path / "serial", ExportTuning(max_concurrent_reads=1, max_concurrent_opens=1), overlap=1
         )
         capped = await _peak_reads(
-            tmp_path / "capped", SharedExportTuning(max_concurrent_reads=3, max_concurrent_opens=1), overlap=3
+            tmp_path / "capped", ExportTuning(max_concurrent_reads=3, max_concurrent_opens=1), overlap=3
         )
         assert serial == 1
         assert capped == 3
@@ -650,7 +650,7 @@ class TestParallel:
         write_bucket(tmp_path / "Pool" / "0" / "1.buk", _BUCKET_1_PLAINTEXTS)
         store = _FailingStore(LocalFsStore(tmp_path), fail_path_suffix="1.buk")
         dir_cache = DirCache(store)
-        comp_reader = CompositionReader(store, dir_cache, "Composition", STREAM_ID, SESSION_ID)
+        comp_reader = CompositionReader(composition_root(store, dir_cache), STREAM_ID, SESSION_ID)
         pool = Pool(store, "Pool", dir_cache)
         file = DedupFile(comp_reader, pool, HEAD_OFF, size=16384)
 
@@ -728,7 +728,7 @@ class TestWorkersNeedManyBucketGroups:
         await _naive_export_to(file, naive_dst)
 
         # Three chunk entries per window: the first window touches both buckets, the second only one.
-        await export_to(file, dst, tuning=SharedExportTuning(window_entries=3, workers=2))
+        await export_to(file, dst, tuning=ExportTuning(window_entries=3, workers=2))
 
         assert (len(built), dispatched) == (1, [2, 1])
         assert dst.read_bytes() == naive_dst.read_bytes()
@@ -739,7 +739,7 @@ class TestWorkersNeedManyBucketGroups:
         file = _two_bucket_file(tmp_path)
         built, dispatched = self._spy(monkeypatch, 2)
 
-        await export_to(file, tmp_path / "out.bin", tuning=SharedExportTuning(window_entries=1, workers=2))
+        await export_to(file, tmp_path / "out.bin", tuning=ExportTuning(window_entries=1, workers=2))
 
         assert (built, dispatched) == ([], [])
 
@@ -758,7 +758,7 @@ class TestWorkersNeedManyBucketGroups:
             with pytest.raises(
                 WorkerProcessError, match="export worker process died unexpectedly"
             ):  # the dead pool is what fails: the executor was used, not skipped
-                await export_to(dedup_file, dst, tuning=SharedExportTuning(executor=executor))
+                await export_to(dedup_file, dst, ctx=ExportContext(executor=executor))
         finally:
             await executor.close()
 
@@ -791,30 +791,52 @@ class TestWorkerCount:
             ExportTuning(max_concurrent_reads=0)
 
     @pytest.mark.parametrize(
-        ("given", "expected"),
+        ("field", "message"),
         [
-            pytest.param(None, (0, 4), id="none_takes_the_defaults"),
-            pytest.param(ExportTuning(workers=3, max_concurrent_reads=2), (3, 2), id="public_settings_carry_over"),
+            pytest.param("window_entries", "window_entries must be 1 or more, got 0", id="window_entries"),
+            pytest.param("max_concurrent_opens", "max_concurrent_opens must be 1 or more, got 0", id="opens"),
         ],
     )
-    def test_shared_tuning_of_a_public_one_keeps_its_settings_with_a_new_cache(
-        self, given: ExportTuning | None, expected: tuple[int, int]
+    def test_fewer_than_one_planned_entry_or_open_is_refused(self, field: str, message: str) -> None:
+        with pytest.raises(ValueError, match=message):
+            ExportTuning(**{field: 0})
+
+    def test_a_context_takes_the_default_options_and_has_a_cache_of_its_own(self) -> None:
+        ctx = ExportContext()
+        assert ctx.options == ExportOptions()
+        assert (ctx.options.tuning.workers, ctx.options.tuning.max_concurrent_reads) == (0, 4)
+        assert isinstance(ctx.export_cache, BucketReaderCache)
+        assert ctx.executor is None
+        assert ExportContext().export_cache is not ctx.export_cache  # one per export
+
+    async def test_a_context_reports_the_bytes_written_so_far_against_its_total(self) -> None:
+        reports: list[tuple[int, int]] = []
+
+        async def progress(done: int, total: int) -> None:
+            reports.append((done, total))
+
+        ctx = ExportContext(ExportOptions(progress=progress), total=10)
+        await ctx.wrote(4)
+        await ctx.wrote(6)
+
+        assert reports == [(4, 10), (10, 10)]
+
+    async def test_shared_workers_start_once_when_first_needed_and_close_with_the_context(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        shared = SharedExportTuning.of(given)
-        assert (shared.workers, shared.max_concurrent_reads) == expected
-        assert isinstance(shared.export_cache, BucketReaderCache)
-        assert shared.executor is None
-        assert SharedExportTuning.of(given).export_cache is not shared.export_cache  # one per resolution
-
-    def test_shared_tuning_without_a_cache_gets_one_and_keeps_the_rest(self) -> None:
-        given = SharedExportTuning(window_entries=7)
-        shared = SharedExportTuning.of(given)
-        assert isinstance(shared.export_cache, BucketReaderCache)
-        assert shared.window_entries == 7
-
-    def test_shared_tuning_of_a_shared_one_is_that_one(self) -> None:
-        given = SharedExportTuning(window_entries=7, export_cache=BucketReaderCache())
-        assert SharedExportTuning.of(given) is given
+        built, _ = self._spy(monkeypatch)
+        file = _two_bucket_file(tmp_path)
+        dst = tmp_path / "out.bin"
+        dst.write_bytes(b"")
+        descriptor, target = PoolDescriptor.from_pool(file.pool), LocalFileSink(dst).worker_target()
+        async with ExportContext(ExportOptions(tuning=ExportTuning(workers=2))) as ctx:
+            ctx.share_workers(descriptor, target)
+            assert built == [] and ctx.executor is None  # nothing starts until a window needs it
+            assert ctx.shares_workers(descriptor, target)
+            first = ctx.shared_workers(descriptor, target)
+            assert ctx.shared_workers(descriptor, target) is first
+            assert len(built) == 1 and ctx.executor is built[0] is first
+        assert ctx.executor is None
 
     async def test_zero_workers_decode_in_process(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         file = _two_bucket_file(tmp_path)
@@ -889,7 +911,7 @@ class TestWorkerProcessFailure:
                 executor.process_pool.submit(os._exit, 1).result()  # kills the one worker the pool spawned
 
             with pytest.raises(WorkerProcessError, match="worker process died") as excinfo:
-                await export_to(dedup_file, dst, tuning=SharedExportTuning(executor=executor))
+                await export_to(dedup_file, dst, ctx=ExportContext(executor=executor))
 
             assert isinstance(excinfo.value.__cause__, BrokenProcessPool)
         finally:
@@ -903,7 +925,7 @@ class TestWorkerProcessFailure:
             task.cancel()
 
         task = asyncio.create_task(
-            export_to(file, dst, tuning=SharedExportTuning(window_entries=1, workers=2), progress=cancel_the_export)
+            export_to(file, dst, tuning=ExportTuning(window_entries=1, workers=2), progress=cancel_the_export)
         )
         with pytest.raises(asyncio.CancelledError):
             await task
@@ -947,7 +969,7 @@ class TestPrefetchOpens:
         production_dst = tmp_path / "production.bin"
         r_naive = await _naive_export_to(file, naive_dst)
         r_production = await export_to(
-            file, production_dst, tuning=SharedExportTuning(max_concurrent_opens=max_concurrent_opens)
+            file, production_dst, tuning=ExportTuning(max_concurrent_opens=max_concurrent_opens)
         )
         assert naive_dst.read_bytes() == production_dst.read_bytes()
         assert r_naive == r_production
@@ -959,7 +981,7 @@ class TestPrefetchOpens:
         production_dst = tmp_path / "production.bin"
         r_naive = await _naive_export_to(file, naive_dst)
         r_production = await export_to(
-            file, production_dst, tuning=SharedExportTuning(max_concurrent_reads=8, max_concurrent_opens=8)
+            file, production_dst, tuning=ExportTuning(max_concurrent_reads=8, max_concurrent_opens=8)
         )
         assert naive_dst.read_bytes() == production_dst.read_bytes()
         assert r_naive == r_production
@@ -968,10 +990,10 @@ class TestPrefetchOpens:
         """With serial reads, peak overlapping reads is 1 without prefetch and
         capped at the setting with it."""
         off = await _peak_reads(
-            tmp_path / "off", SharedExportTuning(max_concurrent_reads=1, max_concurrent_opens=1), overlap=1
+            tmp_path / "off", ExportTuning(max_concurrent_reads=1, max_concurrent_opens=1), overlap=1
         )
         capped = await _peak_reads(
-            tmp_path / "capped", SharedExportTuning(max_concurrent_reads=1, max_concurrent_opens=3), overlap=3
+            tmp_path / "capped", ExportTuning(max_concurrent_reads=1, max_concurrent_opens=3), overlap=3
         )
         assert off == 1
         assert 3 <= capped <= 3 + 1  # the prefetch opens, plus the serial main loop's own read
@@ -987,12 +1009,12 @@ class TestPrefetchOpens:
         write_bucket(tmp_path / "Pool" / "0" / "1.buk", _BUCKET_1_PLAINTEXTS)
         store = _FailingStore(LocalFsStore(tmp_path), fail_path_suffix="1.buk")
         dir_cache = DirCache(store)
-        comp_reader = CompositionReader(store, dir_cache, "Composition", STREAM_ID, SESSION_ID)
+        comp_reader = CompositionReader(composition_root(store, dir_cache), STREAM_ID, SESSION_ID)
         pool = Pool(store, "Pool", dir_cache)
         file = DedupFile(comp_reader, pool, HEAD_OFF, size=16384)
 
         with pytest.raises(DataCorruptError, match="synthetic failure for"):
-            await export_to(file, tmp_path / "out.bin", tuning=SharedExportTuning(max_concurrent_opens=8))
+            await export_to(file, tmp_path / "out.bin", tuning=ExportTuning(max_concurrent_opens=8))
 
 
 def _build_many_bucket_dedup_file(tmp_path: Path, num_buckets: int) -> tuple[DedupFile, Pool]:
@@ -1008,7 +1030,7 @@ def _build_many_bucket_dedup_file(tmp_path: Path, num_buckets: int) -> tuple[Ded
         write_bucket(tmp_path / "Pool" / "0" / f"{b}.buk", [bytes([b % 256]) * 4096])
     store = BlockingStore(LocalFsStore(tmp_path))
     dir_cache = DirCache(store)
-    comp_reader = CompositionReader(store, dir_cache, "Composition", STREAM_ID, SESSION_ID)
+    comp_reader = CompositionReader(composition_root(store, dir_cache), STREAM_ID, SESSION_ID)
     pool = Pool(store, "Pool", dir_cache)
     return DedupFile(comp_reader, pool, HEAD_OFF, size=num_buckets * 4096), pool
 
@@ -1039,14 +1061,15 @@ class TestBucketReaderCache:
 
     async def test_sharing_one_export_cache_across_two_calls_reuses_the_same_bucket(self, tmp_path: Path) -> None:
         file, _pool = _build_many_bucket_dedup_file(tmp_path, 3)
-        cache = BucketReaderCache()
+        ctx = ExportContext()
+        cache = ctx.export_cache
 
-        await export_to(file, tmp_path / "out1.bin", tuning=SharedExportTuning(export_cache=cache))
+        await export_to(file, tmp_path / "out1.bin", ctx=ctx)
         assert len(cache) == 3
         opened_once = dict(cache)
 
         # Identity, not just equal keys: a close-and-reopen would also fail.
-        await export_to(file, tmp_path / "out2.bin", tuning=SharedExportTuning(export_cache=cache))
+        await export_to(file, tmp_path / "out2.bin", ctx=ctx)
         assert dict(cache).keys() == opened_once.keys()
         for key, reader in opened_once.items():
             assert cache[key] is reader
@@ -1064,13 +1087,13 @@ class TestOffsetWriter:
     ) -> None:
         dst = tmp_path / "combined.bin"
         shift = 100_000
-        sink = LocalFileSink(dst, staged=False)
-        await sink.open(shift + SIZE, sparse=False)
-        result = await export_to_writer(dedup_file, OffsetWriter(sink, shift), sparse=False)
+        sink = LocalFileSink(dst, Destination.in_place())
+        await sink.open(shift + SIZE, holes=Holes.ZERO)
+        result = await export_to_writer(dedup_file, OffsetWriter(sink, shift), export_context(holes=Holes.ZERO))
         await sink.commit()
 
         naive_dst = tmp_path / "naive.bin"
-        await _naive_export_to(dedup_file, naive_dst, sparse=False)
+        await _naive_export_to(dedup_file, naive_dst, holes=Holes.ZERO)
         combined = dst.read_bytes()
         assert combined[:shift] == bytes(shift)  # untouched prefix stays exactly as created
         assert combined[shift : shift + SIZE] == naive_dst.read_bytes()
@@ -1084,9 +1107,11 @@ class TestOffsetWriter:
                 events.append("note")
                 super().note_worker_write()
 
-        sink = _NotingSink(tmp_path / "out.bin", staged=False)
-        await sink.open(SIZE, sparse=True)
-        result = await export_to_writer(dedup_file, sink, sparse=True, tuning=ExportTuning(workers=2))
+        sink = _NotingSink(tmp_path / "out.bin", Destination.in_place())
+        await sink.open(SIZE, holes=Holes.LEAVE)
+        result = await export_to_writer(
+            dedup_file, sink, export_context(holes=Holes.LEAVE, tuning=ExportTuning(workers=2))
+        )
         await sink.commit()
         assert result.bytes_written > 0  # data really went to worker processes
         assert events == ["note"], "the multiprocess path never called note_worker_write"
@@ -1102,9 +1127,9 @@ class TestOffsetWriter:
             def note_worker_write(self) -> None:
                 noted.append(True)
 
-        sink = _ParentOnlySink(tmp_path / "out.bin", staged=False)
-        await sink.open(SIZE, sparse=True)
-        await export_to_writer(dedup_file, sink, sparse=True)
+        sink = _ParentOnlySink(tmp_path / "out.bin", Destination.in_place())
+        await sink.open(SIZE, holes=Holes.LEAVE)
+        await export_to_writer(dedup_file, sink, export_context(holes=Holes.LEAVE))
         await sink.commit()
         assert not noted
 
@@ -1115,17 +1140,17 @@ class TestOffsetWriter:
         second must not disturb the first's bytes."""
         dst = tmp_path / "combined.bin"
         total = SIZE * 2
-        sink = LocalFileSink(dst, staged=False)
-        await sink.open(total, sparse=False)
+        sink = LocalFileSink(dst, Destination.in_place())
+        await sink.open(total, holes=Holes.ZERO)
 
-        await export_to_writer(dedup_file, OffsetWriter(sink, 0), sparse=False)
+        await export_to_writer(dedup_file, OffsetWriter(sink, 0), export_context(holes=Holes.ZERO))
         await sink.commit()  # drains the writer thread
         first_half = dst.read_bytes()[:SIZE]
 
-        sink = LocalFileSink(dst, staged=False)
-        await sink.open(total, sparse=False)  # reopening recreates the file; rewrite both halves in order
-        await export_to_writer(dedup_file, OffsetWriter(sink, 0), sparse=False)
-        await export_to_writer(dedup_file, OffsetWriter(sink, SIZE), sparse=False)
+        sink = LocalFileSink(dst, Destination.in_place())
+        await sink.open(total, holes=Holes.ZERO)  # reopening recreates the file; rewrite both halves in order
+        await export_to_writer(dedup_file, OffsetWriter(sink, 0), export_context(holes=Holes.ZERO))
+        await export_to_writer(dedup_file, OffsetWriter(sink, SIZE), export_context(holes=Holes.ZERO))
         await sink.commit()
         combined = dst.read_bytes()
         assert combined[:SIZE] == first_half
@@ -1137,7 +1162,7 @@ class TestOffsetWriter:
     ) -> None:
         dst = tmp_path / "out.bin"
         dst.write_bytes(b"\xff" * (SIZE * 2))  # pre-existing, oversized garbage
-        await export_to(dedup_file, dst, sparse=False)
+        await export_to(dedup_file, dst, holes=Holes.ZERO)
         assert dst.stat().st_size == SIZE
 
 
@@ -1154,7 +1179,7 @@ class _MemorySink:
         self.data_writes: list[tuple[int, int]] = []
         self.zero_writes: list[tuple[int, int]] = []
 
-    async def open(self, logical_size: int, *, sparse: bool) -> None:
+    async def open(self, logical_size: int, *, holes: Holes) -> None:
         self.buffer = bytearray(b"\xff" * logical_size)  # anything unwritten stays visibly non-zero
 
     async def write_at(self, offset: int, data: bytes | memoryview) -> None:
@@ -1204,21 +1229,21 @@ class TestExportFragmentsToWriter:
         tuning: ExportTuning | None = None,
     ) -> ExportResult:
         size = max(end for _, _, end in segments)
-        return await run_sink_export(
-            sink,
-            size,
-            sparse=True,
-            body=lambda: export_scheduler_mod.export_fragments_to_writer(
-                segments, sink, sparse=True, progress=progress, tuning=tuning
-            ),
-        )
+
+        async def body() -> ExportResult:
+            async with export_context(progress=progress, tuning=tuning) as ctx:
+                return await export_scheduler_mod.export_fragments_to_writer(segments, sink, ctx)
+
+        return await run_sink_export(sink, size, holes=Holes.LEAVE, body=body)
 
     async def test_segments_sharing_a_pool_share_one_executor_and_land_at_their_offsets(self, tmp_path: Path) -> None:
         file = _two_bucket_file(tmp_path)
         dst = tmp_path / "out.bin"
 
         result = await self._run(
-            [(file, 0, 8192), (file, 8192, 16384)], LocalFileSink(dst, staged=False), tuning=ExportTuning(workers=2)
+            [(file, 0, 8192), (file, 8192, 16384)],
+            LocalFileSink(dst, Destination.in_place()),
+            tuning=ExportTuning(workers=2),
         )
 
         assert len(_CountingExecutor.built) == 1
@@ -1232,7 +1257,9 @@ class TestExportFragmentsToWriter:
         dst = tmp_path / "out.bin"
 
         await self._run(
-            [(file_a, 0, 8192), (file_b, 8192, 16384)], LocalFileSink(dst, staged=False), tuning=ExportTuning(workers=2)
+            [(file_a, 0, 8192), (file_b, 8192, 16384)],
+            LocalFileSink(dst, Destination.in_place()),
+            tuning=ExportTuning(workers=2),
         )
 
         assert len(_CountingExecutor.built) == 2  # one per segment, built and closed by its own export
@@ -1241,11 +1268,10 @@ class TestExportFragmentsToWriter:
     async def test_a_sink_without_worker_writes_builds_no_executor(self, tmp_path: Path) -> None:
         file = _two_bucket_file(tmp_path)
         sink = _MemorySink(supports_sparse=True)
-        await sink.open(16384, sparse=True)
+        await sink.open(16384, holes=Holes.LEAVE)
 
-        await export_scheduler_mod.export_fragments_to_writer(
-            [(file, 0, 8192), (file, 8192, 16384)], sink, sparse=True, tuning=ExportTuning(workers=2)
-        )
+        async with export_context(tuning=ExportTuning(workers=2)) as ctx:
+            await export_scheduler_mod.export_fragments_to_writer([(file, 0, 8192), (file, 8192, 16384)], sink, ctx)
 
         assert _CountingExecutor.built == []
         assert bytes(sink.buffer) == await file.read(0, 16384)
@@ -1258,11 +1284,14 @@ class TestExportFragmentsToWriter:
         assert pool_descriptor is not None
         supplied = ExportExecutor(pool_descriptor, LocalFileDescriptor(str(dst)))
         try:
-            await self._run(
-                [(file, 0, 8192), (file, 8192, 16384)],
-                LocalFileSink(dst, staged=False),
-                tuning=SharedExportTuning(executor=supplied),
-            )
+            sink = LocalFileSink(dst, Destination.in_place())
+
+            async def body() -> ExportResult:
+                return await export_scheduler_mod.export_fragments_to_writer(
+                    [(file, 0, 8192), (file, 8192, 16384)], sink, ExportContext(executor=supplied)
+                )
+
+            await run_sink_export(sink, 16384, holes=Holes.LEAVE, body=body)
 
             assert _CountingExecutor.built == []  # none built on top of the supplied one
             assert dst.read_bytes() == await file.read(0, 16384)
@@ -1275,7 +1304,9 @@ class TestExportFragmentsToWriter:
         dst = tmp_path / "out.bin"
 
         await self._run(
-            [(file, 0, 8192), (file, 8192, 16384)], LocalFileSink(dst, staged=False), tuning=ExportTuning(workers=0)
+            [(file, 0, 8192), (file, 8192, 16384)],
+            LocalFileSink(dst, Destination.in_place()),
+            tuning=ExportTuning(workers=0),
         )
 
         assert _CountingExecutor.built == []
@@ -1286,7 +1317,9 @@ class TestExportFragmentsToWriter:
         dst = tmp_path / "out.bin"
 
         await self._run(
-            [(file, 0, 8192), (file, 8192, 16384)], LocalFileSink(dst, staged=False), tuning=ExportTuning(workers=2)
+            [(file, 0, 8192), (file, 8192, 16384)],
+            LocalFileSink(dst, Destination.in_place()),
+            tuning=ExportTuning(workers=2),
         )
 
         assert [executor.max_workers for executor in _CountingExecutor.built] == [2]
@@ -1298,12 +1331,15 @@ class TestExportFragmentsToWriter:
         real = export_scheduler_mod.export_to_writer
 
         async def _spy(*args: Any, **kwargs: Any) -> ExportResult:
-            caches.append(kwargs["tuning"].export_cache)
+            caches.append(args[2].export_cache)  # the run context
             return await real(*args, **kwargs)
 
         monkeypatch.setattr(export_scheduler_mod, "export_to_writer", _spy)
 
-        await self._run([(file, 0, 8192), (file, 8192, 16384)], LocalFileSink(tmp_path / "out.bin", staged=False))
+        await self._run(
+            [(file, 0, 8192), (file, 8192, 16384)],
+            LocalFileSink(tmp_path / "out.bin", Destination.in_place()),
+        )
 
         assert len(caches) == 2 and caches[0] is not None and caches[0] is caches[1]
 
@@ -1312,7 +1348,7 @@ class TestExportFragmentsToWriter:
         calls: list[int] = []
         await self._run(
             [(file, 0, 8192), (file, 8192, 16384)],
-            LocalFileSink(tmp_path / "out.bin", staged=False),
+            LocalFileSink(tmp_path / "out.bin", Destination.in_place()),
             progress=_recording_progress(calls),
         )
 
@@ -1328,17 +1364,19 @@ class TestFragmentSpan:
         fragments: list[tuple[DedupFile, int, int]],
         span: tuple[int, int],
         *,
-        sparse: bool,
+        holes: Holes,
         supports_sparse: bool = True,
     ) -> tuple[_MemorySink, ExportResult]:
         sink = _MemorySink(supports_sparse=supports_sparse)
-        await sink.open(span[1] - span[0], sparse=sparse)
-        result = await export_scheduler_mod.export_fragments_to_writer(fragments, sink, span=span, sparse=sparse)
+        await sink.open(span[1] - span[0], holes=holes)
+        result = await export_scheduler_mod.export_fragments_to_writer(
+            fragments, sink, export_context(holes=holes), span=span
+        )
         return sink, result
 
     async def test_offsets_are_relative_to_the_span_start_and_gaps_are_holes(self, tmp_path: Path) -> None:
         file = _two_bucket_file(tmp_path)
-        sink, result = await self._export(file, [(file, 8192, 16384)], (8192, 20480), sparse=True)
+        sink, result = await self._export(file, [(file, 8192, 16384)], (8192, 20480), holes=Holes.LEAVE)
 
         assert bytes(sink.buffer[:8192]) == await file.read(8192, 8192)
         assert bytes(sink.buffer[8192:]) == b"\xff" * 4096  # the gap is left unwritten for a sparse export
@@ -1348,7 +1386,7 @@ class TestFragmentSpan:
     async def test_a_dense_export_zero_fills_the_leading_between_and_trailing_gaps(self, tmp_path: Path) -> None:
         file = _two_bucket_file(tmp_path)
         fragments = [(file, 4096, 8192), (file, 12288, 16384)]
-        sink, result = await self._export(file, fragments, (0, 20480), sparse=False)
+        sink, result = await self._export(file, fragments, (0, 20480), holes=Holes.ZERO)
 
         assert sorted(sink.zero_writes) == [(0, 4096), (8192, 4096), (16384, 4096)]
         expected = bytes(4096) + await file.read(4096, 4096) + bytes(4096) + await file.read(12288, 4096) + bytes(4096)
@@ -1357,7 +1395,7 @@ class TestFragmentSpan:
 
     async def test_no_fragments_is_one_whole_hole(self, tmp_path: Path) -> None:
         file = _two_bucket_file(tmp_path)
-        sink, result = await self._export(file, [], (4096, 12288), sparse=False)
+        sink, result = await self._export(file, [], (4096, 12288), holes=Holes.ZERO)
 
         assert sink.zero_writes == [(0, 8192)]
         assert (result.bytes_written, result.logical_size, result.holes) == (0, 8192, 8192)
@@ -1365,9 +1403,11 @@ class TestFragmentSpan:
     async def test_a_preallocated_writer_needs_no_zero_fill(self, tmp_path: Path) -> None:
         file = _two_bucket_file(tmp_path)
         sink = _MemorySink(supports_sparse=True, preallocated=True)
-        await sink.open(12288, sparse=False)
+        await sink.open(12288, holes=Holes.ZERO)
 
-        await export_scheduler_mod.export_fragments_to_writer([(file, 0, 4096)], sink, span=(0, 12288), sparse=False)
+        await export_scheduler_mod.export_fragments_to_writer(
+            [(file, 0, 4096)], sink, export_context(holes=Holes.ZERO), span=(0, 12288)
+        )
 
         assert sink.zero_writes == []
 
@@ -1377,7 +1417,7 @@ class TestFragmentSpan:
 
         with pytest.raises(ValueError, match="inside span"):
             await export_scheduler_mod.export_fragments_to_writer(
-                [(file, 0, 8192)], sink, span=(4096, 16384), sparse=True
+                [(file, 0, 8192)], sink, export_context(holes=Holes.LEAVE), span=(4096, 16384)
             )
 
 
@@ -1402,21 +1442,22 @@ class TestSegmentedExport:
     """A segmented sink gets exactly the bytes, and the same totals, a ``LocalFileSink`` does."""
 
     @pytest.mark.parametrize("storage", ["memory", "spool"])
-    @pytest.mark.parametrize("sparse", [True, False])
+    @pytest.mark.parametrize("holes", list(Holes))
     @pytest.mark.parametrize("segment_size", [4096, 8192, 12288, 4 * 4096 + 4096])
     async def test_a_file_with_data_zero_and_hole_extents_matches_the_local_file_export(
         self,
         dedup_file: DedupFile,
         tmp_path: Path,
-        sparse: bool,
+        holes: Holes,
         segment_size: int,
         storage: Literal["memory", "spool"],
     ) -> None:
         local = tmp_path / "local.bin"
-        expected = await run_export(dedup_file, LocalFileSink(local, staged=False), sparse=sparse)
+        options = ExportOptions(holes=holes)
+        expected = await run_export(dedup_file, LocalFileSink(local, Destination.in_place()), options)
 
         sink = SegmentCollector(segment_size, storage=storage, spool_dir=tmp_path)
-        result = await run_export(dedup_file, sink, sparse=sparse)
+        result = await run_export(dedup_file, sink, options)
 
         assert bytes(sink.output) == local.read_bytes()
         assert (result.bytes_written, result.logical_size, result.holes, result.zeros) == (
@@ -1434,7 +1475,7 @@ class TestSegmentedExport:
         view = dedup_file.view(8192, 20480)
 
         sink = SegmentCollector(segment_size, storage=storage, spool_dir=tmp_path)
-        result = await run_export(view, sink, sparse=False)
+        result = await run_export(view, sink, ExportOptions(holes=Holes.ZERO))
 
         assert bytes(sink.output) == await view.read(0, 20480)
         assert result.logical_size == 20480
@@ -1446,14 +1487,14 @@ class TestSegmentedExport:
         file = _two_bucket_file(tmp_path)
 
         sink = SegmentCollector(4096, storage=storage, spool_dir=tmp_path)
-        await run_export(file, sink, sparse=False)
+        await run_export(file, sink, ExportOptions(holes=Holes.ZERO))
 
         assert bytes(sink.output) == await file.read(0, 16384)
 
     @pytest.fixture
     def count_executors(self, monkeypatch: pytest.MonkeyPatch) -> list[ExportExecutor]:
         _CountingExecutor.built = []
-        monkeypatch.setattr(api_export_mod, "ExportExecutor", _CountingExecutor)
+        monkeypatch.setattr(export_scheduler_mod, "ExportExecutor", _CountingExecutor)
         return _CountingExecutor.built
 
     async def test_spool_segments_share_one_worker_pool_for_the_whole_export(
@@ -1461,7 +1502,7 @@ class TestSegmentedExport:
     ) -> None:
         sink = SegmentCollector(8192, storage="spool", spool_dir=tmp_path)
 
-        await run_export(dedup_file, sink, sparse=False, tuning=ExportTuning(workers=2))
+        await run_export(dedup_file, sink, ExportOptions(holes=Holes.ZERO, tuning=ExportTuning(workers=2)))
 
         assert len(count_executors) == 1  # six segments, one pool
         assert bytes(sink.output) == await dedup_file.read(0, SIZE)
@@ -1471,7 +1512,7 @@ class TestSegmentedExport:
     ) -> None:
         sink = SegmentCollector(8192)
 
-        await run_export(dedup_file, sink, sparse=False, tuning=ExportTuning(workers=2))
+        await run_export(dedup_file, sink, ExportOptions(holes=Holes.ZERO, tuning=ExportTuning(workers=2)))
 
         assert len(count_executors) == 1
         assert bytes(sink.output) == await dedup_file.read(0, SIZE)
@@ -1481,7 +1522,7 @@ class TestSegmentedExport:
     ) -> None:
         sink = SegmentCollector(SIZE, storage="spool", spool_dir=tmp_path)
 
-        await run_export(dedup_file, sink, sparse=False, tuning=ExportTuning(workers=2))
+        await run_export(dedup_file, sink, ExportOptions(holes=Holes.ZERO, tuning=ExportTuning(workers=2)))
 
         assert bytes(sink.output) == await dedup_file.read(0, SIZE)
         assert len(count_executors) <= 1  # built by the segment's own export if at all, never up front
@@ -1492,7 +1533,7 @@ class TestSegmentedExport:
         monkeypatch.setattr(export_scheduler_mod, "ExportExecutor", _CountingExecutor)
         sink = SegmentCollector(8192)
 
-        await run_export(dedup_file, sink, sparse=False, tuning=ExportTuning(workers=0))
+        await run_export(dedup_file, sink, ExportOptions(holes=Holes.ZERO, tuning=ExportTuning(workers=0)))
 
         assert count_executors == []
         assert bytes(sink.output) == await dedup_file.read(0, SIZE)
@@ -1502,7 +1543,7 @@ class TestSegmentedExport:
     ) -> None:
         sink = SegmentCollector(8192)
 
-        await run_export(dedup_file, sink, sparse=False, tuning=ExportTuning(workers=2))
+        await run_export(dedup_file, sink, ExportOptions(holes=Holes.ZERO, tuning=ExportTuning(workers=2)))
 
         assert [executor.max_workers for executor in count_executors] == [2]
         assert bytes(sink.output) == await dedup_file.read(0, SIZE)
@@ -1513,7 +1554,7 @@ class TestSegmentedExport:
         async def _progress(done: int, total: int) -> None:
             calls.append((done, total))
 
-        await run_export(dedup_file, SegmentCollector(8192), sparse=True, progress=_progress)
+        await run_export(dedup_file, SegmentCollector(8192), ExportOptions(holes=Holes.LEAVE, progress=_progress))
 
         assert calls[-1] == (3 * 4096 + 4 * 4096, 3 * 4096 + 4 * 4096)
         assert [done for done, _ in calls] == sorted(done for done, _ in calls)
@@ -1533,19 +1574,21 @@ class TestNonFileSink:
 
         monkeypatch.setattr(export_scheduler_mod, "ExportExecutor", _no_executor)
         sink = _MemorySink(supports_sparse=False)
-        await sink.open(SIZE, sparse=True)
+        await sink.open(SIZE, holes=Holes.LEAVE)
 
-        result = await export_to_writer(dedup_file, sink, sparse=True, tuning=ExportTuning(workers=2))
+        result = await export_to_writer(
+            dedup_file, sink, export_context(holes=Holes.LEAVE, tuning=ExportTuning(workers=2))
+        )
 
         naive_dst = tmp_path / "naive.bin"
-        await _naive_export_to(dedup_file, naive_dst, sparse=False)
+        await _naive_export_to(dedup_file, naive_dst, holes=Holes.ZERO)
         assert bytes(sink.buffer) == naive_dst.read_bytes()
         assert result.bytes_written == 3 * 4096 + 4 * 4096
 
     async def test_writes_stay_sector_aligned(self, dedup_file: DedupFile) -> None:
         sink = _MemorySink(supports_sparse=False)
-        await sink.open(SIZE, sparse=True)
-        await export_to_writer(dedup_file, sink, sparse=True)
+        await sink.open(SIZE, holes=Holes.LEAVE)
+        await export_to_writer(dedup_file, sink, export_context(holes=Holes.LEAVE))
         assert sink.data_writes
         sector = 512  # what a sector-addressed disk API needs; the scheduler writes whole 4096-byte chunks
         assert all(offset % sector == 0 for offset, _ in sink.data_writes + sink.zero_writes)
@@ -1558,9 +1601,9 @@ class TestNonFileSink:
         size = SIZE - 100
         view = dedup_file.view(0, size)
         sink = _MemorySink(supports_sparse=False)
-        await sink.open(size, sparse=False)
+        await sink.open(size, holes=Holes.ZERO)
 
-        await export_to_writer(view, sink, sparse=False)
+        await export_to_writer(view, sink, export_context(holes=Holes.ZERO))
 
         writes = sink.data_writes + sink.zero_writes
         assert sorted(writes) == [(0, 12288), (12288, 8192), (20480, 4096), (24576, 16384), (40960, size - 40960)]
@@ -1572,26 +1615,26 @@ class TestNonFileSink:
         self, dedup_file: DedupFile
     ) -> None:
         sink = _MemorySink(supports_sparse=False)
-        await sink.open(SIZE, sparse=True)
-        await export_to_writer(dedup_file, sink, sparse=True)
+        await sink.open(SIZE, holes=Holes.LEAVE)
+        await export_to_writer(dedup_file, sink, export_context(holes=Holes.LEAVE))
         assert sink.zero_writes
 
     async def test_a_sparse_capable_sink_gets_no_zero_fills_for_a_sparse_export(self, dedup_file: DedupFile) -> None:
         sink = _MemorySink(supports_sparse=True)
-        await sink.open(SIZE, sparse=True)
-        await export_to_writer(dedup_file, sink, sparse=True)
+        await sink.open(SIZE, holes=Holes.LEAVE)
+        await export_to_writer(dedup_file, sink, export_context(holes=Holes.LEAVE))
         assert sink.zero_writes == []
 
     async def test_a_preallocated_sink_gets_no_zero_fills_even_for_a_dense_export(self, dedup_file: DedupFile) -> None:
         """The destination already reads as zero and is already allocated, so
         the dense export writes exactly the data a sparse export does."""
         dense = _MemorySink(supports_sparse=True, preallocated=True)
-        await dense.open(SIZE, sparse=False)
-        await export_to_writer(dedup_file, dense, sparse=False)
+        await dense.open(SIZE, holes=Holes.ZERO)
+        await export_to_writer(dedup_file, dense, export_context(holes=Holes.ZERO))
 
         sparse = _MemorySink(supports_sparse=True)
-        await sparse.open(SIZE, sparse=True)
-        await export_to_writer(dedup_file, sparse, sparse=True)
+        await sparse.open(SIZE, holes=Holes.LEAVE)
+        await export_to_writer(dedup_file, sparse, export_context(holes=Holes.LEAVE))
 
         assert dense.zero_writes == []
         assert sorted(dense.data_writes) == sorted(sparse.data_writes)
@@ -1599,8 +1642,8 @@ class TestNonFileSink:
 
     async def test_a_non_sparse_export_zero_fills_even_on_a_sparse_capable_sink(self, dedup_file: DedupFile) -> None:
         sink = _MemorySink(supports_sparse=True)
-        await sink.open(SIZE, sparse=False)
-        await export_to_writer(dedup_file, sink, sparse=False)
+        await sink.open(SIZE, holes=Holes.ZERO)
+        await export_to_writer(dedup_file, sink, export_context(holes=Holes.ZERO))
         assert sink.zero_writes
 
     async def test_a_caller_supplied_executor_is_rejected_for_a_sink_without_a_worker_target(
@@ -1611,9 +1654,9 @@ class TestNonFileSink:
         executor = ExportExecutor(descriptor, LocalFileDescriptor(str(tmp_path / "out.bin")))
         try:
             sink = _MemorySink(supports_sparse=True)
-            await sink.open(SIZE, sparse=True)
+            await sink.open(SIZE, holes=Holes.LEAVE)
             with pytest.raises(ValueError, match="was not built for"):
-                await export_to_writer(dedup_file, sink, tuning=SharedExportTuning(executor=executor))
+                await export_to_writer(dedup_file, sink, ExportContext(executor=executor))
         finally:
             await executor.close()
 
@@ -1646,3 +1689,32 @@ class TestMultiprocessExecutorTeardown:
             f"executor.shutdown() was not routed through asyncio.to_thread once; saw: {recorded}"
         )
         assert all(isinstance(f.__self__, ProcessPoolExecutor) for f in shutdown_calls)  # type: ignore[attr-defined]
+
+
+class TestMaskedPlan:
+    """``export_to_writer(within=...)``: one plan over the whole range, the ``DATA``
+    outside the mask written as holes."""
+
+    @pytest.mark.parametrize("holes", list(Holes))
+    async def test_only_the_masked_chunks_are_decoded_the_rest_are_holes(self, tmp_path: Path, holes: Holes) -> None:
+        file = _two_bucket_file(tmp_path, in_process=True)
+        writer = RecordingWriter(supports_sparse=False)
+        async with ExportContext(ExportOptions(holes=holes)) as ctx:
+            result = await file.export_range(writer, 0, 16384, ctx, within=[(4096, 12288)])
+
+        out = bytearray(16384)
+        for offset, data in writer.data.items():
+            out[offset : offset + len(data)] = data
+        expected = bytes(4096) + CHUNK_PLAINTEXTS[1] + _BUCKET_1_PLAINTEXTS[0] + bytes(4096)
+        assert bytes(out) == expected
+        assert sorted((offset, n) for kind, offset, n in writer.calls if kind == "zero") == [(0, 4096), (12288, 4096)]
+        assert (result.bytes_written, result.holes) == (8192, 8192)
+
+    async def test_a_mask_on_a_sub_range_is_in_the_contents_offsets(self, tmp_path: Path) -> None:
+        file = _two_bucket_file(tmp_path, in_process=True)
+        writer = RecordingWriter()
+        async with ExportContext() as ctx:
+            result = await file.export_range(writer, 4096, 16384, ctx, within=[(8192, 12288)])
+
+        assert writer.data == {4096: _BUCKET_1_PLAINTEXTS[0]}
+        assert (result.bytes_written, result.logical_size, result.holes) == (4096, 12288, 8192)

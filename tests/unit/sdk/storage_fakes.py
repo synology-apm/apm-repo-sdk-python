@@ -5,6 +5,7 @@ the temp-file writers it guards."""
 
 from __future__ import annotations
 
+import hashlib
 import shutil
 from collections.abc import AsyncIterator
 from typing import Any, NamedTuple
@@ -135,7 +136,14 @@ class FakeS3Client:
 
         is_truncated = start_index + len(page_keys) < len(keys)
         result: dict[str, Any] = {
-            "Contents": [{"Key": key, "Size": len(self._objects[(Bucket, key)])} for key in contents],
+            "Contents": [
+                {
+                    "Key": key,
+                    "Size": len(self._objects[(Bucket, key)]),
+                    "ETag": f'"{hashlib.md5(self._objects[(Bucket, key)]).hexdigest()}"',
+                }
+                for key in contents
+            ],
             "CommonPrefixes": [{"Prefix": prefix} for prefix in common_prefixes],
             "IsTruncated": is_truncated,
         }

@@ -23,6 +23,7 @@ from synology_apm_repo.browser.strings import (
     GOTO_REF_NOT_CANONICAL_WARNING,
     GOTO_REF_PARSE_ERROR_WARNING,
 )
+from synology_apm_repo.sdk import BrowseView
 
 
 def test_move_cursor_to_parent_with_nothing_selected_is_a_no_op() -> None:
@@ -37,7 +38,7 @@ def test_parse_canonical_ref_text_with_no_hash_notifies_a_parse_error() -> None:
     def notify(message: str, *, severity: str = "information") -> None:
         warnings.append((message, severity))
 
-    result = parse_canonical_ref("/some/path", notify=notify)
+    result = parse_canonical_ref("/some/path", view=BrowseView(), notify=notify)
     assert result is None
     assert warnings == [(GOTO_REF_PARSE_ERROR_WARNING, "warning")]
 
@@ -48,7 +49,7 @@ def test_parse_canonical_ref_a_human_ref_is_rejected_as_not_canonical() -> None:
     def notify(message: str, *, severity: str = "information") -> None:
         warnings.append((message, severity))
 
-    result = parse_canonical_ref("/some/path#not-canonical", notify=notify)
+    result = parse_canonical_ref("/some/path#not-canonical", view=BrowseView(), notify=notify)
     assert result is None
     assert warnings == [(GOTO_REF_NOT_CANONICAL_WARNING, "warning")]
 
@@ -59,7 +60,7 @@ def test_parse_canonical_ref_a_canonical_ref_missing_its_at_says_so() -> None:
     def notify(message: str, *, severity: str = "information") -> None:
         warnings.append((message, severity))
 
-    result = parse_canonical_ref("/some/path#cat:1/wl:2/ver:x", notify=notify)
+    result = parse_canonical_ref("/some/path#cat:1/wl:2/ver:x", view=BrowseView(), notify=notify)
     assert result is None
     assert warnings == [(GOTO_REF_MISSING_SIGIL_WARNING, "warning")]
 

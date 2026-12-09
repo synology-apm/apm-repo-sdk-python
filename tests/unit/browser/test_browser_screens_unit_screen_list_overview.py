@@ -11,12 +11,13 @@ from textual.widgets import Static, Tree
 
 from support.model_factories import make_version
 from support.pilot import SDK_TIMEOUT, move_cursor_to, settle, wait_for_workers, wait_until
+from support.refs import browse_ref
 from synology_apm_repo.browser.core.unit.model import DETAIL_GROUP, DetailIdle
 from synology_apm_repo.browser.screens.unit_screen import UnitScreen
 from synology_apm_repo.browser.view.reconcile import find_node
-from synology_apm_repo.sdk.errors import ApmRepoError
+from synology_apm_repo.sdk import Page
+from synology_apm_repo.sdk.errors import StorageBackendError
 from synology_apm_repo.sdk.units.base import Node, NodeRole, RestorableUnit
-from synology_apm_repo.sdk.units.node_ref import NodeRef
 from unit.browser.unit_screen_fakes import (
     ConfigurableProvider,
     FakeApp,
@@ -27,12 +28,17 @@ from unit.browser.unit_screen_fakes import (
 
 
 def _list_overview_node() -> Node:
-    return Node(ref=NodeRef("repo", ("root", "list")), name="MyList", is_leaf=False, role=NodeRole.LIST_OVERVIEW)
+    return Node(
+        ref=browse_ref("repo", "root", "list"),
+        name="MyList",
+        is_leaf=False,
+        role=NodeRole.LIST_OVERVIEW,
+    )
 
 
 async def test_selecting_a_list_overview_group_does_not_change_model_selected() -> None:
     """A List-overview group has no file-table contents, so ``model.selected`` stays on the previous folder."""
-    root_ref = NodeRef("repo", ("root",))
+    root_ref = browse_ref("repo", "root")
     root = Node(ref=root_ref, name="root", is_leaf=False)
     overview_node = _list_overview_node()
     provider = ConfigurableProvider(root, {str(root_ref): [overview_node]})
@@ -59,14 +65,14 @@ async def test_activating_a_list_overview_row_in_the_file_table_never_expands_it
     """Activating a List-overview group's file-table row never expands its
     ``TreeNode`` (``expand()`` ignores ``allow_expand=False``), so no
     ``ChildrenRequested`` is dispatched for it."""
-    root_ref = NodeRef("repo", ("root",))
+    root_ref = browse_ref("repo", "root")
     root = Node(ref=root_ref, name="root", is_leaf=False)
     overview_node = _list_overview_node()
     provider = ConfigurableProvider(root, {str(root_ref): [overview_node]})
     children_calls: list[str] = []
     real_children = provider.children
 
-    async def _counting_children(node: Node, offset: int = 0, limit: int | None = None) -> list[Node]:
+    async def _counting_children(node: Node, offset: int = 0, limit: int | None = None) -> Page:
         children_calls.append(str(node.ref))
         return await real_children(node, offset=offset, limit=limit)
 
@@ -97,13 +103,13 @@ async def test_activating_a_list_overview_row_in_the_file_table_never_expands_it
         assert not tree_node.is_expanded
 
 
-async def test_list_overview_is_a_no_op_without_a_provider() -> None:
-    app = FakeApp(make_version(), FakeRepo(None, provider_error=ApmRepoError("boom")))
+async def test_list_overview_is_a_no_op_without_views() -> None:
+    app = FakeApp(make_version(), FakeRepo(None, provider_error=StorageBackendError("boom")))
     async with app.run_test() as pilot:
         screen = app.screen
         assert isinstance(screen, UnitScreen)
         await wait_until(pilot, lambda: screen.store.model.root_error is not None)
-        assert screen.store.model.provider is None
+        assert screen.store.model.views is None
         screen._show_detail(_list_overview_node())
         header_only = str(screen.query_one("#detail", Static).render())
         await settle(pilot)
@@ -113,7 +119,7 @@ async def test_list_overview_is_a_no_op_without_a_provider() -> None:
 
 
 async def test_list_overview_children_error_shows_in_detail_pane() -> None:
-    root_ref = NodeRef("repo", ("root",))
+    root_ref = browse_ref("repo", "root")
     root = Node(ref=root_ref, name="root", is_leaf=False)
     overview_node = _list_overview_node()
     provider = ConfigurableProvider(root, {str(root_ref): [overview_node]}, raise_children_for={str(overview_node.ref)})
@@ -131,7 +137,7 @@ async def test_list_overview_children_error_shows_in_detail_pane() -> None:
 
 
 async def test_list_overview_error_for_a_node_the_user_moved_away_from_is_discarded() -> None:
-    root_ref = NodeRef("repo", ("root",))
+    root_ref = browse_ref("repo", "root")
     root = Node(ref=root_ref, name="root", is_leaf=False)
     overview_node = _list_overview_node()
     provider = ConfigurableProvider(root, {str(root_ref): [overview_node]}, raise_children_for={str(overview_node.ref)})
@@ -151,7 +157,7 @@ async def test_list_overview_error_for_a_node_the_user_moved_away_from_is_discar
 
 
 async def test_list_overview_success_for_a_node_the_user_moved_away_from_is_discarded() -> None:
-    root_ref = NodeRef("repo", ("root",))
+    root_ref = browse_ref("repo", "root")
     root = Node(ref=root_ref, name="root", is_leaf=False)
     overview_node = _list_overview_node()
     provider = ConfigurableProvider(root, {str(root_ref): [overview_node]})  # empty children -> "(no items)"
@@ -171,10 +177,10 @@ async def test_list_overview_success_for_a_node_the_user_moved_away_from_is_disc
 
 
 async def test_list_overview_skips_nested_folders_and_malformed_items_and_reports_empty() -> None:
-    root_ref = NodeRef("repo", ("root",))
+    root_ref = browse_ref("repo", "root")
     root = Node(ref=root_ref, name="root", is_leaf=False)
     overview_node = _list_overview_node()
-    nested_folder = Node(ref=NodeRef("repo", ("root", "list", "folder")), name="folder", is_leaf=False)
+    nested_folder = Node(ref=browse_ref("repo", "root", "list", "folder"), name="folder", is_leaf=False)
     malformed_item = leaf_node("bad", "bad")
     malformed_unit = RestorableUnit(
         ref=malformed_item.ref,
@@ -203,7 +209,7 @@ async def test_list_overview_skips_nested_folders_and_malformed_items_and_report
 async def test_list_overview_fetches_every_items_own_content_concurrently(monkeypatch: pytest.MonkeyPatch) -> None:
     """All items' ``unit()`` calls are in flight at once (``entered`` fires
     only then); a sequential fetch times out."""
-    root_ref = NodeRef("repo", ("root",))
+    root_ref = browse_ref("repo", "root")
     root = Node(ref=root_ref, name="root", is_leaf=False)
     overview_node = _list_overview_node()
     items = [leaf_node(f"item-{i}", f"item-{i}") for i in range(3)]
@@ -219,7 +225,7 @@ async def test_list_overview_fetches_every_items_own_content_concurrently(monkey
     provider = ConfigurableProvider(
         root, {str(root_ref): [overview_node], str(overview_node.ref): items}, units_by_ref=units_by_ref
     )
-    real_unit = provider.unit
+    real_unit = provider._open
     entered = asyncio.Event()
     release = asyncio.Event()
     in_flight = 0
@@ -232,7 +238,7 @@ async def test_list_overview_fetches_every_items_own_content_concurrently(monkey
         await release.wait()
         return await real_unit(node)
 
-    monkeypatch.setattr(provider, "unit", _gated_unit)
+    monkeypatch.setattr(provider, "_open", _gated_unit)
 
     app = FakeApp(make_version(), FakeRepo(provider))
     async with app.run_test() as pilot:

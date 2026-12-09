@@ -1,6 +1,7 @@
 """Recorded fixtures: ``RecordingStore`` captures an ``ObjectStore``'s
 traffic once (``dump``), and ``ReplayStore`` answers the same calls from
-that fixture with no backend at all. Fixtures are committed gzip-compressed
+that fixture with no backend at all, a read from whichever recorded reads
+cover its bytes. Fixtures are committed gzip-compressed
 (``tests/fixtures/*.json.gz``) via ``write_fixture_text``;
 ``load_fixture_text``/``ReplayStore.from_path`` decompress on read.
 
@@ -12,6 +13,7 @@ method, the keys a call raised ``NotFoundError`` for.
 from __future__ import annotations
 
 import base64
+import bisect
 import gzip
 import json
 from collections.abc import Awaitable, Callable
@@ -23,6 +25,7 @@ from typing import override
 import pytest
 
 from support.fakes import faithful_to
+from synology_apm_repo.sdk import Admit
 from synology_apm_repo.sdk.errors import NotFoundError
 from synology_apm_repo.sdk.storage.base import Entry, ObjectStore, join_path
 from synology_apm_repo.sdk.storage.recording import (
@@ -175,24 +178,86 @@ class RecordingStore(InstrumentedStore):
 class _Fixture:
     """A decoded fixture; never mutated, so replays can share one."""
 
-    reads: dict[str, bytes]
     sizes: dict[str, int]
     exists: dict[str, bool]
     listdirs: dict[str, list[str]]
     missing: dict[str, frozenset[str]]
+    #: Per path, its recorded reads as ``(offset, bytes)``, by offset.
+    spans: dict[str, list[tuple[int, bytes]]]
+    #: Per path, for each index ``i`` of ``spans``, the index of the read ending furthest
+    #: among ``spans[: i + 1]``: a byte is covered, if at all, by that read for the last
+    #: ``i`` starting at or before it.
+    furthest: dict[str, list[int]]
+    #: Per path, where the object ends, where a size or a short read recorded
+    #: it (an empty one only from offset 0).
+    ends: dict[str, int]
 
     @classmethod
     def decode(cls, fixture_json: str, *, source: str = "this fixture") -> _Fixture:
         payload = json.loads(fixture_json)
         if payload.get("format") != FORMAT_VERSION:
             raise FixtureFormatError(f"{source} is not in fixture format {FORMAT_VERSION}; it needs re-recording")
+        reads = {k: base64.b64decode(v) for k, v in payload["reads"].items()}
+        spans: dict[str, list[tuple[int, bytes]]] = {}
+        ends: dict[str, int] = dict(payload["sizes"])
+        for key, data in reads.items():
+            path, offset, length = parse_read_key(key)
+            spans.setdefault(path, []).append((offset, data))
+            # A short read ends where the object does; one with no bytes past
+            # offset 0 may start past the end, so it does not tell where.
+            if (data or offset == 0) and (length is None or len(data) < length):
+                ends[path] = offset + len(data)
+        furthest: dict[str, list[int]] = {}
+        for path, path_spans in spans.items():
+            path_spans.sort(key=lambda span: span[0])
+            best: list[int] = []
+            for i, (start, data) in enumerate(path_spans):
+                if best and _end(path_spans[best[-1]]) >= start + len(data):
+                    best.append(best[-1])
+                else:
+                    best.append(i)
+            furthest[path] = best
         return cls(
-            reads={k: base64.b64decode(v) for k, v in payload["reads"].items()},
             sizes=payload["sizes"],
             exists=payload["exists"],
             listdirs=payload["listdirs"],
             missing={method: frozenset(keys) for method, keys in payload["missing"].items()},
+            spans=spans,
+            furthest=furthest,
+            ends=ends,
         )
+
+    def covered(self, path: str, offset: int, length: int | None) -> bytes | None:
+        """``path``'s bytes from ``offset`` (``length`` of them, else to its end),
+        cut from recorded reads that together cover them, short where the object
+        ends (none at or past it); ``None`` where a byte was never recorded."""
+        object_end = self.ends.get(path)
+        end = object_end if length is None else offset + length
+        if end is None:
+            return None
+        if object_end is not None:
+            end = min(end, object_end)
+        if offset >= end:
+            return b"" if object_end is not None and offset >= object_end else None
+        spans = self.spans.get(path, [])
+        furthest = self.furthest.get(path, [])
+        parts: list[bytes] = []
+        pos = offset
+        while pos < end:
+            before = bisect.bisect_right(spans, pos, key=lambda span: span[0])
+            if not before:
+                return None
+            start, data = spans[furthest[before - 1]]
+            if start + len(data) <= pos:
+                return None
+            parts.append(data[pos - start : end - start])
+            pos = start + len(data)
+        return b"".join(parts)
+
+
+def _end(span: tuple[int, bytes]) -> int:
+    """Where a recorded read ``(offset, bytes)`` ends."""
+    return span[0] + len(span[1])
 
 
 @lru_cache(maxsize=8)
@@ -206,8 +271,10 @@ class ReplayStore:
     """Answers ``ObjectStore`` calls purely from a ``RecordingStore.dump``
     fixture, with no real store and no I/O.
 
-    A recorded miss replays as ``NotFoundError``. Any other call the fixture
-    never recorded raises ``UnrecordedCallError`` and is appended to
+    A read is answered from the recorded bytes of its object, whether or not
+    the same call was recorded. A recorded miss replays as ``NotFoundError``.
+    Any other call the fixture never recorded, or a read of bytes it never
+    recorded, raises ``UnrecordedCallError`` and is appended to
     ``misses``, so a test whose code under test swallows the error still
     fails (``record_target`` checks ``misses`` at teardown).
 
@@ -256,12 +323,13 @@ class ReplayStore:
             "re-record it"
         )
 
-    async def read(self, path: str, offset: int = 0, length: int | None = None) -> bytes:
+    async def read(self, path: str, offset: int = 0, length: int | None = None, *, admit: Admit = Admit.CACHE) -> bytes:
+        """The bytes ``_Fixture.covered`` cuts from the recorded reads, whether or
+        not this call was recorded as such; a miss where any byte was never recorded."""
+        if (data := self._fixture.covered(path, offset, length)) is not None:
+            return data
         key = _read_key(path, offset, length)
-        try:
-            return self._fixture.reads[key]
-        except KeyError:
-            raise self._miss("read", key, f"path={path!r} offset={offset} length={length}") from None
+        raise self._miss("read", key, f"path={path!r} offset={offset} length={length}")
 
     async def size(self, path: str) -> int:
         try:
@@ -280,11 +348,12 @@ class ReplayStore:
 
     async def listdir(self, path: str) -> list[Entry]:
         """The recorded listing, each file with the size recorded for it (by
-        a listing or a ``size`` call), ``None`` where none was recorded."""
+        a listing or a ``size`` call); a name with no size recorded is a
+        directory, as every recorded backend's listing gives each file's
+        size."""
         try:
             names = self._fixture.listdirs[path]
         except KeyError:
             raise self._miss("listdir", path, repr(path)) from None
-        return sorted(
-            (Entry(name, self._fixture.sizes.get(join_path(path, name))) for name in names), key=lambda e: e.name
-        )
+        sizes = [(name, self._fixture.sizes.get(join_path(path, name))) for name in names]
+        return sorted((Entry(name, size, is_dir=size is None) for name, size in sizes), key=lambda e: e.name)

@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any, override
 from urllib.parse import urlsplit
 
 from .._util.closing import AsyncClosing
+from ..asynccache import Admit
 from ..errors import NotFoundError, PermissionDeniedError, StorageBackendError
 from .base import NETWORK_CONNECT_TIMEOUT, NETWORK_READ_TIMEOUT, Entry
 from .base import backend_key as _key
@@ -134,6 +135,11 @@ class AzureStoreDescriptor:
         # client_kwargs carries the account key or connection string.
         return f"AzureStoreDescriptor(container={self.container!r}, client_kwargs=<redacted>)"
 
+    @property
+    def cache_identity(self) -> str:
+        """Its account URL and container, which name its data in a ``DiskCache``."""
+        return f"azure {self.client_kwargs.get('account_url') or ''} {self.container}"
+
     def build(self) -> AzureStore:
         return AzureStore(self.container, **self.client_kwargs)
 
@@ -188,7 +194,7 @@ class AzureStore(AsyncClosing):
         if self._owns_client:
             await self._service_client.close()
 
-    async def read(self, path: str, offset: int = 0, length: int | None = None) -> bytes:
+    async def read(self, path: str, offset: int = 0, length: int | None = None, *, admit: Admit = Admit.CACHE) -> bytes:
         from azure.core.exceptions import HttpResponseError
 
         if length is not None and length <= 0:
@@ -244,17 +250,19 @@ class AzureStore(AsyncClosing):
             )
 
     async def listdir(self, path: str) -> list[Entry]:
-        """Immediate entries under ``path``, each blob with its ``size`` from
-        the listing; a virtual directory prefix has no size. An absent prefix
+        """Immediate entries under ``path``, each blob with its ``size`` and
+        ``etag`` from the listing; a virtual directory prefix has no size. An absent prefix
         and an empty one are indistinguishable, so both return ``[]``, as in
         ``S3Store.listdir``."""
         prefix = _key(path)
         list_prefix = as_list_prefix(prefix)
-        raw_entries: list[tuple[str, int | None]] = []
+        raw_entries: list[tuple[str, int | None, str | None]] = []
         with _mapped_errors(prefix):
             async for item in self._container.walk_blobs(name_starts_with=list_prefix, delimiter="/"):
                 size = getattr(item, "size", None)
-                raw_entries.append((item.name, None if size is None else int(size)))
+                raw_entries.append(
+                    (item.name, None if size is None else int(size), getattr(item, "etag", None) or None)
+                )
         return sorted_relative_entries(raw_entries, list_prefix)
 
 

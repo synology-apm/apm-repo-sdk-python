@@ -17,7 +17,6 @@ from synology_apm_repo.browser.core.unit.model import (
     DetailError,
     DetailIdle,
     DetailLoading,
-    DetailNote,
     DetailOverview,
     DetailPreview,
 )
@@ -65,7 +64,7 @@ class DetailPane:
 
     @staticmethod
     def _header(view: DetailView) -> str:
-        return header_text(view.node, verbose=view.verbose) if view.node is not None else ""
+        return header_text(view.node, verbose=view.verbose, mount=view.mount) if view.node is not None else ""
 
     def _static_if_present(self) -> Static | None:
         with contextlib.suppress(NoMatches):
@@ -87,8 +86,6 @@ def _body_text(header: str, body: DetailBody) -> str:
             return header
         case DetailPreview(text=text):
             return _compose(header, safe(text), separator=_PREVIEW_SEPARATOR)
-        case DetailNote(message=message):
-            return _compose(header, f"[dim]note:[/dim] {safe(message)}")
         case DetailError(message=message):
             return _compose(header, f"[red]error:[/red] {safe(message)}")
         case DetailOverview(rows=rows, truncated=truncated):

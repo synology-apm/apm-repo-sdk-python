@@ -1,7 +1,7 @@
 """Unit tests for ``api.Repository``: ``key_status``/``is_encrypted``/
 ``set_key``, ``workload_is_supported``, ``catalogs()``/``catalog_by_id()``'s
 open and exception posture, ``verify()``'s key gate, ``file_map_tree``,
-``invalidate_caches``/``cache_names``/``cache_stats``, ``release_provider``,
+``invalidate_caches``/``cache_names``/``cache_stats``, ``release``,
 close cleanup, and ``locate()``/``resolve()`` on human, raw and canonical
 refs. ``Session`` and
 ``Catalog`` are covered in ``test_api_session.py``/``test_api_catalog.py``.
@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import re
 from collections.abc import Awaitable, Callable
 from types import TracebackType
 from typing import Any, Self, cast
@@ -22,7 +23,8 @@ import pytest
 
 from support.fakes import faithful_to
 from support.model_factories import make_connection, make_version, make_workload
-from synology_apm_repo.sdk import api
+from support.refs import browse_ref, human_ref, version_ref
+from synology_apm_repo.sdk import Page, api
 from synology_apm_repo.sdk._util.closing import leaf_exceptions
 from synology_apm_repo.sdk.api import catalog as api_catalog
 from synology_apm_repo.sdk.api import provider_registry
@@ -34,13 +36,23 @@ from synology_apm_repo.sdk.catalog.workload import Workload
 from synology_apm_repo.sdk.dedup.keys import KeyMaterial, KeyVerification
 from synology_apm_repo.sdk.dedup.repository import DedupRepo
 from synology_apm_repo.sdk.errors import InvalidArgumentError, KeyMismatchError, KeyRequiredError, NotFoundError
-from synology_apm_repo.sdk.findings import Finding, Stage, Symptom, VerifyTuning
-from synology_apm_repo.sdk.identifiers import (
-    CatalogId,
+from synology_apm_repo.sdk.findings import (
+    Finding,
+    Stage,
+    Symptom,
+    VerifyLevel,
+    VerifyOptions,
+    VerifyScope,
+    VerifyTuning,
 )
+from synology_apm_repo.sdk.identifiers import CatalogId
 from synology_apm_repo.sdk.storage.layout import RepoKind, RepoLayout, RepositoryLayout
-from synology_apm_repo.sdk.units.base import ClosableUnitProvider, Node, RestorableUnit
+from synology_apm_repo.sdk.units import version_views as version_views_module
+from synology_apm_repo.sdk.units.base import Node, RestorableUnit, UnitKind
+from synology_apm_repo.sdk.units.device import DeviceProvider
 from synology_apm_repo.sdk.units.node_ref import NodeRef, RefKind
+from synology_apm_repo.sdk.units.unit_provider import ClosableUnitProvider
+from synology_apm_repo.sdk.units.volumes import DiskViews
 from unit.sdk.api_fakes import (
     VALID_B64_KEY,
     FakeDedupRepo,
@@ -561,10 +573,50 @@ async def test_repository_verify_succeeds_when_not_encrypted(monkeypatch: pytest
 
     monkeypatch.setattr(api_repository, "verify_reachable", fake_verify_reachable)
 
-    result = await repo.verify(tuning=tuning)
+    result = await repo.verify(VerifyOptions(tuning=tuning))
 
     assert result == sentinel
     assert calls == [(fake_repo, tuning)]
+
+
+@pytest.mark.parametrize(
+    ("scope", "reachable", "guests"),
+    [
+        (VerifyScope.REPOSITORY, True, []),
+        (VerifyScope.GUEST, False, [False]),
+        (VerifyScope.GUEST_DATA, False, [True]),
+        (VerifyScope.REPOSITORY | VerifyScope.GUEST, True, [False]),
+    ],
+    ids=["repository", "guest", "guest-data", "both"],
+)
+async def test_repository_verify_checks_what_the_scope_says(
+    monkeypatch: pytest.MonkeyPatch, scope: VerifyScope, reachable: bool, guests: list[bool]
+) -> None:
+    fake_repo = FakeDedupRepo(vault_layout())
+    repo = repo_with_fake_dedup(monkeypatch, fake_repo, encrypted=False, connections=[])
+    reached: list[object] = []
+    guested: list[bool] = []
+
+    async def fake_verify_reachable(dedup_repo: object, level: object, **kwargs: object) -> list[Finding]:
+        reached.append(dedup_repo)
+        return []
+
+    async def fake_verify_guests(dedup_repo: object, *, data: bool = False, progress: object = None) -> list[Finding]:
+        guested.append(data)
+        return []
+
+    monkeypatch.setattr(api_repository, "verify_reachable", fake_verify_reachable)
+    monkeypatch.setattr(api_repository, "verify_guests", fake_verify_guests)
+
+    await repo.verify(VerifyOptions(VerifyLevel.FULL, scope))
+
+    assert (bool(reached), guested) == (reachable, guests)
+
+
+def test_verify_options_guest_data_implies_guest() -> None:
+    assert VerifyOptions(scope=VerifyScope.GUEST_DATA).scope == VerifyScope.GUEST | VerifyScope.GUEST_DATA
+    assert VerifyOptions(scope=VerifyScope.GUEST).scope == VerifyScope.GUEST
+    assert VerifyOptions().scope.names == ["repository"]
 
 
 # -- file_map_tree -------------------------------------------------
@@ -719,12 +771,12 @@ async def test_cache_names_and_stats_cover_every_opened_catalog(monkeypatch: pyt
     assert set(repo.cache_stats()) == {"0.composition_records", "0.saas_streams"}
 
 
-async def test_release_provider_closes_it_and_stops_tracking_it(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_release_closes_it_and_stops_tracking_it(monkeypatch: pytest.MonkeyPatch) -> None:
     repo = repo_with_fake_dedup(monkeypatch, FakeDedupRepo(vault_layout()), connections=[])
     provider = _FakeClosableProvider()
     repo._providers.track(provider)
 
-    await repo.release_provider(provider)
+    await repo.release(provider)
 
     assert provider.closed is True
     assert not repo._providers._providers
@@ -751,7 +803,7 @@ async def test_a_release_cancelled_mid_close_still_finishes_and_close_waits_for_
 
     provider = _SlowProvider()
     repo._providers.track(provider)
-    releasing = asyncio.ensure_future(repo.release_provider(provider))
+    releasing = asyncio.ensure_future(repo.release(provider))
     await started.wait()
     releasing.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -778,7 +830,7 @@ async def test_repository_close_closes_underlying_dedup_repo(monkeypatch: pytest
 
 
 @faithful_to(ClosableUnitProvider)
-class _FakeClosableProvider:
+class _FakeClosableProvider(ClosableUnitProvider):
     """A ``ClosableUnitProvider`` that only records ``close()``; no test here
     walks it."""
 
@@ -788,10 +840,10 @@ class _FakeClosableProvider:
     def root(self) -> Node:
         raise AssertionError("not needed for this test")
 
-    async def children(self, node: Node, offset: int = 0, limit: int | None = None) -> list[Node]:
+    async def children(self, node: Node, offset: int = 0, limit: int | None = None) -> Page:
         raise AssertionError("not needed for this test")
 
-    async def unit(self, node: Node) -> RestorableUnit:
+    async def _open(self, node: Node) -> RestorableUnit:
         raise AssertionError("not needed for this test")
 
     async def close(self) -> None:
@@ -809,7 +861,7 @@ class _FakeClosableProvider:
 async def test_close_closes_every_tracked_closable_provider_not_just_the_last_one(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Every provider handed out by ``Catalog.provider()``/``file_map_tree()``
+    """Every ``VersionViews`` handed out by ``Catalog.open_version()``, and what it opened,
     is closed, not just the last one tracked."""
     fake_dedup_repo = FakeDedupRepo(vault_layout())
     repo = repo_with_fake_dedup(monkeypatch, fake_dedup_repo, connections=[])
@@ -820,12 +872,12 @@ async def test_close_closes_every_tracked_closable_provider_not_just_the_last_on
     async def fake_provider_for(r: object, v: object) -> object:
         return remaining.pop(0)
 
-    monkeypatch.setattr(api_catalog, "provider_for", fake_provider_for)
+    monkeypatch.setattr(version_views_module, "provider_for", fake_provider_for)
 
-    version_a = make_version(workload_id=1, target_type="VM")
-    version_b = make_version(workload_id=2, target_type="VM")
-    assert await catalog.provider(version_a) is first
-    assert await catalog.provider(version_b) is second
+    version_a = make_version(workload_id=1, target_type="FS")
+    version_b = make_version(workload_id=2, target_type="FS")
+    assert await (await catalog.open_version(version_a)).provider(api.BrowseView()) is first
+    assert await (await catalog.open_version(version_b)).provider(api.BrowseView()) is second
 
     await repo._close()
 
@@ -844,8 +896,8 @@ async def test_close_is_idempotent(monkeypatch: pytest.MonkeyPatch) -> None:
     async def fake_provider_for(r: object, v: object) -> object:
         return provider
 
-    monkeypatch.setattr(api_catalog, "provider_for", fake_provider_for)
-    await catalog.provider(make_version(workload_id=1, target_type="VM"))
+    monkeypatch.setattr(version_views_module, "provider_for", fake_provider_for)
+    await (await catalog.open_version(make_version(workload_id=1, target_type="FS"))).provider(api.BrowseView())
 
     await repo._close()
     await repo._close()
@@ -877,12 +929,12 @@ async def test_close_still_closes_every_remaining_item_when_an_earlier_one_raise
     async def fake_provider_for(r: object, v: object) -> object:
         return remaining.pop(0)
 
-    monkeypatch.setattr(api_catalog, "provider_for", fake_provider_for)
+    monkeypatch.setattr(version_views_module, "provider_for", fake_provider_for)
 
-    version_a = make_version(workload_id=1, target_type="VM")
-    version_b = make_version(workload_id=2, target_type="VM")
-    assert await catalog.provider(version_a) is first
-    assert await catalog.provider(version_b) is second
+    version_a = make_version(workload_id=1, target_type="FS")
+    version_b = make_version(workload_id=2, target_type="FS")
+    assert await (await catalog.open_version(version_a)).provider(api.BrowseView()) is first
+    assert await (await catalog.open_version(version_b)).provider(api.BrowseView()) is second
 
     with pytest.raises(
         ExceptionGroup, match="closing the repository failed to close every tracked resource"
@@ -893,7 +945,9 @@ async def test_close_still_closes_every_remaining_item_when_an_earlier_one_raise
     assert second.closed is True  # still closed despite first's failure
     assert fake_dedup_repo.closed is True  # still closed despite first's failure
     assert len(exc_info.value.exceptions) == 1
-    assert isinstance(exc_info.value.exceptions[0], RuntimeError)
+    (views_failure,) = exc_info.value.exceptions
+    assert isinstance(views_failure, ExceptionGroup)
+    assert [type(e) for e in views_failure.exceptions] == [RuntimeError]
 
 
 @faithful_to(ClosableUnitProvider)
@@ -921,12 +975,12 @@ async def test_close_does_not_hang_forever_when_one_providers_close_hangs(
     async def fake_provider_for(r: object, v: object) -> object:
         return remaining.pop(0)
 
-    monkeypatch.setattr(api_catalog, "provider_for", fake_provider_for)
+    monkeypatch.setattr(version_views_module, "provider_for", fake_provider_for)
 
-    version_a = make_version(workload_id=1, target_type="VM")
-    version_b = make_version(workload_id=2, target_type="VM")
-    assert await catalog.provider(version_a) is first
-    assert await catalog.provider(version_b) is second
+    version_a = make_version(workload_id=1, target_type="FS")
+    version_b = make_version(workload_id=2, target_type="FS")
+    assert await (await catalog.open_version(version_a)).provider(api.BrowseView()) is first
+    assert await (await catalog.open_version(version_b)).provider(api.BrowseView()) is second
 
     with pytest.raises(
         ExceptionGroup, match="closing the repository failed to close every tracked resource"
@@ -971,11 +1025,11 @@ async def test_close_also_closes_a_dedup_catalog_that_finishes_opening_after_clo
     assert fake_repo.closed is True
 
 
-async def test_close_reports_but_does_not_abort_when_an_in_flight_open_fails(
+async def test_close_waits_out_an_in_flight_open_that_fails_and_leaves_its_error_to_its_caller(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An in-flight open that fails while ``close()`` settles it is reported
-    in ``close()``'s ``ExceptionGroup`` without aborting the rest."""
+    """An in-flight open that fails while ``close()`` settles it fails only
+    its own caller; ``close()`` finishes cleanly."""
     started = asyncio.Event()
     release = asyncio.Event()
 
@@ -996,19 +1050,14 @@ async def test_close_reports_but_does_not_abort_when_an_in_flight_open_fails(
 
     with pytest.raises(RuntimeError, match="synthetic open failure"):
         await resolve_task
-    with pytest.raises(
-        ExceptionGroup, match="closing the repository failed to close every tracked resource"
-    ) as exc_info:
-        await close_task
-    assert len(exc_info.value.exceptions) == 1
-    assert isinstance(exc_info.value.exceptions[0], RuntimeError)
+    await close_task
 
 
 # -- Repository.locate() on a human ref ---------------------------------------
 
 
 @faithful_to(ClosableUnitProvider)
-class _FakeWalkProvider:
+class _FakeWalkProvider(ClosableUnitProvider):
     """A minimal ``UnitProvider`` for ``locate``, which never calls
     ``unit()``."""
 
@@ -1020,8 +1069,11 @@ class _FakeWalkProvider:
     def root(self) -> Node:
         return self._root
 
-    async def children(self, node: Node, offset: int = 0, limit: int | None = None) -> list[Node]:
-        return self._children_by_ref.get(str(node.ref), [])
+    async def children(self, node: Node, offset: int = 0, limit: int | None = None) -> Page:
+        return Page(self._children_by_ref.get(str(node.ref), []))
+
+    async def _open(self, node: Node) -> RestorableUnit:
+        raise AssertionError("locate never opens a unit")
 
     async def close(self) -> None:
         self.closed = True
@@ -1037,27 +1089,27 @@ def _repo_with_catalog_stubs(
 ) -> api.Repository:
     """Fakes the module-level collaborators ``locate`` reaches
     through (``connections``/``workloads``/``versions``/``provider_for``).
-    Every version is ``"VM"``, so faking ``provider_for`` alone controls
-    ``Catalog.provider()``."""
+    Every version is ``"FS"``, so faking ``provider_for`` alone controls
+    ``VersionViews.provider()``."""
     repo = repo_with_fake_dedup(monkeypatch, FakeDedupRepo(vault_layout()), connections=[])
     monkeypatch.setattr(api_repository, "connections", async_returning(connections or []))
     monkeypatch.setattr(api_catalog, "workloads", async_returning(workloads or []))
     monkeypatch.setattr(api_catalog, "versions", async_returning(versions or []))
     if provider is not None:
-        monkeypatch.setattr(api_catalog, "provider_for", async_returning(provider))
+        monkeypatch.setattr(version_views_module, "provider_for", async_returning(provider))
     return repo
 
 
 async def test_locate_human_ref_empty_segments_returns_root_frame(monkeypatch: pytest.MonkeyPatch) -> None:
     repo = _repo_with_catalog_stubs(monkeypatch)
-    frame = await repo.locate(NodeRef.human(""))
+    frame = await repo.locate(human_ref(""))
     assert isinstance(frame, api.RootFrame)
 
 
 async def test_locate_human_ref_one_segment_returns_catalog_frame(monkeypatch: pytest.MonkeyPatch) -> None:
     connection = make_connection()
     repo = _repo_with_catalog_stubs(monkeypatch, connections=[connection])
-    frame = await repo.locate(NodeRef.human("", connection.display_name))
+    frame = await repo.locate(human_ref("", connection.display_name))
     assert isinstance(frame, api.CatalogFrame)
     assert frame.catalog is not None
     assert frame.catalog.connection is connection
@@ -1067,23 +1119,23 @@ async def test_locate_human_ref_one_segment_returns_catalog_frame(monkeypatch: p
 async def test_a_ref_written_without_the_at_sigil_hints_at_it(monkeypatch: pytest.MonkeyPatch, first: str) -> None:
     repo = _repo_with_catalog_stubs(monkeypatch, connections=[make_connection()])
     with pytest.raises(NotFoundError, match="canonical and raw refs start with '@'") as caught:
-        await repo.locate(NodeRef.parse(f"#{first}/wl:2/ver:x"))
+        await repo.locate(NodeRef.parse(f"#{first}/wl:2/ver:x", view=api.BrowseView()))
     assert caught.value.safe_message == (
-        f"no backup source named {first!r} — canonical and raw refs start with '@' (#@{first}/…)"
+        f"no backup source named \"{first}\" — canonical and raw refs start with '@' (#@{first}/…)"
     )
 
 
 async def test_locate_human_ref_unknown_catalog_raises_not_found(monkeypatch: pytest.MonkeyPatch) -> None:
     repo = _repo_with_catalog_stubs(monkeypatch, connections=[make_connection()])
     with pytest.raises(NotFoundError, match="no backup source named"):
-        await repo.locate(NodeRef.human("", "NoSuchSource"))
+        await repo.locate(human_ref("", "NoSuchSource"))
 
 
 async def test_locate_human_ref_two_segments_returns_workload_frame(monkeypatch: pytest.MonkeyPatch) -> None:
     connection = make_connection()
     workload = make_workload(workload_type="M365", sub_type="MAIL")
     repo = _repo_with_catalog_stubs(monkeypatch, connections=[connection], workloads=[workload])
-    frame = await repo.locate(NodeRef.human("", connection.display_name, workload.display_name))
+    frame = await repo.locate(human_ref("", connection.display_name, workload.display_name))
     assert isinstance(frame, api.WorkloadFrame)
     assert frame.workload is workload
 
@@ -1094,7 +1146,7 @@ async def test_locate_human_ref_unknown_workload_raises_not_found(monkeypatch: p
         monkeypatch, connections=[connection], workloads=[make_workload(workload_type="M365", sub_type="MAIL")]
     )
     with pytest.raises(NotFoundError, match="no workload named"):
-        await repo.locate(NodeRef.human("", connection.display_name, "NoSuchWorkload"))
+        await repo.locate(human_ref("", connection.display_name, "NoSuchWorkload"))
 
 
 async def test_locate_human_ref_ambiguous_workload_raises_invalid_argument_with_candidates(
@@ -1110,8 +1162,8 @@ async def test_locate_human_ref_ambiguous_workload_raises_invalid_argument_with_
         workload_id=2, workload_uid="wl-b", workload_type="M365", sub_type="MAIL", display_name="Alice"
     )
     repo = _repo_with_catalog_stubs(monkeypatch, connections=[connection], workloads=[dup_a, dup_b])
-    with pytest.raises(InvalidArgumentError, match="workload named 'Alice' is ambiguous \\(2 matches\\) — use one of:"):
-        await repo.locate(NodeRef.human("", connection.display_name, dup_a.display_name))
+    with pytest.raises(InvalidArgumentError, match='workload named "Alice" is ambiguous \\(2 matches\\) — use one of:'):
+        await repo.locate(human_ref("", connection.display_name, dup_a.display_name))
 
 
 async def test_locate_human_ref_three_segments_returns_node_frame_at_provider_root(
@@ -1119,16 +1171,16 @@ async def test_locate_human_ref_three_segments_returns_node_frame_at_provider_ro
 ) -> None:
     connection = make_connection()
     workload = make_workload(workload_type="M365", sub_type="MAIL")
-    version = make_version(workload_id=1, target_type="VM")
-    root_node = Node(ref=NodeRef("", ("root",)), name="root", is_leaf=False)
+    version = make_version(workload_id=1, target_type="FS")
+    root_node = Node(ref=browse_ref("", "root"), name="root", is_leaf=False)
     provider = _FakeWalkProvider(root_node, {})
     repo = _repo_with_catalog_stubs(
         monkeypatch, connections=[connection], workloads=[workload], versions=[version], provider=provider
     )
-    frame = await repo.locate(NodeRef.human("", connection.display_name, workload.display_name, version.display_name))
-    assert isinstance(frame, api.NodeFrame)
-    assert frame.node is root_node
-    assert cast(Any, frame.provider) is provider
+    frame = await repo.locate(human_ref("", connection.display_name, workload.display_name, version.display_name))
+    assert isinstance(frame, api.VersionFrame)
+    assert frame.location == api.Located(frame.views, root_node)
+    assert cast(Any, frame.views.provider_for(root_node.ref)) is provider
 
 
 async def test_locate_human_ref_unknown_version_raises_not_found(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1137,57 +1189,57 @@ async def test_locate_human_ref_unknown_version_raises_not_found(monkeypatch: py
         monkeypatch,
         connections=[connection],
         workloads=[workload],
-        versions=[make_version(workload_id=1, target_type="VM")],
+        versions=[make_version(workload_id=1, target_type="FS")],
     )
     with pytest.raises(NotFoundError, match="no version named"):
-        await repo.locate(NodeRef.human("", connection.display_name, workload.display_name, "NoSuchVersion"))
+        await repo.locate(human_ref("", connection.display_name, workload.display_name, "NoSuchVersion"))
 
 
 async def test_locate_human_ref_descends_into_provider_tree_by_name(monkeypatch: pytest.MonkeyPatch) -> None:
     connection, workload = make_connection(), make_workload(workload_type="M365", sub_type="MAIL")
-    version = make_version(workload_id=1, target_type="VM")
-    root_node = Node(ref=NodeRef("", ("root",)), name="root", is_leaf=False)
-    child_node = Node(ref=NodeRef("", ("root", "child")), name="Child", is_leaf=True)
+    version = make_version(workload_id=1, target_type="FS")
+    root_node = Node(ref=browse_ref("", "root"), name="root", is_leaf=False)
+    child_node = Node(ref=browse_ref("", "root", "child"), name="Child", is_leaf=True)
     provider = _FakeWalkProvider(root_node, {str(root_node.ref): [child_node]})
     repo = _repo_with_catalog_stubs(
         monkeypatch, connections=[connection], workloads=[workload], versions=[version], provider=provider
     )
     frame = await repo.locate(
-        NodeRef.human("", connection.display_name, workload.display_name, version.display_name, "Child")
+        human_ref("", connection.display_name, workload.display_name, version.display_name, "Child")
     )
-    assert isinstance(frame, api.NodeFrame)
-    assert frame.node is child_node
+    assert isinstance(frame, api.VersionFrame)
+    assert frame.location == api.Located(frame.views, child_node)
 
 
-async def test_locate_human_ref_unknown_item_name_raises_not_found(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_resolve_human_ref_unknown_item_name_raises_not_found(monkeypatch: pytest.MonkeyPatch) -> None:
     connection, workload = make_connection(), make_workload(workload_type="M365", sub_type="MAIL")
-    version = make_version(workload_id=1, target_type="VM")
-    root_node = Node(ref=NodeRef("", ("root",)), name="root", is_leaf=False)
+    version = make_version(workload_id=1, target_type="FS")
+    root_node = Node(ref=browse_ref("", "root"), name="root", is_leaf=False)
     provider = _FakeWalkProvider(root_node, {str(root_node.ref): []})
     repo = _repo_with_catalog_stubs(
         monkeypatch, connections=[connection], workloads=[workload], versions=[version], provider=provider
     )
-    with pytest.raises(NotFoundError, match="no item named"):
-        await repo.locate(
-            NodeRef.human("", connection.display_name, workload.display_name, version.display_name, "NoSuchChild")
+    with pytest.raises(NotFoundError, match='no "NoSuchChild" in "'):
+        await repo.resolve(
+            human_ref("", connection.display_name, workload.display_name, version.display_name, "NoSuchChild")
         )
 
 
-async def test_locate_human_ref_releases_the_provider_when_an_item_segment_fails(
+async def test_resolve_human_ref_releases_the_provider_when_an_item_segment_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The caller never receives a provider from a failed walk, so the walk
-    itself must release it instead of leaving it open until the repository closes."""
+    """The caller never receives the views of a failed resolve, so it must release them
+    instead of leaving them open until the repository closes."""
     connection, workload = make_connection(), make_workload(workload_type="M365", sub_type="MAIL")
-    version = make_version(workload_id=1, target_type="VM")
-    root_node = Node(ref=NodeRef("", ("root",)), name="root", is_leaf=False)
+    version = make_version(workload_id=1, target_type="FS")
+    root_node = Node(ref=browse_ref("", "root"), name="root", is_leaf=False)
     provider = _FakeWalkProvider(root_node, {str(root_node.ref): []})
     repo = _repo_with_catalog_stubs(
         monkeypatch, connections=[connection], workloads=[workload], versions=[version], provider=provider
     )
-    with pytest.raises(NotFoundError, match="no item named"):
-        await repo.locate(
-            NodeRef.human("", connection.display_name, workload.display_name, version.display_name, "NoSuchChild")
+    with pytest.raises(NotFoundError, match='no "NoSuchChild" in "'):
+        await repo.resolve(
+            human_ref("", connection.display_name, workload.display_name, version.display_name, "NoSuchChild")
         )
 
     assert provider.closed
@@ -1200,7 +1252,7 @@ async def test_locate_raw_ref_releases_the_provider_when_no_node_matches(monkeyp
     repo = _repo_with_catalog_stubs(monkeypatch)
     monkeypatch.setattr(api_repository, "FileMapTreeProvider", lambda r: provider)
 
-    with pytest.raises(NotFoundError, match="no node in provider tree"):
+    with pytest.raises(NotFoundError, match='no "VM-uid" in "#@raw"'):
         await repo.locate(NodeRef.raw("", "VM-uid/no-such-disk.img"))
 
     assert provider.closed
@@ -1218,18 +1270,18 @@ async def test_locate_reports_not_found_even_when_releasing_the_provider_fails(
     repo = _repo_with_catalog_stubs(monkeypatch)
     monkeypatch.setattr(api_repository, "FileMapTreeProvider", lambda r: provider)
 
-    with pytest.raises(NotFoundError, match="no node in provider tree matches ref") as exc_info:
+    with pytest.raises(NotFoundError, match='no "VM-uid" in "#@raw"') as exc_info:
         await repo.locate(NodeRef.raw("", "VM-uid/no-such-disk.img"))
     assert any("close failed" in note for note in exc_info.value.__notes__)
     assert not repo._providers._providers
 
 
-async def test_locate_canonical_ref_releases_the_provider_when_no_node_matches(
+async def test_resolve_canonical_ref_releases_the_views_when_no_node_matches(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     connection, workload = make_connection(), make_workload(workload_type="M365", sub_type="MAIL")
-    version = make_version(workload_id=1, target_type="VM")
-    root_node = Node(ref=NodeRef("", ("root",)), name="root", is_leaf=False)
+    version = make_version(workload_id=1, target_type="FS")
+    root_node = Node(ref=browse_ref("", "root"), name="root", is_leaf=False)
     provider = _FakeWalkProvider(root_node, {})
     repo = _repo_with_catalog_stubs(
         monkeypatch, connections=[connection], workloads=[workload], versions=[version], provider=provider
@@ -1240,42 +1292,285 @@ async def test_locate_canonical_ref_releases_the_provider_when_no_node_matches(
         return api.VersionLocation(catalog, workload, version)
 
     monkeypatch.setattr(api_repository, "_locate_canonical_ref", _located)
-    ref = NodeRef.canonical(
-        "", catalog_id=catalog.catalog_id, workload_id=workload.workload_id, version_uid=version.version_uid
+    ref = version_ref(
+        "",
+        catalog_id=catalog.catalog_id,
+        workload_id=workload.workload_id,
+        version_uid=version.version_uid,
     ).child("no-such-item")
 
-    with pytest.raises(NotFoundError, match="no node in provider tree"):
-        await repo.locate(ref)
+    frame = await repo.locate(ref)
+    assert isinstance(frame, api.VersionFrame) and isinstance(frame.location, api.Missing)
+    assert not provider.closed  # locate hands the views over
+    await repo.release(frame.views)
+
+    with pytest.raises(NotFoundError, match='no "no-such-item" in "'):
+        await repo.resolve(ref)
 
     assert provider.closed
     assert not repo._providers._providers
 
 
-async def test_locate_human_ref_past_a_leaf_raises_not_found(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_resolve_human_ref_past_a_leaf_raises_not_found(monkeypatch: pytest.MonkeyPatch) -> None:
     connection, workload = make_connection(), make_workload(workload_type="M365", sub_type="MAIL")
-    version = make_version(workload_id=1, target_type="VM")
-    leaf_root = Node(ref=NodeRef("", ("root",)), name="root", is_leaf=True)
+    version = make_version(workload_id=1, target_type="FS")
+    leaf_root = Node(ref=browse_ref("", "root"), name="root", is_leaf=True)
     provider = _FakeWalkProvider(leaf_root, {})
     repo = _repo_with_catalog_stubs(
         monkeypatch, connections=[connection], workloads=[workload], versions=[version], provider=provider
     )
-    with pytest.raises(NotFoundError, match="more levels than the tree has"):
-        await repo.locate(
-            NodeRef.human("", connection.display_name, workload.display_name, version.display_name, "too-deep")
+    with pytest.raises(NotFoundError, match='no "too-deep" in "'):
+        await repo.resolve(
+            human_ref("", connection.display_name, workload.display_name, version.display_name, "too-deep")
         )
 
 
-async def test_resolve_forwards_the_raw_view_for_a_human_ref(monkeypatch: pytest.MonkeyPatch) -> None:
-    root_node = Node(ref=NodeRef("", ("root",)), name="root", is_leaf=False)
+async def test_resolve_passes_the_refs_view_on_to_locate(monkeypatch: pytest.MonkeyPatch) -> None:
+    root_node = Node(ref=browse_ref("", "root"), name="root", is_leaf=False)
     repo = _repo_with_catalog_stubs(monkeypatch)
-    seen: list[api.RawView | None] = []
+    seen: list[api.View] = []
 
-    async def fake_locate(ref: NodeRef, *, raw: api.RawView | None = None) -> api.Frame:
-        seen.append(raw)
-        return api.NodeFrame(cast(Any, _FakeWalkProvider(root_node, {})), root_node)
+    async def fake_locate(ref: NodeRef) -> api.Frame:
+        seen.append(ref.view)
+        return api.RawFrame(cast(Any, _FakeWalkProvider(root_node, {})), root_node)
 
     monkeypatch.setattr(repo, "locate", fake_locate)
-    node_ref = NodeRef("", ("Source", "Workload", "Version"))
+    node_ref = NodeRef("", ("Source", "Workload", "Version"), view=api.ObjectIndexView("stream_0_42"))
     assert node_ref.kind is RefKind.HUMAN
-    await repo.resolve(node_ref, raw=api.RawView("stream_0_42"))
-    assert seen == [api.RawView("stream_0_42")]
+    await repo.resolve(node_ref)
+    assert seen == [api.ObjectIndexView("stream_0_42")]
+
+
+# -- a ref read in the other view of a version of disks -------------------------
+
+
+def _node(*segments: str, leaf: bool = False, kind: UnitKind | None = None) -> Node:
+    return Node(ref=browse_ref("", "root", *segments), name=segments[-1], is_leaf=leaf, kind=kind)
+
+
+_ROOT = Node(ref=browse_ref("", "root"), name="root", is_leaf=False)
+_IMAGE = _node("host-1", "disk.img", leaf=True, kind=UnitKind.DISK_IMAGE)
+_BACKUP = {
+    "#root": [_node("host-1")],
+    "#root/host-1": [_IMAGE, _node("host-1", "vm.vmx", leaf=True, kind=UnitKind.FILE)],
+}
+_BROWSE = {
+    # Canonical refs name them by key; human refs by their names, as the guest shows them.
+    "#root": [
+        dataclasses.replace(_node("Local Disk (C)"), name="Local Disk (C:)"),
+        dataclasses.replace(_node("Data (D)"), name="Data (D:)"),
+    ],
+    "#root/Local Disk (C)": [_node("Local Disk (C)", "Users")],
+}
+
+
+@faithful_to(DiskViews)
+class _Views(DiskViews):
+    """A version's two views over fixed trees: ``_BROWSE``'s volumes all live on
+    ``_IMAGE``."""
+
+    def __init__(self, backup: _FakeWalkProvider) -> None:
+        self._browse = _FakeWalkProvider(_ROOT, _BROWSE)
+        self._backup = backup
+        self.closed = False
+
+    @property
+    def backup(self) -> DeviceProvider:
+        return cast(DeviceProvider, self._backup)
+
+    async def volumes_on(self, image: NodeRef) -> list[Node]:
+        return _BROWSE["#root"] if image == _IMAGE.ref else []
+
+    def root(self) -> Node:
+        return _ROOT
+
+    async def children(self, node: Node, offset: int = 0, limit: int | None = None) -> Page:
+        return await self._browse.children(node)
+
+    async def child_named(self, node: Node, segment: str, *, human: bool) -> Node | None:
+        return next(
+            (n for n in (await self.children(node)).nodes if (n.name if human else n.ref.segments[-1]) == segment),
+            None,
+        )
+
+    async def close(self) -> None:
+        self.closed = True
+        await self._backup.close()
+
+
+class _DiskViewsFactory:
+    """Stands in for ``DiskViews`` in ``version_views``: ``create`` gives a ``_Views``
+    whose ``backup`` lists ``_BACKUP``, recorded in ``opened``."""
+
+    def __init__(self, opened: list[_Views | _FakeWalkProvider]) -> None:
+        self._opened = opened
+
+    async def create(self, _repo: object, _version: object) -> _Views:
+        views = _Views(_FakeWalkProvider(_ROOT, _BACKUP))
+        self._opened.append(views)
+        return views
+
+
+def _views_repo(
+    monkeypatch: pytest.MonkeyPatch, *, target_type: str = "VM"
+) -> tuple[api.Repository, NodeRef, list[_Views | _FakeWalkProvider]]:
+    """A repository of one version of ``target_type``: a version of disks reads a
+    ``_Views`` whose ``backup`` lists ``_BACKUP``, any other a ``_FakeWalkProvider`` over
+    ``_BROWSE``; returns it, the version's human ref and every provider opened."""
+    connection = make_connection()
+    workload = make_workload(workload_type=target_type, sub_type="")
+    version = make_version(workload_id=1, target_type=target_type)
+    opened: list[_Views | _FakeWalkProvider] = []
+
+    async def fake_provider_for(_repo: object, _version: object) -> _FakeWalkProvider:
+        provider = _FakeWalkProvider(_ROOT, _BROWSE)
+        opened.append(provider)
+        return provider
+
+    repo = _repo_with_catalog_stubs(monkeypatch, connections=[connection], workloads=[workload], versions=[version])
+    monkeypatch.setattr(version_views_module, "provider_for", fake_provider_for)
+    monkeypatch.setattr(version_views_module, "DiskViews", _DiskViewsFactory(opened))
+    return (
+        repo,
+        human_ref("", connection.display_name, workload.display_name, version.display_name),
+        opened,
+    )
+
+
+async def _elsewhere(repo: api.Repository, ref: NodeRef) -> api.OtherViewMatch:
+    """What ``ref`` names in its version's other view, by ``locate``; its views released."""
+    frame = await repo.locate(ref)
+    assert isinstance(frame, api.VersionFrame)
+    await repo.release(frame.views)
+    assert isinstance(frame.location, api.Elsewhere)
+    return frame.location.match
+
+
+@pytest.mark.parametrize("below", [("host-1", "disk.img"), ("host-1", "disk.img", "Users")], ids=["image", "inside"])
+async def test_a_browse_ref_through_a_disk_image_names_the_image_and_its_volumes(
+    monkeypatch: pytest.MonkeyPatch, below: tuple[str, ...]
+) -> None:
+    repo, version_ref, opened = _views_repo(monkeypatch)
+    match = await _elsewhere(repo, version_ref.child(*below))
+
+    image = version_ref.child("host-1", "disk.img").in_view(api.BackupView())
+    volumes = (version_ref.child("Local Disk (C:)"), version_ref.child("Data (D:)"))
+    assert match == api.DiskImageMatch(image, version_ref, volumes)
+    assert len(opened) == 1  # the views' one open serves the walk and the other view's look
+    assert all(p.closed for p in opened)
+    assert not repo._providers._providers
+
+
+async def test_resolve_words_what_a_ref_names_in_the_other_view(monkeypatch: pytest.MonkeyPatch) -> None:
+    repo, version_ref, opened = _views_repo(monkeypatch)
+    with pytest.raises(NotFoundError, match="is a disk image, a backup item") as caught:
+        await repo.resolve(version_ref.child("host-1", "disk.img"))
+
+    image = version_ref.child("host-1", "disk.img").in_view(api.BackupView())
+    volumes = (version_ref.child("Local Disk (C:)"), version_ref.child("Data (D:)"))
+    assert caught.value.safe_message == (
+        f'"{image}" is a disk image, a backup item: its volumes are "{volumes[0]}", "{volumes[1]}"'
+    )
+    assert caught.value.ref == str(image)
+    assert all(p.closed for p in opened)
+    assert not repo._providers._providers
+
+
+async def test_a_canonical_browse_ref_through_a_disk_image_names_its_volumes_by_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, human, _ = _views_repo(monkeypatch)
+    (catalog,) = await repo.catalogs()
+    frame = await repo.locate(human)
+    assert isinstance(frame, api.VersionFrame)
+    await repo.release(frame.views)
+    root_ref = version_ref(
+        "",
+        catalog_id=catalog.catalog_id,
+        workload_id=frame.workload.workload_id,
+        version_uid=frame.version.version_uid,
+    )
+    monkeypatch.setattr(version_views_module, "canonical_ref_for", lambda *_a, **_k: root_ref)
+
+    async def _located(_repo: api.Repository, _ref: NodeRef) -> api.VersionLocation:
+        return api.VersionLocation(catalog, frame.workload, frame.version)
+
+    monkeypatch.setattr(api_repository, "_locate_canonical_ref", _located)
+    match = await _elsewhere(repo, root_ref.child("host-1", "disk.img"))
+    assert isinstance(match, api.DiskImageMatch)
+    assert match.volumes == (root_ref.child("Local Disk (C)"), root_ref.child("Data (D)"))
+
+
+async def test_a_browse_ref_to_another_backup_item_names_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    repo, version_ref, _ = _views_repo(monkeypatch)
+    match = await _elsewhere(repo, version_ref.child("host-1", "vm.vmx"))
+
+    item = version_ref.child("host-1", "vm.vmx").in_view(api.BackupView())
+    assert match == api.BackupItemMatch(item, version_ref)
+
+
+async def test_a_backup_ref_to_a_place_in_the_volumes_names_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    repo, version_ref, _ = _views_repo(monkeypatch)
+    given = version_ref.child("Local Disk (C:)", "Users").in_view(api.BackupView())
+    match = await _elsewhere(repo, given)
+
+    path = given.in_view(api.BrowseView())
+    version = version_ref.in_view(api.BackupView())
+    assert match == api.VolumePathMatch(path, version)
+
+
+async def test_an_opened_versions_views_locate_what_a_ref_names_in_the_other_view(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, version_ref, opened = _views_repo(monkeypatch)
+    item = version_ref.child("host-1", "vm.vmx")
+    views = await repo.open_version(item)
+    assert views.views == (api.BrowseView(), api.BackupView())
+    assert views.other is not None
+    located = await views.locate(api.BrowseView(), item)
+    assert located == api.Elsewhere(api.BackupItemMatch(item.in_view(api.BackupView()), version_ref))
+    assert isinstance(await views.locate(api.BackupView(), item), api.Located)
+    await repo.release(views)
+    assert len(opened) == 1 and all(p.closed for p in opened)
+    assert not repo._providers._providers
+
+
+async def test_a_backup_ref_into_a_version_with_one_view_reads_in_browse_view(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, version_ref, _ = _views_repo(monkeypatch, target_type="FS")
+    frame = await repo.locate(version_ref.child("Local Disk (C:)", "Users").in_view(api.BackupView()))
+    assert isinstance(frame, api.VersionFrame)
+    assert frame.views.other is None
+    located = frame.location
+    assert isinstance(located, api.Located)
+    assert located.node.name == "Users"
+    assert await frame.views.provider(api.BackupView()) is located.provider
+
+
+@pytest.mark.parametrize(
+    ("target_type", "below", "view"),
+    [
+        ("VM", ("host-1", "missing.img"), api.BrowseView()),
+        ("VM", ("Local Disk (C:)", "nothing"), api.BackupView()),
+        ("FS", ("host-1", "vm.vmx"), api.BrowseView()),
+    ],
+    ids=["browse-names-nothing-in-either-view", "backup-names-nothing-in-either-view", "not-a-version-of-disks"],
+)
+async def test_a_ref_naming_nothing_in_the_other_view_either_is_missing(
+    monkeypatch: pytest.MonkeyPatch, target_type: str, below: tuple[str, ...], view: api.View
+) -> None:
+    """The error names the first segment its own view lacks, in the folder before it."""
+    repo, version_ref, _ = _views_repo(monkeypatch, target_type=target_type)
+    given = version_ref.child(*below).in_view(view)
+    frame = await repo.locate(given)
+    assert isinstance(frame, api.VersionFrame) and isinstance(frame.location, api.Missing)
+    assert str(frame.location.error).startswith(f'no "{below[0]}" in "{version_ref}"')
+    with pytest.raises(NotFoundError, match=re.escape(f'no "{below[0]}" in "{version_ref}"')):
+        await repo.resolve(given)
+
+
+async def test_an_object_index_view_of_a_raw_ref_is_an_invalid_argument(monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = _repo_with_catalog_stubs(monkeypatch)
+    with pytest.raises(InvalidArgumentError, match="a raw ref is read as it is"):
+        await repo.locate(NodeRef.raw("", "VM-uid/disk.img").in_view(api.ObjectIndexView()))

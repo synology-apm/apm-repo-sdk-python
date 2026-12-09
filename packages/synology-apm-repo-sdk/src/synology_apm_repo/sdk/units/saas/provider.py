@@ -26,8 +26,9 @@ from typing import Any, Protocol, Self, override
 
 import aiosqlite
 
-from ..._util.closing import AsyncClosing, close_all, close_preserving
+from ..._util.closing import close_all, close_preserving
 from ..._util.once import AsyncOnce
+from ...asynccache import Admit
 from ...catalog.version import Version
 from ...catalog.workload import TargetType
 from ...dedup.dedup_file import ByteRangeView, DedupFile
@@ -35,8 +36,22 @@ from ...dedup.repository import DedupRepo
 from ...errors import DataCorruptError, NotFoundError, UnsupportedDataFormatError
 from ...storage.sqlite_source import SqliteSource
 from ...units.provider_kit import not_restorable
-from ..base import ContentSource, ItemColumns, Node, NodeRole, RestorableUnit, UnitKind
+from ..base import (
+    READABLE,
+    ContentSource,
+    DetailValue,
+    ItemColumns,
+    Lack,
+    Node,
+    NodeRole,
+    Page,
+    RestorableUnit,
+    Unavailable,
+    UnitKind,
+)
 from ..node_ref import NodeRef, canonical_ref_for
+from ..unit_provider import ClosableUnitProvider
+from ..views import BrowseView
 from .context import SharedIndexObjectDb, SharedSaasContext, resolve_shared_saas_context
 from .object_name_index import (
     DEGRADABLE_OPEN_ERRORS,
@@ -48,6 +63,8 @@ from .object_name_index import (
 from .objectdb import ObjectDb, read_object
 from .stream import SaasStreamCache
 from .tree_strategy import Key, RecursiveTree, Row, TreeEntry, TreeStrategy
+
+_NO_CONTENT = Unavailable(Lack.NO_CONTENT)
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -61,13 +78,16 @@ class NodeExtras:
         role: The node's ``Node.role``.
         leaf_kind: A group's own ``Node.leaf_kind``, instead of the
             config's ``leaf_kind``.
+        has_content: ``False`` when a leaf's row names no stored content, so it has
+            none to read (``Lack.NO_CONTENT``).
     """
 
     mtime: datetime | None = None
     columns: ItemColumns = dataclasses.field(default_factory=ItemColumns)
-    details: Mapping[str, object] = dataclasses.field(default_factory=dict)
+    details: Mapping[str, DetailValue] = dataclasses.field(default_factory=dict)
     role: NodeRole = NodeRole.ORDINARY
     leaf_kind: UnitKind | None = None
+    has_content: bool = True
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -117,8 +137,8 @@ class SaasWorkloadConfig[StateT]:
     """A leaf listing ``Node``'s ``size`` from its row, ``None`` when not
     cheaply known at listing time (only Drive and Site's document-library
     items have one)."""
-    leaf_export_name: Callable[[SaasWorkloadProvider[StateT], Row], str] | None = None
-    """A leaf's synthesized file name (``Node.export_name``) from its row,
+    leaf_file_name: Callable[[SaasWorkloadProvider[StateT], Row], str] | None = None
+    """A leaf's synthesized file name (``Node.file_name``) from its row,
     for a workload whose items have none of their own (Mail, Calendar,
     Contact); its ``RestorableUnit`` is named the same. Without one, the
     unit takes the listed node's name."""
@@ -160,14 +180,14 @@ class TreeBackedProvider:
     def _node_for(self, entry: TreeEntry) -> Node:
         raise NotImplementedError
 
-    async def children(self, node: Node, offset: int = 0, limit: int | None = None) -> list[Node]:
+    async def children(self, node: Node, offset: int = 0, limit: int | None = None) -> Page:
         key = tree_key(node)
         if key is None or node.is_leaf:
-            return []
-        return [self._node_for(entry) for entry in await self._tree.children_of(key, offset=offset, limit=limit)]
+            return Page([])
+        return Page([self._node_for(entry) for entry in await self._tree.children_of(key, offset=offset, limit=limit)])
 
 
-class SaasWorkloadProvider[StateT](AsyncClosing, TreeBackedProvider):
+class SaasWorkloadProvider[StateT](TreeBackedProvider, ClosableUnitProvider):
     """``UnitProvider`` shared by every config-driven SaaS workload,
     driven by the ``SaasWorkloadConfig`` a workload (Mail, Drive, ...)
     supplies. Build one with ``create``, not the constructor."""
@@ -184,6 +204,8 @@ class SaasWorkloadProvider[StateT](AsyncClosing, TreeBackedProvider):
     def __init__(self, repo: DedupRepo, version: Version, config: SaasWorkloadConfig[StateT]) -> None:
         self._repo = repo
         self._version = version
+        #: Every node's ref is derived from this one with ``.child()``.
+        self._root_ref = canonical_ref_for(repo, version, view=BrowseView())
         self._config = config
         # Initialized here so close() is safe even if create() fails early.
         self._object_dbs = {}
@@ -345,9 +367,13 @@ class SaasWorkloadProvider[StateT](AsyncClosing, TreeBackedProvider):
     def table(self, name: str) -> aiosqlite.Connection:
         return self._sources[name].connection
 
-    async def read_object(self, table: str, object_id: str, *, expected_size: int | None = None) -> bytes:
-        """``objectdb.read_object`` through ``table``'s ObjectDB."""
-        return await read_object(self._object_dbs[table], self._dedup_file, object_id, expected_size=expected_size)
+    async def read_object(
+        self, table: str, object_id: str, *, expected_size: int | None = None, admit: Admit = Admit.CACHE
+    ) -> bytes:
+        """``objectdb.read_object`` through ``table``'s ObjectDB, its chunks
+        admitted as ``admit`` says."""
+        dedup_file = self._dedup_file.once() if admit is Admit.PASS else self._dedup_file
+        return await read_object(self._object_dbs[table], dedup_file, object_id, expected_size=expected_size)
 
     async def object_view(self, table: str, object_id: str, key: Key) -> ByteRangeView:
         """A lazy view of ``object_id``'s bytes, located through ``table``'s
@@ -435,10 +461,11 @@ class SaasWorkloadProvider[StateT](AsyncClosing, TreeBackedProvider):
     def ref_for(self, key: Key) -> NodeRef:
         """The canonical ref for tree ``key`` — the same one this provider
         gives the listed ``Node``."""
-        return canonical_ref_for(self._repo, self._version, key)
+        return self._root_ref.child(*key)
 
     # -- UnitProvider -------------------------------------------------
 
+    @override
     def root(self) -> Node:
         return self._group_node((), self._config.root_name, None)
 
@@ -468,10 +495,11 @@ class SaasWorkloadProvider[StateT](AsyncClosing, TreeBackedProvider):
             kind=config.leaf_kind,
             size=config.leaf_size(row) if row is not None else None,
             mtime=extras.mtime,
+            access=READABLE if row is not None and extras.has_content else _NO_CONTENT,
             columns=extras.columns,
             details=extras.details,
-            export_name=(
-                config.leaf_export_name(self, row) if row is not None and config.leaf_export_name is not None else None
+            file_name=(
+                config.leaf_file_name(self, row) if row is not None and config.leaf_file_name is not None else None
             ),
             handle=SaasHandle(key, row),
         )
@@ -482,12 +510,13 @@ class SaasWorkloadProvider[StateT](AsyncClosing, TreeBackedProvider):
             return self._group_node(entry.key, entry.name, entry.row)
         return self._leaf_node(entry.key, entry.name, entry.row)
 
-    async def unit(self, node: Node) -> RestorableUnit:
+    @override
+    async def _open(self, node: Node) -> RestorableUnit:
         key, row = tree_key(node), tree_row(node)
         if key is None or row is None or not node.is_leaf:
             not_restorable("node", node.name)
         leaf = self._leaf_node(key, node.name, row)
-        return RestorableUnit.of(leaf, await self._config.content(self, row, key), name=leaf.export_name or leaf.name)
+        return RestorableUnit.from_node(leaf, await self._config.content(self, row, key))
 
 
 class RecursiveTreeSaasProvider[StateT](SaasWorkloadProvider[StateT]):

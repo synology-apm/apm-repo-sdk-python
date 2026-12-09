@@ -16,6 +16,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import zstandard
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 #: FORMAT-SPEC.md: Composition sessions (16 MiB).
 COMPOSITION_SUB_FILE_SIZE = 16 << 20
@@ -269,6 +270,17 @@ def repo_transaction_bytes(
     return _json_payload_file(
         b"rPTs", payload, major=major, minor=minor, uuid=bytes(16), data_size=data_size, json_crc=json_crc
     )
+
+
+def ahlt_envelope_bytes(plaintext: bytes, *, vault_key: bytes, iv: bytes) -> bytes:
+    """``plaintext`` in an ``aHlT`` envelope (FORMAT-SPEC.md: File-level
+    encryption): a 64-byte header shell carrying ``iv`` at ``[8, 24)``, then
+    the AES-256-CTR ciphertext under ``vault_key`` and ``iv``."""
+    header = bytearray(64)
+    header[0:4] = b"aHlT"
+    header[8:24] = iv
+    encryptor = Cipher(algorithms.AES(vault_key), modes.CTR(iv)).encryptor()
+    return _seal_header(header) + encryptor.update(plaintext) + encryptor.finalize()
 
 
 def zstd_frame_without_content_size(data: bytes) -> bytes:

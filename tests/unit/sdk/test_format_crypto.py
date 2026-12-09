@@ -23,6 +23,8 @@ from synology_apm_repo.sdk.format.crypto import (
     AES_KEY_SIZE,
     ChunkDecryptor,
     ahlt_decrypt,
+    ahlt_decrypt_at,
+    ahlt_iv,
     build_aes_algorithm,
     chunk_iv,
     decrypt_chunk,
@@ -287,6 +289,41 @@ class TestAhltDecrypt:
         data[0:4] = b"XXXX"
         with pytest.raises(DataCorruptError, match="bad magic"):
             ahlt_decrypt(bytes(data), vault_key)
+
+
+class TestAhltDecryptAt:
+    def test_every_offset_matches_the_whole_body_decrypted(self) -> None:
+        vault_key, iv = os.urandom(32), os.urandom(16)
+        plaintext = os.urandom(100)
+        ciphertext = Cipher(algorithms.AES(vault_key), modes.CTR(iv)).encryptor().update(plaintext)
+        for offset in range(len(plaintext)):
+            assert (
+                ahlt_decrypt_at(vault_key, iv, offset, ciphertext[offset : offset + 37])
+                == plaintext[offset : offset + 37]
+            )
+
+    def test_the_counter_wraps_at_128_bits(self) -> None:
+        vault_key, iv = os.urandom(32), b"\xff" * 16
+        plaintext = os.urandom(48)
+        ciphertext = Cipher(algorithms.AES(vault_key), modes.CTR(iv)).encryptor().update(plaintext)
+        assert ahlt_decrypt_at(vault_key, iv, 20, ciphertext[20:]) == plaintext[20:]
+
+    def test_wrong_key_length_or_negative_offset_raises(self) -> None:
+        with pytest.raises(KeyMaterialError, match="32 bytes"):
+            ahlt_decrypt_at(b"\x00" * 16, bytes(16), 0, b"x")
+        with pytest.raises(ValueError, match="non-negative"):
+            ahlt_decrypt_at(bytes(32), bytes(16), -1, b"x")
+
+
+def test_ahlt_iv_reads_the_header_iv_once_it_checks_out() -> None:
+    header = bytearray(64)
+    header[0:4] = b"aHlT"
+    header[8:24] = bytes(range(16))
+    header[60:64] = (zlib.crc32(bytes(header[:60])) & 0xFFFFFFFF).to_bytes(4, "big")
+    assert ahlt_iv(bytes(header)) == bytes(range(16))
+    header[9] ^= 1
+    with pytest.raises(DataCorruptError, match="CRC mismatch"):
+        ahlt_iv(bytes(header))
 
 
 def test_is_ahlt_checks_only_the_leading_magic() -> None:

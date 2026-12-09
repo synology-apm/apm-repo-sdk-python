@@ -14,7 +14,16 @@ from rich.console import Console
 import synology_apm_repo.cli.commands.verify as verify_cmd
 from support.cli import invoke
 from support.fakes import faithful_to
-from synology_apm_repo.sdk.api import Finding, Repository, Stage, Symptom, VerifyLevel, VerifyTuning
+from synology_apm_repo.sdk.api import (
+    Finding,
+    Repository,
+    Stage,
+    Symptom,
+    VerifyLevel,
+    VerifyOptions,
+    VerifyScope,
+    VerifyTuning,
+)
 from synology_apm_repo.sdk.presentation import ProgressCallback
 from unit.cli.session_fakes import install_fake_session
 
@@ -24,22 +33,21 @@ _SENSITIVE_DETAIL = "path points at report.docx which is missing"
 
 @faithful_to(Repository)
 class _VerifyingRepo:
-    """``verify()`` returns ``findings``, recording each level and tuning it was asked for."""
+    """``verify()`` returns ``findings``, recording each level, scope and tuning it was asked for."""
 
     def __init__(self, findings: list[Finding]) -> None:
         self._findings = findings
         self.levels: list[VerifyLevel] = []
-        self.tunings: list[VerifyTuning | None] = []
+        self.scopes: list[VerifyScope] = []
+        self.tunings: list[VerifyTuning] = []
 
     async def verify(
-        self,
-        level: VerifyLevel = VerifyLevel.QUICK,
-        *,
-        progress: ProgressCallback | None = None,
-        tuning: VerifyTuning | None = None,
+        self, options: VerifyOptions | None = None, *, progress: ProgressCallback | None = None
     ) -> list[Finding]:
-        self.levels.append(level)
-        self.tunings.append(tuning)
+        options = options if options is not None else VerifyOptions()
+        self.levels.append(options.level)
+        self.scopes.append(options.scope)
+        self.tunings.append(options.tuning)
         return list(self._findings)
 
 
@@ -62,6 +70,9 @@ def test_json_output_shows_the_real_path(tmp_path: Path) -> None:
     assert result.stdout == snapshot("""\
 {
   "level": "quick",
+  "scope": [
+    "repository"
+  ],
   "problem_count": 1,
   "findings": [
     {
@@ -125,6 +136,9 @@ class TestRefVerboseGating:
         assert result.stdout == snapshot("""\
 {
   "level": "quick",
+  "scope": [
+    "repository"
+  ],
   "problem_count": 1,
   "findings": [
     {
@@ -142,6 +156,9 @@ class TestRefVerboseGating:
         assert result.stdout == snapshot("""\
 {
   "level": "quick",
+  "scope": [
+    "repository"
+  ],
   "problem_count": 1,
   "findings": [
     {
@@ -374,7 +391,7 @@ def test_concurrent_reads_flag_forwards_a_verify_tuning(monkeypatch: pytest.Monk
 def test_without_concurrent_reads_the_sdk_default_applies(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     repo = _patch_verify_findings(monkeypatch, [])
     invoke(["verify", str(tmp_path)])
-    assert repo.tunings == [None]
+    assert repo.tunings == [VerifyTuning()]
 
 
 def test_concurrent_decodes_flag_forwards_a_verify_tuning(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -397,3 +414,59 @@ def test_a_concurrency_flag_below_one_is_a_usage_error(
     result = invoke(["verify", str(tmp_path), flag, "0"], exit_code=2)
     assert flag in result.output
     assert repo.levels == []
+
+
+class TestScope:
+    """``--guest`` checks the file systems inside disk versions instead of the
+    repository's own data, ``--data`` their file contents too."""
+
+    @pytest.mark.parametrize(
+        ("flags", "scope", "names"),
+        [
+            ([], VerifyScope.REPOSITORY, ["repository"]),
+            (["--guest"], VerifyScope.GUEST, ["guest"]),
+            (["--guest", "--data"], VerifyScope.GUEST | VerifyScope.GUEST_DATA, ["guest", "guest_data"]),
+            (["--data"], VerifyScope.GUEST | VerifyScope.GUEST_DATA, ["guest", "guest_data"]),
+        ],
+        ids=["none", "guest", "guest-data", "data-implies-guest"],
+    )
+    def test_the_flags_choose_what_is_checked(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        flags: list[str],
+        scope: VerifyScope,
+        names: list[str],
+    ) -> None:
+        repo = _patch_verify_findings(monkeypatch, [])
+
+        result = invoke(["--json", "verify", str(tmp_path), *flags])
+
+        assert repo.scopes == [scope]
+        assert json.loads(result.stdout)["scope"] == names
+
+    def test_a_guest_only_run_names_no_level(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        _patch_verify_findings(monkeypatch, [])
+        assert invoke(["verify", str(tmp_path), "--guest"]).stdout == "clean — no findings\n"
+
+        findings = [Finding(Stage.VOLUME, Symptom.CORRUPTION, "vm/2024-01-01 00:00:00/C:", "ntfs_mft damaged")]
+        _patch_verify_findings(monkeypatch, findings)
+        result = invoke(["verify", str(tmp_path), "--guest"], exit_code=3)
+        assert result.stdout.splitlines()[0] == "1 finding in 1 group"
+
+    def test_recovered_and_unverified_guest_findings_leave_the_run_clean(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        findings = [
+            Finding(Stage.VOLUME, Symptom.RECOVERED, "vm/2024-01-01 00:00:00/C:", "ntfs_mft mismatch, id 5: copy"),
+            Finding(Stage.VOLUME, Symptom.UNVERIFIED, "vm/2024-01-01 00:00:00/D:", "volume unreadable: encrypted"),
+        ]
+        _patch_verify_findings(monkeypatch, findings)
+
+        result = invoke(["verify", str(tmp_path), "--guest"])
+
+        lines = result.stdout.splitlines()
+        assert lines[0] == "clean (1 recovered from another copy, 1 not verified) in 2 groups"
+        # Both are shown, though neither counts as a problem.
+        assert any("[Recovered] Volume" in line for line in lines)
+        assert any("[Unverified] Volume" in line for line in lines)

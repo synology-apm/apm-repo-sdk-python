@@ -1,22 +1,21 @@
 """``FsProvider``: FS workloads. The whole version is one shared virtual
-image, ``<snapshotUuid>/<versionId>/dedup.img``, and every file is a
+image, ``<target_id>/<version_id>/dedup.img``, and every file is a
 ``[content_dedup_id, content_dedup_id + file_size)`` byte range within it
 (FORMAT-SPEC.md: FS). ``entry_table.dirname`` is a full absolute path,
 so ``children()`` is one indexed equality query per level.
 
 ``dedup.img`` is located through the version's ``target.db``: its
-``version_table.version_id`` combined with ``Version.target_id`` (the
-``snapshotUuid``) is the path looked up in ``db/file_map``.
+``version_table.version_id`` combined with ``Version.target_id`` (the source
+workload's UUID) is the path looked up in ``db/file_map``.
 """
 
 from __future__ import annotations
 
 import dataclasses
-from typing import Any, override
+from typing import override
 
 import aiosqlite
 
-from .._util.closing import AsyncClosing
 from .._util.once import AsyncOnce
 from ..catalog.version import Version, open_target_db, resolve_copy_meta_dir, target_version_id
 from ..dedup.dedup_file import DedupFile
@@ -25,8 +24,10 @@ from ..errors import NotFoundError
 from ..storage.sqlite import apply_index_hint
 from ..storage.sqlite_source import SqliteSource
 from ..units.provider_kit import dir_first_order_by, mtime_from_epoch, not_restorable
-from .base import Node, RestorableUnit, UnitKind
+from ..units.unit_provider import ClosableUnitProvider
+from .base import READABLE, DetailValue, Lack, Node, Page, RestorableUnit, Unavailable, UnitKind
 from .node_ref import NodeRef, canonical_ref_for
+from .views import BrowseView
 
 #: Fallback ceiling on ``version.db.zst``'s decompressed size, used only
 #: when its zstd frame declares none (a declared size is enforced instead —
@@ -55,12 +56,17 @@ class _File:
     content_dedup_id: int
 
 
-class FsProvider(AsyncClosing):
+_NO_CONTENT = Unavailable(Lack.NO_CONTENT)
+
+
+class FsProvider(ClosableUnitProvider):
     """``ClosableUnitProvider`` for one FS workload version."""
 
     def __init__(self, repo: DedupRepo, version: Version) -> None:
         self._repo = repo
         self._version = version
+        #: Every node's ref is derived from this one with ``.child()``.
+        self._root_ref = canonical_ref_for(repo, version, view=BrowseView())
         self._entry_db: AsyncOnce[SqliteSource] = AsyncOnce(self._open_entry_db)
         self._dedup_img: AsyncOnce[DedupFile] = AsyncOnce(self._open_dedup_img)
 
@@ -115,21 +121,22 @@ class FsProvider(AsyncClosing):
     # -- UnitProvider -------------------------------------------------
 
     def _ref_for_dir(self, dirname: str) -> NodeRef:
-        segments = [seg for seg in dirname.split("/") if seg]
-        return canonical_ref_for(self._repo, self._version, segments)
+        return self._root_ref.child(*(seg for seg in dirname.split("/") if seg))
 
     @override
     async def close(self) -> None:
         """Close the entry-table connection, if opened."""
         await self._entry_db.close(SqliteSource.close)
 
+    @override
     def root(self) -> Node:
         """The ``/`` directory node. No I/O."""
         return Node(ref=self._ref_for_dir("/"), name="/", is_leaf=False, handle=_Dir("/"))
 
-    async def children(self, node: Node, offset: int = 0, limit: int | None = None) -> list[Node]:
+    @override
+    async def children(self, node: Node, offset: int = 0, limit: int | None = None) -> Page:
         if not isinstance(node.handle, _Dir):
-            return []
+            return Page([])
         dirname = node.handle.dirname
         conn = await self._entry_table_connection()
         await apply_index_hint(conn, "entry_table", ["dirname"])
@@ -144,8 +151,11 @@ class FsProvider(AsyncClosing):
         for basename, file_size, file_mtime, file_type, content_dedup_id, xattr in rows:
             is_dir = file_type == _FILE_TYPE_DIR
             child_path = _join_path(dirname, basename)
-            details: dict[str, Any] = {"xattr": xattr, "path": child_path}
+            details: dict[str, DetailValue] = {"xattr": xattr, "path": child_path}
             mtime = mtime_from_epoch(file_mtime)
+            # NULL or empty: the version holds no content for this file
+            # (FORMAT-SPEC.md: FS).
+            has_content = content_dedup_id not in (None, "")
             if is_dir:
                 nodes.append(
                     Node(
@@ -166,15 +176,17 @@ class FsProvider(AsyncClosing):
                         kind=UnitKind.FILE,
                         size=file_size,
                         mtime=mtime,
+                        access=READABLE if has_content else _NO_CONTENT,
                         details=details,
-                        handle=None if content_dedup_id is None else _File(int(content_dedup_id)),
+                        handle=_File(int(content_dedup_id)) if has_content else None,
                     )
                 )
-        return nodes
+        return Page(nodes)
 
-    async def unit(self, node: Node) -> RestorableUnit:
+    @override
+    async def _open(self, node: Node) -> RestorableUnit:
         if not isinstance(node.handle, _File):
             not_restorable("node", node.name)
         dedup_img = await self.dedup_img()
         view = dedup_img.view(node.handle.content_dedup_id, node.size or 0)
-        return RestorableUnit.of(node, view)
+        return RestorableUnit.from_node(node, view)

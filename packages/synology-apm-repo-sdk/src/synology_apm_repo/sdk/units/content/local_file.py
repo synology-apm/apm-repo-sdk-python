@@ -1,83 +1,70 @@
-"""``LocalFileContentSource`` — a ``ContentSource`` over one plain store
-file, outside the dedup layer."""
+"""``LocalFileContentSource`` — a ``ContentSource`` over one store file under
+``copy_meta_file/``, outside the dedup layer."""
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
-from typing import Self
+from collections.abc import Buffer
+from typing import Self, override
 
 from ...dedup.dedup_file import (
-    DEFAULT_STREAM_BLOCK,
-    read_blocks,
-    stream_via_read,
-    validate_export_range,
-    validate_read_args,
+    ReadIntoContent,
+    read_into_length,
+    writable_view,
 )
-from ...dedup.export_scheduler import ExportTuning
-from ...dedup.export_sink import ExportWriter, WrittenBytesCallback
-from ...dedup.extent import ExportResult
 from ...errors import FormatError
 from ...storage.base import ObjectStore
+from ...storage.meta_file import MetaFile
 
 
-class LocalFileContentSource:
+class LocalFileContentSource(ReadIntoContent):
     """A ``ContentSource`` reading a file directly from the store, not
     through the dedup layer — for the non-dedup descriptor files
-    (``.vmx``/``.vmdk`` headers/``.delta``) under ``copy_meta_file/<dir>/``.
+    (``.vmx``/``.vmdk`` headers/``.delta``) under ``copy_meta_file/<dir>/``,
+    whose plaintext it serves whether or not the file is ``aHlT``-enveloped
+    (``storage.meta_file.MetaFile``).
 
-    Build one with ``create``: a caller-unknown size is resolved via
-    ``store.size()`` there, since ``size`` must stay a sync property."""
+    Build one with ``create``: a caller-unknown size is resolved there, since
+    ``size`` must stay a sync property."""
 
-    def __init__(self, store: ObjectStore, path: str, size: int | None) -> None:
-        self._store = store
-        self._path = path
-        self._size = size
+    def __init__(self, file: MetaFile) -> None:
+        self._file = file
 
     @classmethod
-    async def create(cls, store: ObjectStore, path: str, size: int | None) -> Self:
-        return cls(store, path, size if size is not None else await store.size(path))
-
-    @property
-    def size(self) -> int | None:
-        return self._size
-
-    async def read(self, offset: int = 0, length: int | None = None) -> bytes:
-        validate_read_args(offset, length)
-        return await self._store.read(self._path, offset, length)
-
-    def stream(self, block: int = DEFAULT_STREAM_BLOCK) -> AsyncIterator[tuple[int, bytes]]:
-        return stream_via_read(self, block)
-
-    async def export_range(
-        self,
-        writer: ExportWriter,
-        start: int,
-        end: int,
-        *,
-        sparse: bool = True,
-        progress: WrittenBytesCallback | None = None,
-        tuning: ExportTuning | None = None,
-    ) -> ExportResult:
-        """Copies the range block by block: always a full, non-sparse write
-        regardless of ``sparse``.
+    async def create(cls, store: ObjectStore, path: str, size: int | None, *, vault_key: bytes | None = None) -> Self:
+        """Open ``path`` (``MetaFile.open``); ``size`` is its plaintext length,
+        or ``None`` to take it from the store.
 
         Raises:
-            ValueError: The range is not inside the file.
+            DataCorruptError: As ``MetaFile.open``.
+            FormatError: As ``MetaFile.open``.
+        """
+        return cls(await MetaFile.open(store, path, vault_key=vault_key, size=size))
+
+    @property
+    @override
+    def size(self) -> int | None:
+        return self._file.size
+
+    @override
+    def once(self) -> Self:
+        """See ``units.base.ContentSource.once``: this content itself."""
+        return self
+
+    @override
+    async def read_into(self, offset: int, buf: Buffer, /) -> int:
+        """``ContentSource.read_into``: one store read, copied into ``buf``.
+
+        Raises:
             FormatError: The store file is shorter than ``size``.
         """
-        assert self.size is not None
-        validate_export_range(start, end, self.size)
-        written = 0
-        async for offset, block in read_blocks(self, start, end):
-            await writer.write_at(offset, block)
-            written += len(block)
-            if progress is not None:
-                await progress(len(block))
-        if written < end - start:
-            raise FormatError(f"store file holds {start + written} bytes, expected {end}", ref=self._path)
-        return ExportResult(bytes_written=written, logical_size=end - start, holes=0, zeros=0)
-
-    async def planned_bytes(self, start: int, end: int) -> int:
-        assert self.size is not None
-        validate_export_range(start, end, self.size)
-        return end - start
+        view = writable_view(buf)
+        n = read_into_length(offset, view, self._file.size)
+        if n == 0:
+            return 0
+        data = await self._file.read(offset, n)
+        if len(data) < n:
+            raise FormatError(
+                f"store file holds {offset + len(data)} bytes, expected {self._file.size}", ref=self._file.path
+            )
+        view[:n] = data
+        return n

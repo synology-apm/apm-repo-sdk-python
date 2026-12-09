@@ -12,6 +12,7 @@ from ...catalog.version import Version
 from ...catalog.workload import workload_by_id
 from ...dedup.repository import DedupRepo
 from ...errors import DataCorruptError, NotFoundError
+from ..base import DetailValue
 
 
 def group_display_name_resolver(names: dict[str, str] | None) -> Callable[[str], str]:
@@ -24,12 +25,12 @@ def group_display_name_resolver(names: dict[str, str] | None) -> Callable[[str],
     return _group_display_name
 
 
-def membership_detail(groups: Mapping[str, list[str]], row_id: object, detail_name: str) -> dict[str, object]:
+def membership_detail(groups: Mapping[str, list[str]], row_id: object, detail_name: str) -> dict[str, DetailValue]:
     """``{detail_name: <names>}`` for ``row_id`` in a prefetched ``{row id:
     [group/label name, ...]}`` map (GWS mail labels, GWS contact groups), or
     ``{}`` when it has none."""
     found = groups.get(str(row_id))
-    return {detail_name: found} if found else {}
+    return {detail_name: tuple(found)} if found else {}
 
 
 async def owning_account_user_info(repo: DedupRepo, version: Version) -> dict[str, object] | None:

@@ -144,6 +144,11 @@ def group_count_label(group: Sequence[AugmentedFinding]) -> str:
     return f"{len(group)} {pluralize(len(group), noun)}"
 
 
+#: Symptoms that are not problems: data reconstructed and confirmed, a guest structure
+#: recovered from another copy, something not checked.
+_NOT_PROBLEMS = frozenset({Symptom.REPAIRED_VIA_PARITY, Symptom.RECOVERED, Symptom.UNVERIFIED})
+
+
 @dataclasses.dataclass(frozen=True, slots=True)
 class VerifySummary:
     """One verify run's findings, sorted, grouped and counted.
@@ -153,42 +158,64 @@ class VerifySummary:
         groups: ``group_findings(findings)``.
         problem_count: Findings still unresolved: every finding except a
             ``Symptom.REPAIRED_VIA_PARITY`` one (a CRC mismatch the SDK's
-            redundancy-blob self-repair already reconstructed and confirmed).
+            redundancy-blob self-repair already reconstructed and confirmed),
+            a ``Symptom.RECOVERED`` one (a guest structure another copy of
+            which is right) or a ``Symptom.UNVERIFIED`` one (not checked).
         repaired_count: Findings that were ``Symptom.REPAIRED_VIA_PARITY``.
+        recovered_count: Findings that were ``Symptom.RECOVERED``.
+        unverified_count: Findings that were ``Symptom.UNVERIFIED``.
     """
 
     findings: list[Finding]
     groups: list[list[AugmentedFinding]]
     problem_count: int
     repaired_count: int
+    recovered_count: int
+    unverified_count: int
 
     @property
     def group_count(self) -> int:
         return len(self.groups)
 
-    def headline(self, level: str) -> str | None:
+    def headline(self, level: str | None) -> str | None:
         """The result line the CLI and the Browser both show above the
-        groups, as Rich markup, for a run at verify level ``level``;
-        ``None`` when there are no findings at all, which each frontend
-        words itself."""
+        groups, as Rich markup, for a run at verify level ``level``
+        (``None`` for a run that did not check the repository's own data,
+        to which no level applies); ``None`` when there are no findings at
+        all, which each frontend words itself."""
         if not self.findings:
             return None
         groups = f"{self.group_count} {pluralize(self.group_count, 'group')}"
+        at = f" at level={level}" if level is not None else ""
         if self.problem_count:
             findings = f"{self.problem_count} {pluralize(self.problem_count, 'finding')}"
-            return f"[red]{findings}[/red] in {groups} at level={level}"
-        return f"[green]clean[/green] ({self.repaired_count} self-repaired via parity) in {groups} at level={level}"
+            return f"[red]{findings}[/red] in {groups}{at}"
+        notes = [
+            f"{count} {what}"
+            for count, what in (
+                (self.repaired_count, "self-repaired via parity"),
+                (self.recovered_count, "recovered from another copy"),
+                (self.unverified_count, "not verified"),
+            )
+            if count
+        ]
+        return f"[green]clean[/green] ({', '.join(notes)}) in {groups}{at}"
 
 
 def summarize_findings(findings: Iterable[Finding]) -> VerifySummary:
     """Sorts ``findings`` by ``finding_sort_key`` and returns them with their groups
-    and problem/repaired counts; the entry point every frontend renders a
-    verify result from."""
+    and problem/repaired/recovered/unverified counts; the entry point every frontend
+    renders a verify result from."""
     ordered = sorted(findings, key=finding_sort_key)
-    repaired = sum(1 for f in ordered if f.symptom is Symptom.REPAIRED_VIA_PARITY)
+
+    def count(symptom: Symptom) -> int:
+        return sum(1 for f in ordered if f.symptom is symptom)
+
     return VerifySummary(
         findings=ordered,
         groups=group_findings(ordered),
-        problem_count=len(ordered) - repaired,
-        repaired_count=repaired,
+        problem_count=sum(1 for f in ordered if f.symptom not in _NOT_PROBLEMS),
+        repaired_count=count(Symptom.REPAIRED_VIA_PARITY),
+        recovered_count=count(Symptom.RECOVERED),
+        unverified_count=count(Symptom.UNVERIFIED),
     )
