@@ -367,13 +367,17 @@ class TestUsageAndClear:
         assert disk_cache_usage(tmp_path / "none") == DiskCacheUsage()
 
 
+# An absolute path on the host: a drive-less "/l" is relative on Windows.
+ROOT = Path(Path.cwd().anchor)
+
+
 class TestDefaultDir:
     @pytest.mark.parametrize(
         ("platform", "env", "expected"),
         [
-            ("win32", {"LOCALAPPDATA": "/l"}, "/l"),
+            ("win32", {"LOCALAPPDATA": str(ROOT / "l")}, str(ROOT / "l")),
             ("darwin", {}, "/h/Library/Caches"),
-            ("linux", {"XDG_CACHE_HOME": "/x"}, "/x"),
+            ("linux", {"XDG_CACHE_HOME": str(ROOT / "x")}, str(ROOT / "x")),
             ("linux", {"XDG_CACHE_HOME": "relative"}, "/h/.cache"),
         ],
     )
@@ -389,5 +393,5 @@ class TestDefaultDir:
         assert default_disk_cache_dir() == Path(expected) / "synology-apm-repo" / "disk-cache-python"
 
     def test_an_absolute_directory_in_the_environment_is_used_as_it_is(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("SYNOLOGY_APM_REPO_DISK_CACHE_DIR", "/c")
-        assert default_disk_cache_dir() == Path("/c")
+        monkeypatch.setenv("SYNOLOGY_APM_REPO_DISK_CACHE_DIR", str(ROOT / "c"))
+        assert default_disk_cache_dir() == ROOT / "c"

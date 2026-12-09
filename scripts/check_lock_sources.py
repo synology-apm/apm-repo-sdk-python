@@ -29,7 +29,7 @@ PYPI = "https://pypi.org/simple"
 def _internal_directories() -> dict[str, str]:
     """The local directory each package named in the internal-only part of
     ``pyproject.toml``'s ``[tool.uv.sources]`` comes from; empty without that part."""
-    _, marker, internal = PYPROJECT_PATH.read_text().partition(INTERNAL_MARKER)
+    _, marker, internal = PYPROJECT_PATH.read_text(encoding="utf-8").partition(INTERNAL_MARKER)
     if not marker:
         return {}
     # The marker sits in a comment: the TOML starts on the next line.

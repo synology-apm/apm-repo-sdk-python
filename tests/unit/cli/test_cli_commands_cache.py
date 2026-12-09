@@ -92,7 +92,7 @@ def test_a_disk_cache_directory_that_cannot_be_used_fails_and_the_default_one_is
     monkeypatch.setenv("SYNOLOGY_APM_REPO_DISK_CACHE_DIR", str(in_tmp / "file" / "cache"))
 
     named = invoke(["--disk-cache-dir", "file/cache", "ls", "--profile", "a", ""], exit_code=1)
-    assert "--disk-cache-dir 'file/cache' cannot be used" in named.output
+    assert f"--disk-cache-dir {str(Path('file', 'cache'))!r} cannot be used" in named.output
     default = invoke(["ls", "--profile", "a", ""], exit_code=None)
     assert "warning: reading without the disk cache" in default.stderr
     assert [call["disk_cache"] for call in session.open_calls] == [None]
